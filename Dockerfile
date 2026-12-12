@@ -33,7 +33,7 @@ RUN curl -fsSL -o /tmp/bubblewrap.rpm "$BUBBLEWRAP_RPM_URL" \
     && uv python install 3.15 \
     && dnf clean all
 
-RUN bwrap --version
+RUN bwrap --version && chmod u+s /usr/bin/bwrap
 
 RUN useradd --create-home --uid 1000 dxkuma
 

@@ -53,5 +53,9 @@ jobs:
           image="${image%%$'\n'*}"
           docker run --rm --entrypoint /home/dxkuma/.local/bin/claude "$image" --version
           docker run --rm --entrypoint /app/.venv/bin/python "$image" -c "import dxkuma_agent, sys; print(sys.version)"
-          # 仅查存在性：GH runner 禁用非特权 userns，bwrap 无法真正执行
+          # 存在性 + 部署形态（root/放宽权限）下的命名空间创建
           docker run --rm --entrypoint sh "$image" -c 'command -v bwrap socat'
+          # root + 放宽权限的部署形态下做一次真实命名空间创建
+          docker run --rm -u 0 --cap-add SYS_ADMIN \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            --entrypoint bwrap "$image" --unshare-user --ro-bind / / true

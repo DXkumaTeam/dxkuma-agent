@@ -133,13 +133,21 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
 镜像已带 `bubblewrap`（UBI 无此包，构建时取 AlmaLinux 10 同 ABI 官方包并校验
 sha256）/`socat`，沙盒默认 `enableWeakerNestedSandbox` 适配非特权容器。
 
-沙盒还要求主机允许非特权 user namespace。若报 `sandbox required but unavailable`
-或 `setting up uid map: Permission denied`，多半是主机（如 Ubuntu 24.04+ 的 AppArmor
-限制）挡了 userns，按序处理：compose 加
-`security_opt: ["seccomp=unconfined", "apparmor=unconfined"]`；仍不行就在主机为
-`/usr/bin/bwrap` 加 AppArmor profile（Claude Code 故障排查页有模板），或临时
-`sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`。最后再试
-`cap_add: ["SYS_ADMIN"]` / `privileged: true`。GH runner 本身禁 userns，CI 只验包存在。
+沙盒还要求容器进程能建 user namespace。若主机禁了非特权 userns（报
+`bwrap: No permissions to create new namespace` 或 `setting up uid map: Permission
+denied`），在 agent 服务上加：
+
+```yaml
+user: "0"
+cap_add: ["SYS_ADMIN"]
+security_opt: ["seccomp=unconfined", "apparmor=unconfined"]
+```
+
+（非 root 用户 + bwrap setuid 也不够，`capset` 仍会 EPERM；已验证 root 组合可用。）
+能改主机时更干净：Debian 系写入 `/etc/sysctl.d` 并 `sysctl -w
+kernel.unprivileged_userns_clone=1`，Ubuntu 24.04+ 用
+`kernel.apparmor_restrict_unprivileged_userns=0`。CI 只用放宽权限形态验 bwrap 能跑，
+不代表生产主机已放行。
 
 ## 5. 试运行（白名单）
 
