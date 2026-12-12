@@ -109,23 +109,30 @@ compose 会把 `PORT` 发布到主机。OneBot 在不同主机时，只对该来
 
 ## 4. 首次启动
 
-镜像 `linux/amd64`、非 root `dxkuma`、启动前按 DSN 自动 `alembic upgrade head`；多副本时除一个外
+镜像 `linux/amd64`、默认非 root `dxkuma`；主机禁非特权 userns 时按下方参数以 root 起
+（否则沙盒拒绝启动）。启动前按 DSN 自动 `alembic upgrade head`；多副本时除一个外
 设 `DXKUMA_SKIP_MIGRATE=1`。
 
 ```bash
 # 不用 compose（外部 PG/Qdrant）
 docker run -d --name dxkuma --restart unless-stopped \
+  --user 0 --cap-add SYS_ADMIN \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   --env-file .env -e DXKUMA_ENV=prod -e HOST=0.0.0.0 \
   -p "${PORT:-8080}:${PORT:-8080}" \
   -v dxkuma-data:/app/data -v dxkuma-claude:/home/dxkuma/.claude \
   ghcr.io/dxkumateam/dxkuma-agent:$DXKUMA_IMAGE_TAG
 
-# 或 compose：外部后端只用 bot；bundled 自带后端
+# 或 compose：外部后端只用 bot；bundled 自带后端（compose 文件已带上述权限参数）
 docker compose up -d --no-build bot
 docker compose --profile bundled up -d
 
 docker logs -f dxkuma          # 或 docker compose logs -f bot，等 "Application startup complete"
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+```
+
+从 `docker run` 切 compose：先用 `docker inspect -f '{{json .Mounts}}' dxkuma` 记下原有卷，
+在 compose 的 `bot.volumes` 里按同名沿用，停掉旧容器后 `docker compose up -d --no-build bot`。
 ```
 
 启动失败常见：403（token 不符）、1008（缺 `X-Self-ID`）、启动即退（迁移/PG 连接失败）。
