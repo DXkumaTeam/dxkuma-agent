@@ -63,11 +63,13 @@ class RoundTransaction:
     async def sent(self, key: str, message_id: str) -> None:
         await self.sent_log.commit(key, message_id)
 
-    async def send_failed(self, key: str) -> None:
+    async def send_failed(self, key: str, reason: str | None = None) -> None:
         await self.sent_log.release(key)
         self.round.sends -= 1
         self.failed_keys.add(key)
-        await self.audit.write("send_failed", round_id=self.round.id, key=key)
+        await self.audit.write(
+            "send_failed", round_id=self.round.id, key=key, reason=reason
+        )
 
     def queue_profile(self, **fields: Any) -> None:
         """工具期的画像纠正先入内存，随 write 阶段同一事务落库。"""

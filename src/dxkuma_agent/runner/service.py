@@ -764,7 +764,7 @@ class RoundService:
         except TimeoutError:
             await tx.degrade("wall_clock")
         except Exception as exc:
-            await tx.degrade(f"executor:{type(exc).__name__}")
+            await tx.degrade(f"executor:{type(exc).__name__}: {exc}"[:300])
         if rnd.tokens or rnd.cache_read or rnd.cache_creation:
             if self._cost is not None:
                 await self._cost.add(
@@ -839,7 +839,7 @@ class RoundService:
                         senders=len({e.sender_id for e in batch.events}),
                     )
             except Exception as exc:
-                await tx.degrade(f"write:{type(exc).__name__}")
+                await tx.degrade(f"write:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.EMBED)
         if (
             rnd.committed
@@ -895,7 +895,7 @@ class RoundService:
                                 )
                             )
                 except Exception as exc:
-                    await tx.degrade(f"embed:{type(exc).__name__}")
+                    await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
         if self._db and self._vectors and self._embedder:
             chat = batch.events[0].chat
@@ -949,7 +949,7 @@ class RoundService:
                         chat_id=rnd.chat_id,
                     )
             except Exception as exc:
-                await tx.degrade(f"archive:{type(exc).__name__}")
+                await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
         if self._drive and kind is GateKind.PERIODIC and records:
             await self._drive.add_attempt(str(chat), rnd.id)
             if any(r.expects_reply for r in records):

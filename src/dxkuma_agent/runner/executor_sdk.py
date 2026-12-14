@@ -456,7 +456,7 @@ class SdkRoundExecutor:
                     reply_to=quote_id,
                 )
             except Exception as exc:
-                await tx.send_failed(key)
+                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
             await tx.sent(key, message_id)
             sent_ids[message_id] = text
@@ -604,7 +604,7 @@ class SdkRoundExecutor:
                     events[0].chat, text, reply_to=rec.quote_message_id
                 )
             except Exception as exc:
-                await tx.send_failed(key)
+                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"旧消息已撤回，重发失败：{type(exc).__name__}")
             await tx.sent(key, message_id)
             await tx.sent_log.bump_edit(handle)
@@ -689,7 +689,9 @@ class SdkRoundExecutor:
                             events[0].chat, content, filename=f"{filename}.md"
                         )
                     except Exception as exc:
-                        await tx.send_failed(key)
+                        await tx.send_failed(
+                            key, reason=f"{type(exc).__name__}: {exc}"[:300]
+                        )
                         return fail(f"技能全文发送失败：{type(exc).__name__}")
                     dirty = True
                     return ok(f"全文 {len(content)} 字已作为文件发送")
@@ -1406,7 +1408,7 @@ class SdkRoundExecutor:
             try:
                 message_id = await sticker_send(events[0].chat, ref)
             except Exception as exc:
-                await tx.send_failed(key)
+                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
             await tx.sent(key, message_id)
             sent_ids[message_id] = f"[贴纸] {ref}"
@@ -1485,7 +1487,7 @@ class SdkRoundExecutor:
             try:
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
             except Exception as exc:
-                await tx.send_failed(key)
+                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
             await tx.sent(key, message_id)
             sent_ids[message_id] = label
