@@ -34,7 +34,7 @@ pytestmark = [
 
 
 def options(*, persist: bool = False, **kwargs: Any) -> ClaudeAgentOptions:
-    extra: dict[str, str | None] = {"permission-prompts": "none"}
+    extra: dict[str, str | None] = {"permission-prompts": "none", "name": "dxkuma"}
     if not persist:
         extra["no-session-persistence"] = None
     extra.update(kwargs.pop("extra_args", {}) or {})
