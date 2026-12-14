@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 
 from dxkuma_agent.domain import InboundEvent
+
+logger = logging.getLogger(__name__)
 
 
 class QueueFull(RuntimeError):
@@ -104,6 +107,8 @@ class Dispatcher:
                     await self._handler(batch)
         except BaseException as exc:
             self.errors.append(exc)
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.warning("回合处理失败：%s", exc, exc_info=True)
         finally:
             slot.running = False
             if not slot.pending:

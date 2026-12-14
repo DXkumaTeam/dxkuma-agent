@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from dxkuma_agent.domain import MediaRef
+from dxkuma_agent.runner import executor_sdk
 from dxkuma_agent.runner.executor_sdk import (
     SIDE_EFFECT_TOOLS,
     media_placeholder,
@@ -66,7 +67,8 @@ def test_side_effect_set_covers_critical_tools() -> None:
     assert {"reply", "commit_memory", "self_recall", "edit"} <= SIDE_EFFECT_TOOLS
 
 
-async def test_protected_wraps_only_listed_tools(caplog) -> None:
+async def test_protected_wraps_only_listed_tools(caplog, monkeypatch) -> None:
+    monkeypatch.setattr(executor_sdk, "_warned_missing_side_effects", False)
     calls: list[object] = []
 
     async def handler(args: object) -> dict[str, object]:
