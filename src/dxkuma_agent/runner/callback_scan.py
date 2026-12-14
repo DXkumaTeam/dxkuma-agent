@@ -24,9 +24,12 @@ async def scan(
     is_busy: Callable[[str], bool],
     max_attempts: int,
     backoff_seconds: float,
+    allow: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
     for row in await callbacks.due(now):
         chat_id = row["chat_id"]
+        if allow is not None and not await allow(chat_id):
+            continue
         if is_busy(chat_id):
             continue
         try:

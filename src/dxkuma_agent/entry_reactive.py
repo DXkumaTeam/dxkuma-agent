@@ -352,6 +352,7 @@ async def _start() -> None:
             embedding_cap=SETTINGS.cost_cap_embedding,
             multimodal_cap=SETTINGS.cost_cap_multimodal,
             recall_window_seconds=SETTINGS.recall_window_seconds,
+            callback_max_pending=SETTINGS.callback_max_pending_per_chat,
             self_recall_per_minute=SETTINGS.self_recall_per_minute,
             edit_per_minute=SETTINGS.edit_per_minute,
             edit_max_per_message=SETTINGS.edit_max_per_message,
@@ -524,6 +525,8 @@ async def _linger_loop() -> None:
     while True:
         try:
             for job in await _schedule.due(datetime.now(UTC)):
+                if not await _trial_ok(job["chat_id"]):
+                    continue
                 await _service.linger_tick(dict(job))
         except Exception:
             logger.debug("linger tick failed", exc_info=True)
@@ -590,6 +593,8 @@ async def _drive_loop() -> None:
                 chat_id = state["chat_id"]
                 chat = ChatKey.parse(chat_id)
                 actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
+                if not await _trial_ok(chat_id):
+                    continue
                 if (
                     _puller is not None
                     and chat.scope is Scope.PRIVATE
@@ -663,7 +668,7 @@ async def _reflection_loop() -> None:
     while True:
         await asyncio.sleep(SETTINGS.reflection_interval_seconds)
         try:
-            await loop.run_once()
+            await loop.run_once(allow=_trial_ok)
         except Exception:
             logger.debug("reflection run failed", exc_info=True)
 
@@ -682,6 +687,7 @@ async def _callback_loop() -> None:
                 is_busy=_service._dispatcher.busy,
                 max_attempts=SETTINGS.callback_max_attempts,
                 backoff_seconds=SETTINGS.callback_retry_base_seconds,
+                allow=_trial_ok,
             )
         except Exception:
             logger.debug("callback scan failed", exc_info=True)
@@ -787,6 +793,19 @@ async def _is_admin(user_id: str) -> bool:
     if await _guardians.exists(user_id):
         return True
     return await _guardians.count() == 0
+
+
+async def _trial_ok(chat_id: str) -> bool:
+    """后台回路（drive/callback/linger/reflection）的测试期闸；关闭时全放行。"""
+    if not SETTINGS.trial_mode:
+        return True
+    try:
+        chat = ChatKey.parse(chat_id)
+    except ValueError:
+        return True
+    if chat.scope is Scope.PRIVATE and await _is_admin(chat.native_id):
+        return True
+    return _trial is not None and await _trial.exists(chat_id)
 
 
 async def _is_group_admin(bot: Bot, group_id: str, user_id: str) -> bool:

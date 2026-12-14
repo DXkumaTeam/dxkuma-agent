@@ -37,6 +37,26 @@ class SqlCallbacks:
             )
         return callback_id
 
+    async def trim(self, chat_id: str, *, keep: int) -> None:
+        """只保留本会话最新的 keep 条待发，其余置 cancelled。"""
+        if keep <= 0:
+            return
+        kept = (
+            select(cb_t.c.id)
+            .where(cb_t.c.chat_id == chat_id)
+            .where(cb_t.c.state == "pending")
+            .order_by(cb_t.c.created_at.desc())
+            .limit(keep)
+        )
+        async with self._db.session() as s:
+            await s.execute(
+                update(cb_t)
+                .where(cb_t.c.chat_id == chat_id)
+                .where(cb_t.c.state == "pending")
+                .where(cb_t.c.id.not_in(kept))
+                .values(state="cancelled")
+            )
+
     async def cancel(self, callback_id: str, *, chat_id: str | None = None) -> bool:
         async with self._db.session() as s:
             stmt = (

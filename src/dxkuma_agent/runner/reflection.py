@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -132,7 +133,12 @@ class ReflectionLoop:
         except Exception:
             return 0
 
-    async def run_once(self, now: datetime | None = None) -> int:
+    async def run_once(
+        self,
+        now: datetime | None = None,
+        *,
+        allow: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> int:
         now = now or datetime.now(UTC)
         if self._reflector is None:
             return 0
@@ -150,6 +156,8 @@ class ReflectionLoop:
             grouped.setdefault(row["chat_id"], []).append(row)
         written = 0
         for chat_id, rows in grouped.items():
+            if allow is not None and not await allow(chat_id):
+                continue
             evidence = [
                 f"{r['outcome']} @ {r['sent_at'].isoformat(timespec='minutes')}"
                 for r in rows[-50:]

@@ -305,6 +305,7 @@ class Settings:
         "DXKUMA_CALLBACK_SCAN_INTERVAL_SECONDS", 30.0
     )
     callback_max_attempts: int = _int("DXKUMA_CALLBACK_MAX_ATTEMPTS", 3)
+    callback_max_pending_per_chat: int = _int("DXKUMA_CALLBACK_MAX_PENDING_PER_CHAT", 3)
     callback_retry_base_seconds: float = _float(
         "DXKUMA_CALLBACK_RETRY_BASE_SECONDS", 60.0
     )

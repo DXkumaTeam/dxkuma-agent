@@ -160,6 +160,7 @@ class ExecutorConfig:
     search_chars: int = 200
     recall_unlock_threshold: float = 0.25
     recall_window_seconds: float = 120.0
+    callback_max_pending: int = 3
     self_recall_per_minute: int = 10
     edit_per_minute: int = 10
     edit_max_per_message: int = 3
@@ -752,6 +753,10 @@ class SdkRoundExecutor:
                 delay = max(0, int(args.get("delay_seconds", 0)))
             except TypeError, ValueError:
                 return fail("delay_seconds 应为整数")
+            if self._cfg.callback_max_pending > 0:
+                await self._callbacks.trim(
+                    round.chat_id, keep=self._cfg.callback_max_pending
+                )
             callback_id = await self._callbacks.add(
                 round.chat_id,
                 content=content,
