@@ -131,10 +131,16 @@ def media_placeholder(m: Any) -> str:
     return f"[{m.kind}] {m.url or '（无地址）'}"
 
 
+_warned_missing_side_effects = False
+
+
 def protected(tools: list[Any]) -> None:
-    """给副作用工具套 cancel 保护；名单没匹配上的工具名打日志。"""
+    """给副作用工具套 cancel 保护；名单没匹配上的工具名只告警一次。"""
+    global _warned_missing_side_effects
+
     missing = SIDE_EFFECT_TOOLS - {t.name for t in tools}
-    if missing:
+    if missing and not _warned_missing_side_effects:
+        _warned_missing_side_effects = True
         logger.warning("SIDE_EFFECT_TOOLS 无对应工具：%s", sorted(missing))
     for t in tools:
         if t.name in SIDE_EFFECT_TOOLS:
