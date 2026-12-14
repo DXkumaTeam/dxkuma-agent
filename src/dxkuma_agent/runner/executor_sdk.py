@@ -204,6 +204,9 @@ class SdkRoundExecutor:
     ) -> None:
         self._cfg = config
         self._sender_for = sender_for
+        # 合成事件（drive/callback/linger）没有 transport；缓存最近一次真实事件的
+        # 连接，供这类回合发送消息。
+        self._last_transport: Any = None
         self._persona = load_persona(config.persona_path)
         self._sandbox: SandboxSettings | None = cast(
             "SandboxSettings | None", config.sandbox
@@ -356,6 +359,11 @@ class SdkRoundExecutor:
             k for k, ok in zip(payload.knowledge, allowed, strict=True) if ok
         ]
 
+    def _transport(self, transport: Any) -> Any:
+        if transport is not None:
+            self._last_transport = transport
+        return self._last_transport
+
     async def execute(
         self,
         round: Round,
@@ -366,7 +374,11 @@ class SdkRoundExecutor:
         energy: float = 0.0,
         unlock: float = 1.0,
     ) -> None:
-        sender: ReplySender = self._sender_for(events[0].transport)
+        sender: ReplySender = self._sender_for(
+            self._transport(
+                next((e.transport for e in events if e.transport is not None), None)
+            )
+        )
         sent_ids: dict[str, str] = {}
         dirty = False
         stop_blocks = 0

@@ -84,3 +84,15 @@ async def test_embed(monkeypatch) -> None:
         provider="openai", model="m", api_base=None, api_key="k"
     )
     assert await emb.embed(["x"]) == [[0.1, 0.2]]
+
+
+async def test_embed_accepts_plain_list_response(monkeypatch) -> None:
+    # 有的 provider（llama.cpp 等）直接返回列表而不是带 .data 的响应对象。
+    async def fake(**kwargs):
+        return [SimpleNamespace(embedding=[0.3])]
+
+    monkeypatch.setattr(side_llm, "aembedding", fake)
+    emb = side_llm.AnyLlmEmbedder(
+        provider="openai", model="m", api_base=None, api_key="k"
+    )
+    assert await emb.embed(["x"]) == [[0.3]]

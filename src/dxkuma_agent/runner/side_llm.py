@@ -133,4 +133,10 @@ class AnyLlmEmbedder:
         tokens = getattr(usage, "prompt_tokens", 0) or getattr(usage, "total_tokens", 0)
         if isinstance(tokens, int):
             report_tokens(tokens)
-        return [list(item.embedding) for item in response.data]
+        # 各 provider 返回形状不一：可能是带 .data 的响应，也可能直接是列表。
+        data: Any = getattr(response, "data", response)
+        vectors: list[list[float]] = []
+        for item in data:
+            vector: Any = getattr(item, "embedding", item)
+            vectors.append(list(vector))
+        return vectors

@@ -611,10 +611,12 @@ async def write_commit(
 
 
 def sa_clamp(column: str, delta: float, low: float, high: float):
-    from sqlalchemy import func
+    from sqlalchemy import case
 
     value = getattr(axes_t.c, column) + delta
-    return func.max(low, func.min(high, value))
+    # PG 没有标量 max()/min()（那是聚合），SQLite 又没有 greatest()/least()；
+    # CASE 两边通用。
+    return case((value < low, low), (value > high, high), else_=value)
 
 
 async def write_profile(
