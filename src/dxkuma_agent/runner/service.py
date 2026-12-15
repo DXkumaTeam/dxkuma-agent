@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import uuid
 from collections.abc import Awaitable, Callable
@@ -612,6 +613,9 @@ class RoundService:
             pool="interrupt" if interrupt else "default",
         )
         decision_id: str | None = None
+        raw_score = level1_score(g)
+        # EVENT 的级一得分是 inf 哨兵；JSONB 不接受 Infinity 字面量，落库记 null。
+        score_value = round(raw_score, 4) if math.isfinite(raw_score) else None
         if self._decisions:
             decision_id = await self._decisions.write(
                 str(chat),
@@ -628,7 +632,7 @@ class RoundService:
                         "energy": round(affect.energy, 4),
                         "dominance": round(affect.dominance, 4),
                     },
-                    "score": level1_score(g),
+                    "score": score_value,
                     "threshold": round(threshold(g), 4),
                     "verdict": verdict.value,
                     "budget_remaining": remaining,

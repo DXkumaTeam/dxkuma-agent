@@ -974,3 +974,59 @@ async def test_assemble_edges_respect_knowing_and_gate() -> None:
     assert "本地秘密" in text
     assert "网传" not in text
     assert "别处秘密" not in text
+
+
+async def test_reactive_gate_decision_has_no_infinity() -> None:
+    # EVENT 级一得分是 inf 哨兵：写 decision 时须落 null，PG JSONB 不接受 Infinity。
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.decision import SqlDecisions
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import decision as decision_t
+
+    class Silent:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(CommitPayload())
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    try:
+        await pres.bump_unlock("test:private:c1", events=30)
+        svc, _ = service(Silent(), db=db, presence=pres, decisions=SqlDecisions(db))
+        ev = event()
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.EVENT,
+            TriggerPath.REACTIVE,
+            round_trigger=TriggerKind.MESSAGE,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(decision_t.c.payload).where(
+                            decision_t.c.chat_id == str(ev.chat)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        await db.dispose()
+    assert rows
+    assert rows[0]["verdict"] == "proceed"
+    assert rows[0]["score"] is None
+
+
+def test_json_strict_rejects_nonfinite() -> None:
+    from dxkuma_agent.storage.engine import json_strict
+
+    with pytest.raises(ValueError):
+        json_strict({"score": float("inf")})

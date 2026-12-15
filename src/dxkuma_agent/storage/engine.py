@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -10,6 +11,11 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from dxkuma_agent.storage.tables import metadata
+
+
+def json_strict(obj: Any) -> str:
+    """JSON 列统一序列化：禁止 NaN/Infinity，避免 PG JSONB 拒收时才炸。"""
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
 
 
 def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
@@ -24,7 +30,9 @@ def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
 
 class Database:
     def __init__(self, dsn: str) -> None:
-        self._engine = create_async_engine(dsn, pool_pre_ping=True)
+        self._engine = create_async_engine(
+            dsn, pool_pre_ping=True, json_serializer=json_strict
+        )
         self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
         if self._engine.dialect.name == "sqlite":
             event.listen(self._engine.sync_engine, "connect", _sqlite_pragmas)
