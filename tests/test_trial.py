@@ -1,4 +1,5 @@
 from dataclasses import replace
+from typing import Any, cast
 
 import nonebot
 import pytest
@@ -33,6 +34,25 @@ async def test_store_add_list_remove(store) -> None:
     assert await trial.remove("onebot12:group:9")
     assert not await trial.remove("onebot12:group:9")
     assert await trial.all() == []
+
+
+def test_to_onebot12_maps_onebot11_group_at() -> None:
+    class FakeEvent:
+        def model_dump(self) -> dict:
+            return {
+                "message_type": "group",
+                "group_id": 1106698850,
+                "message_id": 1,
+                "user_id": 2,
+                "message": [
+                    {"type": "at", "data": {"qq": "10000"}},
+                    {"type": "text", "data": {"text": " 在吗"}},
+                ],
+            }
+
+    raw = er.to_onebot12(cast(Any, FakeEvent()))
+    assert raw["detail_type"] == "group"
+    assert raw["message"][0] == {"type": "mention", "data": {"id": "10000"}}
 
 
 def test_parse_trial_target() -> None:

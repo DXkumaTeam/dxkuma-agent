@@ -104,6 +104,31 @@ def test_bad_event_dropped() -> None:
     assert normalize({"detail_type": "group", "group_id": "g1"}) is None
 
 
+async def test_onebot11_at_becomes_mention_and_passes_gate() -> None:
+    from dxkuma_agent.adapters.onebot12 import from_onebot11, normalize
+    from dxkuma_agent.gating.minimal import MinimalGate
+    from dxkuma_agent.memory.sent_log import InMemorySentLog
+
+    raw = {
+        "message_type": "group",
+        "group_id": 1106698850,
+        "message_id": 123456789,
+        "user_id": 2750978983,
+        "self_id": 10000,
+        "sender": {"nickname": "珂珞伊"},
+        "message": [
+            {"type": "at", "data": {"qq": "10000"}},
+            {"type": "text", "data": {"text": " 在吗"}},
+        ],
+    }
+    event = normalize(from_onebot11(raw))
+    assert event is not None
+    assert event.segments[0] == {"type": "mention", "data": {"id": "10000"}}
+    assert event.text == "@10000 在吗"
+    decision = await MinimalGate("10000").check(event, InMemorySentLog())
+    assert decision.passed
+
+
 def test_media_refs_extracted() -> None:
     from dxkuma_agent.adapters.onebot12 import normalize
 

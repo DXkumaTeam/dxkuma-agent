@@ -53,6 +53,29 @@ def is_bot(raw: dict[str, Any]) -> bool:
     return bool(sender.get("is_bot", raw.get("is_bot", False)))
 
 
+def from_onebot11(raw: dict[str, Any]) -> dict[str, Any]:
+    """OneBot 11 事件 dict → OneBot 12 形状（补 detail_type 与消息段类型）。"""
+    out = dict(raw)
+    out.setdefault("detail_type", "group" if raw.get("group_id") else "private")
+    message = raw.get("message")
+    if isinstance(message, list):
+        out["message"] = [
+            _from_onebot11_segment(seg) for seg in message if isinstance(seg, dict)
+        ]
+    return out
+
+
+def _from_onebot11_segment(seg: dict[str, Any]) -> dict[str, Any]:
+    if seg.get("type") == "at":
+        data = seg.get("data") or {}
+        qq = data.get("qq")
+        return {
+            "type": "mention",
+            "data": {"id": "" if qq is None else str(qq)},
+        }
+    return seg
+
+
 def normalize(raw: dict[str, Any]) -> InboundEvent | None:
     detail = raw.get("detail_type")
     if detail == "group":

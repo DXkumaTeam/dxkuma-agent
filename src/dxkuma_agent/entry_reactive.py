@@ -20,6 +20,7 @@ from dxkuma_agent.adapters.onebot11 import CAPABILITIES, TAGS, OneBot11Sender
 from dxkuma_agent.adapters.onebot12 import (
     ambient_telemetry,
     environment_signal,
+    from_onebot11,
     normalize,
 )
 from dxkuma_agent.config import SETTINGS
@@ -780,10 +781,7 @@ notice = on_notice(priority=10)
 
 
 def to_onebot12(event: Event) -> dict[str, Any]:
-    raw = event.model_dump()
-    detail = "group" if raw.get("group_id") else "private"
-    raw.setdefault("detail_type", detail)
-    return raw
+    return from_onebot11(event.model_dump())
 
 
 async def _is_admin(user_id: str) -> bool:
