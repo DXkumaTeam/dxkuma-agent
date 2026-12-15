@@ -370,6 +370,7 @@ class RoundService:
             sender_id=actor,
             sender_name="",
             text="",
+            synthetic=True,
         )
         batch = Batch(str(chat), [event])
         trigger = (
@@ -414,6 +415,7 @@ class RoundService:
             sender_name="",
             text=text,
             is_bot=is_bot,
+            synthetic=True,
         )
 
     async def callback_tick(self, chat: ChatKey, content: str) -> bool:
@@ -911,6 +913,7 @@ class RoundService:
                     pool="embedding",
                     path=path.value,
                 )
+            turns = [e for e in batch.events if not e.synthetic]
             entries = [
                 ArchiveEntry(
                     chat_id=str(chat),
@@ -922,7 +925,7 @@ class RoundService:
                     kind="turn",
                     seq=i,
                 )
-                for i, e in enumerate(batch.events)
+                for i, e in enumerate(turns)
             ] + [
                 ArchiveEntry(
                     chat_id=str(chat),

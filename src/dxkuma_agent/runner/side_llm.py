@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from any_llm import acompletion, aembedding
 from any_llm.types.completion import ChatCompletion
@@ -16,6 +17,19 @@ SIDE_SYSTEM = "你是离线批处理器，只按用户要求输出。"
 def provider_needs_key(provider: str) -> bool:
     """Anthropic 必须显式给 key；本地/自带环境凭据的 provider 可为空。"""
     return provider == "anthropic"
+
+
+def _normalize_api_base(provider: str, api_base: str | None) -> str | None:
+    """OpenAI 兼容 provider 的 base_url 缺路径时补 ``/v1``。
+
+    端点写成 ``http://host:8080`` 时 SDK 会请求 ``/embeddings``；llama.cpp 在该路径
+    返回原生列表，openai SDK 解析时抛 AttributeError。用户显式给了路径则不动。
+    """
+    if not api_base or provider.lower() not in {"openai", "llamacpp"}:
+        return api_base
+    if urlsplit(api_base).path in ("", "/"):
+        return api_base.rstrip("/") + "/v1"
+    return api_base
 
 
 class AnyLlmSide:
@@ -33,7 +47,7 @@ class AnyLlmSide:
     ) -> None:
         self._provider = provider
         self._model = model
-        self._api_base = api_base
+        self._api_base = _normalize_api_base(provider, api_base)
         self._api_key = api_key
         self._timeout = timeout
         self._max_tokens = max_tokens
@@ -118,7 +132,7 @@ class AnyLlmEmbedder:
     ) -> None:
         self._provider = provider
         self._model = model
-        self._api_base = api_base
+        self._api_base = _normalize_api_base(provider, api_base)
         self._api_key = api_key
 
     async def embed(self, texts: list[str]) -> list[list[float]]:

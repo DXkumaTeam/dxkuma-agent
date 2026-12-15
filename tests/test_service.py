@@ -184,6 +184,21 @@ async def test_committed_round_archives() -> None:
     assert kinds[-1] == "round_archived"
 
 
+async def test_callback_round_does_not_archive_synthetic_turn() -> None:
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, _ = service(Committer(), embedder=FakeEmbedder(), vectors=FakeVectors(), db=db)
+    try:
+        assert await svc.callback_tick(event().chat, "结果")
+        async with db.session() as s:
+            rows = (await s.execute(select(archive_t.c.role))).all()
+    finally:
+        await db.dispose()
+    assert [r[0] for r in rows] == ["assistant"]
+
+
 async def test_cost_cap_does_not_stop_reply() -> None:
     from dxkuma_agent.storage.cost import SqlCost
 
@@ -690,7 +705,7 @@ async def test_drive_tick_light_round_records_attempt() -> None:
         async def execute(
             self, round, events, tx, note=None, preamble="", energy=0.0, unlock=1.0
         ) -> None:
-            seen.append((round.trigger, preamble))
+            seen.append((round.trigger, preamble, [e.synthetic for e in events]))
             await super().execute(round, events, tx, note, preamble, energy, unlock)
 
     db = Database("sqlite+aiosqlite://")
@@ -705,6 +720,7 @@ async def test_drive_tick_light_round_records_attempt() -> None:
     finally:
         await db.dispose()
     assert seen and "当前时段" in seen[0][1]
+    assert seen[0][2] == [True]
     assert len(attempts) == 1
 
 

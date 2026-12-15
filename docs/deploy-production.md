@@ -52,7 +52,8 @@ DXKUMA_SIDE_MODEL=<旁路模型>
 # DXKUMA_SIDE_PROVIDER=openai
 # DXKUMA_SIDE_API_BASE=http://127.0.0.1:11434/v1
 # DXKUMA_SIDE_API_KEY=<独立 key 或 local>
-DXKUMA_EMBEDDING_URL=<embedding api_base>
+DXKUMA_EMBEDDING_URL=<embedding api_base，OpenAI 兼容端点带 /v1>
+# 只写 http://host:port 时 openai/llamacpp 会补 /v1
 DXKUMA_EMBEDDING_API_KEY=<key>
 # 本地 embedding：provider 用 ollama/vllm/openai 兼容服务，注意 dim 与模型一致
 # DXKUMA_EMBEDDING_PROVIDER=ollama

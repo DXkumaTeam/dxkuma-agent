@@ -56,7 +56,8 @@ compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一�
   30 天清理按 mtime prune（ADR-0035）。
 - `DXKUMA_CC_BIN` 指向可执行文件（默认 `claude`）
 - 运行时 `ANTHROPIC_BASE_URL`／`apiKeyHelper`
-- embedding（any-llm）：`DXKUMA_EMBEDDING_URL`（api_base；未设则 embed 阶段空过）、
+- embedding（any-llm）：`DXKUMA_EMBEDDING_URL`（api_base；未设则 embed 阶段空过；
+  `openai`/`llamacpp` 兼容端点若只写到端口、没带路径，自动补 `/v1`）、
   `DXKUMA_EMBEDDING_PROVIDER`（默认 openai）、`DXKUMA_EMBEDDING_MODEL`、
   `DXKUMA_EMBEDDING_API_KEY`、`DXKUMA_EMBEDDING_DIM`（建库冻结；同维度换 `DXKUMA_EMBEDDING_MODEL`
   由补扫按行内模型标记滚动重嵌，维度变了仍要重建 collection）

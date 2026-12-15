@@ -65,6 +65,14 @@ def test_render_batch_ordered_and_annotated() -> None:
     assert "（id=m1）" in out and "（id=m2）" in out
 
 
+def test_render_batch_marks_synthetic_trigger_not_user_message() -> None:
+    ev_syn = ev("drive:abc", "", synthetic=True)
+    out = render_batch([ev_syn])
+    assert "系统触发，非用户消息" in out
+    assert "id=drive:abc" in out
+    assert "（无正文）" in out
+
+
 def test_parse_payload_defaults_and_sent_content() -> None:
     p = parse_payload(
         {

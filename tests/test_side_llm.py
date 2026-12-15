@@ -96,3 +96,33 @@ async def test_embed_accepts_plain_list_response(monkeypatch) -> None:
         provider="openai", model="m", api_base=None, api_key="k"
     )
     assert await emb.embed(["x"]) == [[0.3]]
+
+
+async def test_embed_normalizes_base_url_to_v1(monkeypatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def fake(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[0.1])])
+
+    monkeypatch.setattr(side_llm, "aembedding", fake)
+    emb = side_llm.AnyLlmEmbedder(
+        provider="openai", model="m", api_base="http://host:8080", api_key="k"
+    )
+    await emb.embed(["x"])
+    assert calls[-1]["api_base"] == "http://host:8080/v1"
+    kept = side_llm.AnyLlmEmbedder(
+        provider="openai", model="m", api_base="http://host:8080/api/v1", api_key="k"
+    )
+    await kept.embed(["x"])
+    assert calls[-1]["api_base"] == "http://host:8080/api/v1"
+
+
+async def test_side_normalizes_base_url_to_v1(monkeypatch) -> None:
+    fake = completion("ok")
+    monkeypatch.setattr(side_llm, "acompletion", fake)
+    side = side_llm.AnyLlmSide(
+        provider="openai", model="m", api_base="http://host:8080/", api_key="k"
+    )
+    await side.analyze("x")
+    assert fake.kwargs["api_base"] == "http://host:8080/v1"

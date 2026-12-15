@@ -79,6 +79,8 @@ class InboundEvent:
     transport: Any = None
     at: float = field(default_factory=time.time)
     is_bot: bool = False
+    # 定时/回调/平台信号等内部合成的触发事件，不是用户发来的消息。
+    synthetic: bool = False
 
 
 @dataclass(frozen=True, slots=True)
