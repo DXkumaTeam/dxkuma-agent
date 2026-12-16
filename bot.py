@@ -4,6 +4,10 @@ import nonebot
 from nonebot.adapters.onebot.v11 import Adapter as OneBot11Adapter
 
 nonebot.init()
+
+from dxkuma_agent.entry_logging import install_stdlib_logging  # noqa: E402
+
+install_stdlib_logging()
 driver = nonebot.get_driver()
 driver.register_adapter(OneBot11Adapter)
 

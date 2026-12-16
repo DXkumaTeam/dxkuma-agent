@@ -35,7 +35,7 @@ async def scan(
         try:
             delivered = await tick(ChatKey.parse(chat_id), row["payload"]["content"])
         except Exception:
-            logger.debug("callback delivery failed", exc_info=True)
+            logger.warning("callback delivery failed", exc_info=True)
             delivered = False
         if delivered:
             await callbacks.done(row["id"])

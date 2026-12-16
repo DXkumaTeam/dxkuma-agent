@@ -496,7 +496,7 @@ async def _cleanup_loop() -> None:
                     datetime.now(UTC) - timedelta(days=SETTINGS.retention_days),
                 )
         except Exception:
-            logger.debug("cleanup failed", exc_info=True)
+            logger.warning("cleanup failed", exc_info=True)
         await asyncio.sleep(86400)
 
 
@@ -515,7 +515,7 @@ async def _escalation_loop() -> None:
                     await affect.apply_escalation(row["chat_id"], dv=dv, de=de)
                     await presence.advance_unanswered(row["id"], stage)
         except Exception:
-            logger.debug("escalation scan failed", exc_info=True)
+            logger.warning("escalation scan failed", exc_info=True)
         await asyncio.sleep(SETTINGS.unanswered_interval_seconds)
 
 
@@ -530,7 +530,7 @@ async def _linger_loop() -> None:
                     continue
                 await _service.linger_tick(dict(job))
         except Exception:
-            logger.debug("linger tick failed", exc_info=True)
+            logger.warning("linger tick failed", exc_info=True)
         await asyncio.sleep(SETTINGS.linger_tick_interval_seconds)
 
 
@@ -611,7 +611,7 @@ async def _drive_loop() -> None:
                     continue
                 await _service.drive_tick(chat, actor, path, intents)
         except Exception:
-            logger.debug("drive tick failed", exc_info=True)
+            logger.warning("drive tick failed", exc_info=True)
         await asyncio.sleep(SETTINGS.drive_interval_seconds)
 
 
@@ -671,7 +671,7 @@ async def _reflection_loop() -> None:
         try:
             await loop.run_once(allow=_trial_ok)
         except Exception:
-            logger.debug("reflection run failed", exc_info=True)
+            logger.warning("reflection run failed", exc_info=True)
 
 
 async def _callback_loop() -> None:
@@ -691,7 +691,7 @@ async def _callback_loop() -> None:
                 allow=_trial_ok,
             )
         except Exception:
-            logger.debug("callback scan failed", exc_info=True)
+            logger.warning("callback scan failed", exc_info=True)
         await asyncio.sleep(SETTINGS.callback_scan_interval_seconds)
 
 
@@ -713,7 +713,7 @@ async def _embedding_loop() -> None:
             if n and _audit is not None:
                 await _audit.write("embedding_swept", count=n)
         except Exception as exc:
-            logger.debug("embedding sweep failed", exc_info=True)
+            logger.warning("embedding sweep failed", exc_info=True)
             if _audit is not None:
                 await _audit.write("embedding_sweep_failed", error=type(exc).__name__)
 
@@ -742,7 +742,7 @@ async def _health_digest_loop() -> None:
                 if body:
                     await audit.write("health_digest", **body)
         except Exception:
-            logger.debug("health digest failed", exc_info=True)
+            logger.warning("health digest failed", exc_info=True)
         await asyncio.sleep(SETTINGS.health_digest_interval_seconds)
 
 
