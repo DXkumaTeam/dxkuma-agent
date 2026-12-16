@@ -781,7 +781,13 @@ notice = on_notice(priority=10)
 
 
 def to_onebot12(event: Event) -> dict[str, Any]:
-    return from_onebot11(event.model_dump())
+    # NoneBot11 预处理会从 message 里剥掉 @本人/回复段并改写进 to_me/reply；
+    # original_message 保留原始段，用它才能还原 mention 与 reply_to。
+    raw = event.model_dump()
+    original = raw.get("original_message")
+    if isinstance(original, list) and original:
+        raw["message"] = original
+    return from_onebot11(raw)
 
 
 async def _is_admin(user_id: str) -> bool:
@@ -973,7 +979,9 @@ async def _on_message(bot: Bot, event: Event) -> None:
     gate = _ensure_gate(bot.self_id)
     decision = await gate.check(inbound, _service.sent_log)
     if not decision.passed:
-        if inbound.chat.scope is Scope.GROUP:
+        if inbound.chat.scope is Scope.GROUP and (
+            decision.reason != "unaddressed" or bool(getattr(event, "to_me", False))
+        ):
             logger.warning(
                 "群消息未过寻址门 reason=%s chat=%s self_id=%s "
                 "text=%r segments=%r raw=%r",

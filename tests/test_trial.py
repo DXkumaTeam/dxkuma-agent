@@ -55,6 +55,27 @@ def test_to_onebot12_maps_onebot11_group_at() -> None:
     assert raw["message"][0] == {"type": "mention", "data": {"id": "10000"}}
 
 
+def test_to_onebot12_uses_original_message_when_nonebot_stripped_at() -> None:
+    class FakeEvent:
+        def model_dump(self) -> dict:
+            return {
+                "message_type": "group",
+                "group_id": 1106698850,
+                "message_id": 1,
+                "user_id": 2,
+                "to_me": True,
+                "message": [{"type": "text", "data": {"text": "说话"}}],
+                "original_message": [
+                    {"type": "at", "data": {"qq": "10000"}},
+                    {"type": "text", "data": {"text": " 说话"}},
+                ],
+            }
+
+    raw = er.to_onebot12(cast(Any, FakeEvent()))
+    assert raw["message"][0] == {"type": "mention", "data": {"id": "10000"}}
+    assert raw["message"][1] == {"type": "text", "data": {"text": " 说话"}}
+
+
 def test_parse_trial_target() -> None:
     assert ec._parse_trial_target(["group", "9"]) == "onebot12:group:9"
     assert ec._parse_trial_target(["private", "2"]) == "onebot12:private:2"
