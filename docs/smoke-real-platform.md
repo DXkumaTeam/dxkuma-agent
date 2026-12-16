@@ -56,7 +56,7 @@ HTTP 端口可访问。失败信号：403（token 不符）、1008 Missing X-Sel
 | 2 | 同一私聊连发两条 | 防抖合并为一批，回复引用最新 | 两次独立回合 |
 | 3 | 回复 bot 的上一条消息 | 正常再入；`quote_message_id` 指向该条 | 引用丢失 |
 | 4 | 群内 @bot | 正常回复；群消息进入上下文 | 无响应或自消息回环 |
-| 5 | 群内不 @ 发言（未 opt-in） | 无回复；`chat_activity.ambient_rate` 变化 | 意外插嘴 |
+| 5 | 群内不 @ 且不叫名字发言（未 opt-in） | 无回复；`chat_activity.ambient_rate` 变化 | 意外插嘴 |
 | 6 | 群管理员发 `/setslowinterrupt on` 后 @bot 再让第三人说话 | 能量窗内可能插句嘴；`decision` 记 `slow_interrupt` | 非管理员也能开；窗口外插嘴 |
 | 7 | 对 bot 消息加表情、戳一戳 bot | 走 reactive；审计 `reaction_sent`/`poke_sent` | 被当成环境信号或忽略 |
 | 8 | 告诉 bot 一个事实，重启进程后再问 | 重启后能召回该事实 | 重启丢失、启动报恢复错误 |

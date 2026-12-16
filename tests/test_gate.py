@@ -72,6 +72,25 @@ async def test_group_unaddressed_blocked() -> None:
     assert not d.passed and d.reason == "unaddressed"
 
 
+async def test_group_name_in_text_passes() -> None:
+    g = MinimalGate(SELF, names=("迪拉熊",))
+    e = ev(text="迪拉熊在干什么", segments=[{"type": "text"}])
+    assert (await g.check(e, InMemorySentLog())).passed
+
+
+async def test_group_name_match_is_casefolded_and_trimmed() -> None:
+    g = MinimalGate(SELF, names=("  DilaBear ", ""))
+    e = ev(text="dilabear 在吗", segments=[{"type": "text"}])
+    assert (await g.check(e, InMemorySentLog())).passed
+
+
+async def test_group_other_name_still_unaddressed() -> None:
+    g = MinimalGate(SELF, names=("迪拉熊",))
+    assert (await g.check(ev(text="小熊在吗"), InMemorySentLog())).reason == (
+        "unaddressed"
+    )
+
+
 def test_seen_ring_bounded() -> None:
     g = MinimalGate(SELF, seen_limit=2)
     g._remember("a")

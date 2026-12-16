@@ -66,6 +66,11 @@ def _json[T](name: str, default: T) -> T:
     return json.loads(raw) if raw else default
 
 
+def _bot_names() -> tuple[str, ...]:
+    raw = os.environ.get("DXKUMA_BOT_NAMES", "迪拉熊")
+    return tuple(name.strip() for name in raw.split(",") if name.strip())
+
+
 def _fallbacks() -> list[dict[str, Any]]:
     raw = os.environ.get("DXKUMA_MULTIMODAL_FALLBACKS")
     if raw:
@@ -337,6 +342,7 @@ class Settings:
         os.environ.get("DXKUMA_CROSS_PLATFORM_PULL_PREEMPTIBLE", "1") != "0"
     )
     personality: str = os.environ.get("DXKUMA_PERSONALITY", "default")
+    bot_names: tuple[str, ...] = field(default_factory=_bot_names)
     admin_ids: str = os.environ.get("DXKUMA_ADMIN_IDS", "")
     trial_mode: bool = os.environ.get("DXKUMA_TRIAL_MODE", "0") != "0"
     audit_export_dir: str = os.environ.get("DXKUMA_AUDIT_EXPORT_DIR", "data/audit")

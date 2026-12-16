@@ -18,7 +18,7 @@ commit 校验 → 批量 embedding（≤16）→ archive；墙钟中断、Stop c
 
 ## 已定行为
 
-- 最小闸：自身/重复/空批；私聊直过；群聊仅 @ 或引用已发消息。
+- 最小闸：自身/重复/空批；私聊直过；群聊仅 @、引用已发消息或文本包含 `DXKUMA_BOT_NAMES` 中的机器人名字（默认 `迪拉熊`）。
 - 发送前预留（at-most-once），失败释放；commit 必须覆盖本轮全部 `message_id`。
 - Stop 钩子在脏状态时最多拦两次，仍未 commit 则降级；墙钟到点 interrupt 并降级。
 - crash 后启动恢复：悬挂回合标 failed、写 `ingest_job` 注记，下回合注入失败提示。

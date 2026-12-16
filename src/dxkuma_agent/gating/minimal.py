@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from dxkuma_agent.domain import InboundEvent, Scope
@@ -15,11 +16,24 @@ class GateDecision:
     reason: str = ""
 
 
+def called_by_name(text: str, names: Iterable[str]) -> bool:
+    """群消息文本里出现任一配置名字（大小写不敏感）即视为被寻址。"""
+    folded = text.casefold()
+    return any(name.casefold() in folded for name in names)
+
+
 class MinimalGate:
-    def __init__(self, self_id: str, *, seen_limit: int = 4096) -> None:
+    def __init__(
+        self,
+        self_id: str,
+        *,
+        seen_limit: int = 4096,
+        names: Iterable[str] = (),
+    ) -> None:
         self._self_id = self_id
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._limit = seen_limit
+        self._names = tuple(name.strip() for name in names if name.strip())
 
     @property
     def self_id(self) -> str:
@@ -49,5 +63,7 @@ class MinimalGate:
         ):
             return GateDecision(True)
         if event.reply_to and await sent_log.by_message(event.reply_to) is not None:
+            return GateDecision(True)
+        if called_by_name(event.text, self._names):
             return GateDecision(True)
         return GateDecision(False, "unaddressed")

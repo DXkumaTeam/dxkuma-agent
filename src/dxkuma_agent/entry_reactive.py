@@ -879,7 +879,7 @@ def _note_source(chat_id: str, is_bot: bool) -> bool:
 def _ensure_gate(self_id: str) -> MinimalGate:
     global _gate
     if _gate is None or _gate.self_id != self_id:
-        _gate = MinimalGate(self_id)
+        _gate = MinimalGate(self_id, names=SETTINGS.bot_names)
     return _gate
 
 

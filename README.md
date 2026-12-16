@@ -89,6 +89,7 @@ compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一�
   （JSON 有序 `[{model,kinds}]`，逐条描述兜底，同样仅 image）；旧 `DXKUMA_MULTIMODAL_MODEL` /
   `DXKUMA_MULTIMODAL_MODEL_MEDIA_KINDS` 作为单条兜底兼容。
 - 管理/护栏：`DXKUMA_ADMIN_IDS`（逗号分隔的初始监护人 QQ，仅名单为空时播种；两侧都空则任何人可管理，用 `/admin add|remove` 增删）、
+  `DXKUMA_BOT_NAMES`（逗号分隔的群内名字，文本包含任一名字即视为被寻址，默认 `迪拉熊`；留空关闭）、
   `DXKUMA_RECALL_WINDOW_SECONDS`（默认 120）、`DXKUMA_SELF_RECALL_PER_MINUTE`（默认 10）、
   `DXKUMA_LOOP_BREAKER_THRESHOLD`（连续智能体源事件上限，默认 5，人源事件清零，0 关闭）、
   `DXKUMA_EDIT_PER_MINUTE`（默认 10）、`DXKUMA_EDIT_MAX_PER_MESSAGE`（默认 3，0 为不限）、

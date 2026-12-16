@@ -11,6 +11,15 @@ def test_settings_affect_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.affect.lock_start == 0.6
 
 
+def test_bot_names_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DXKUMA_BOT_NAMES", raising=False)
+    assert Settings().bot_names == ("迪拉熊",)
+    monkeypatch.setenv("DXKUMA_BOT_NAMES", " 迪拉熊 , DilaBear ,")
+    assert Settings().bot_names == ("迪拉熊", "DilaBear")
+    monkeypatch.setenv("DXKUMA_BOT_NAMES", "")
+    assert Settings().bot_names == ()
+
+
 def test_prod_requires_postgres() -> None:
     s = Settings(
         environment="prod",
