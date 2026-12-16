@@ -972,6 +972,14 @@ async def _on_message(bot: Bot, event: Event) -> None:
     gate = _ensure_gate(bot.self_id)
     decision = await gate.check(inbound, _service.sent_log)
     if not decision.passed:
+        if inbound.chat.scope is Scope.GROUP:
+            logger.info(
+                "群消息未过寻址门 reason=%s chat=%s self_id=%s segments=%s",
+                decision.reason,
+                inbound.chat,
+                bot.self_id,
+                [(s.get("type"), s.get("data")) for s in inbound.segments],
+            )
         if inbound.chat.scope is Scope.GROUP and decision.reason == "unaddressed":
             await _service.slow_interrupt(inbound)
         return
