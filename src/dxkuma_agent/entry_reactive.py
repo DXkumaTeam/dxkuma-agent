@@ -959,7 +959,8 @@ async def _on_message(bot: Bot, event: Event) -> None:
         return
     if event.get_plaintext().strip().startswith(("/forget", "/trial")):
         return
-    inbound = normalize(to_onebot12(event))
+    raw = to_onebot12(event)
+    inbound = normalize(raw)
     if inbound is None:
         return
     if _note_source(str(inbound.chat), inbound.is_bot):
@@ -973,12 +974,15 @@ async def _on_message(bot: Bot, event: Event) -> None:
     decision = await gate.check(inbound, _service.sent_log)
     if not decision.passed:
         if inbound.chat.scope is Scope.GROUP:
-            logger.info(
-                "群消息未过寻址门 reason=%s chat=%s self_id=%s segments=%s",
+            logger.warning(
+                "群消息未过寻址门 reason=%s chat=%s self_id=%s "
+                "text=%r segments=%r raw=%r",
                 decision.reason,
                 inbound.chat,
                 bot.self_id,
-                [(s.get("type"), s.get("data")) for s in inbound.segments],
+                inbound.text,
+                inbound.segments,
+                raw.get("message"),
             )
         if inbound.chat.scope is Scope.GROUP and decision.reason == "unaddressed":
             await _service.slow_interrupt(inbound)
