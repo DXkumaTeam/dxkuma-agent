@@ -183,6 +183,7 @@ async def _start() -> None:
             dim=SETTINGS.embedding_dim,
         )
     await _vectors.ensure_collections()
+    _embedder = None
     if SETTINGS.embedding_url:
         _embedder = AnyLlmEmbedder(
             provider=SETTINGS.embedding_provider,
@@ -482,7 +483,9 @@ async def _start() -> None:
     _drive_task = asyncio.create_task(_drive_loop())
     _reflection_task = asyncio.create_task(_reflection_loop())
     _callback_task = asyncio.create_task(_callback_loop())
-    _embedding_task = asyncio.create_task(_embedding_loop())
+    _embedding_task = (
+        asyncio.create_task(_embedding_loop()) if _embedder is not None else None
+    )
     _health_digest_task = asyncio.create_task(_health_digest_loop())
 
 

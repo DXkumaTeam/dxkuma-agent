@@ -1495,3 +1495,24 @@ async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
         await first.close()
         await restarted.close()
         await db.dispose()
+
+
+async def test_round_archives_without_embedder() -> None:
+    from dxkuma_agent.storage.tables import archive as archive_t
+    from dxkuma_agent.storage.tables import archive_hold as hold_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    vec = FakeVectors()
+    svc, _ = service(Committer(), db=db, vectors=vec, embedder=None)
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            rows = (await s.execute(select(archive_t.c.content))).scalars().all()
+            holds = (await s.execute(select(hold_t.c.chat_id))).scalars().all()
+    finally:
+        await db.dispose()
+    assert sorted(rows) == ["hey", "hi"]
+    assert holds == ["test:private:c1"]
+    assert vec.rows == []

@@ -1000,10 +1000,11 @@ class RoundService:
                 except Exception as exc:
                     await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
-        if self._db and self._vectors and self._embedder and not ephemeral:
+        if self._db and not ephemeral:
             chat = batch.events[0].chat
-            embed_archive = not await self._embed_over()
-            if not embed_archive:
+            can_embed = self._vectors is not None and self._embedder is not None
+            embed_archive = can_embed and not await self._embed_over()
+            if can_embed and not embed_archive:
                 await self._audit.write(
                     "cost_rejected",
                     chat_id=rnd.chat_id,
@@ -1040,7 +1041,7 @@ class RoundService:
                     await write_archive(
                         self._db,
                         entries,
-                        vectors=self._vectors,
+                        vectors=self._vectors if embed_archive else None,
                         embedder=self._embedder if embed_archive else None,
                         threshold=self._cfg.archive_threshold,
                         model=self._cfg.embed_model,
