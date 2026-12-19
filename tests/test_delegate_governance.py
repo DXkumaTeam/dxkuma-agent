@@ -93,7 +93,7 @@ async def test_scan_retries_then_marks_dead() -> None:
     audit = MemoryAudit()
     tried = []
 
-    async def tick(chat, content) -> bool:
+    async def tick(chat, content, _job_id) -> bool:
         tried.append(content)
         raise RuntimeError("down")
 

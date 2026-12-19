@@ -25,7 +25,7 @@ async def test_scan_skips_disallowed_without_consuming_attempt(
     await callbacks.add(chat, content="x", fire_at=now - timedelta(seconds=1))
     seen: list[str] = []
 
-    async def tick(chat_key: object, content: str) -> bool:
+    async def tick(chat_key: object, content: str, _job_id: str) -> bool:
         seen.append(str(chat_key))
         return True
 
@@ -56,7 +56,7 @@ async def test_scan_allowed_delivers(db: Database) -> None:
     chat = "onebot12:private:1"
     await callbacks.add(chat, content="x", fire_at=now - timedelta(seconds=1))
 
-    async def tick(_chat_key: object, _content: str) -> bool:
+    async def tick(_chat_key: object, _content: str, _job_id: str) -> bool:
         return True
 
     async def allow(_chat_id: str) -> bool:

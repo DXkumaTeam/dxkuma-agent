@@ -26,7 +26,7 @@ from dxkuma_agent.gating.pipeline import (
 from dxkuma_agent.memory.affect import AffectState
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
-from dxkuma_agent.memory.sent_log import SentLog
+from dxkuma_agent.memory.sent_log import SentLog, idempotency_key
 from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.memory.trigger import match
 from dxkuma_agent.memory.vectors import VectorStore
@@ -447,11 +447,31 @@ class RoundService:
             transport=transport,
         )
 
-    async def callback_tick(self, chat: ChatKey, content: str) -> bool:
+    async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
+        """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
+        for index in range(self._max_sends):
+            rec = await self._sent_log.by_key(idempotency_key(chat_id, job_id, index))
+            if rec is not None:
+                return "sent" if rec.message_id is not None else "uncertain"
+        return None
+
+    async def callback_tick(
+        self, chat: ChatKey, content: str, job_id: str | None = None
+    ) -> bool:
         """委托完成：无门控（履约）再入一次全量上下文回合。"""
         async with self._dispatcher.exclusive(str(chat)) as admitted:
             if not admitted:
                 return False
+            if job_id is not None:
+                state = await self._job_send_state(str(chat), job_id)
+                if state is not None:
+                    await self._audit.write(
+                        "callback_recovered",
+                        chat_id=str(chat),
+                        callback_id=job_id,
+                        send_state=state,
+                    )
+                    return True
             transport, ready = self._resolve_transport(chat)
             if not ready:
                 return False
@@ -467,6 +487,7 @@ class RoundService:
                 round_trigger=TriggerKind.CALLBACK,
                 skip_delay=True,
                 extra="后台任务结果：\n" + content,
+                idempotency_scope=job_id,
             )
 
     async def environment_tick(
@@ -603,6 +624,7 @@ class RoundService:
     async def linger_tick(self, job: dict) -> None:
         """linger 作业到点：周期触发再过一次统一两级门。"""
         payload = job["payload"]
+        job_id = str(job["id"])
         chat = ChatKey(
             payload["platform"], Scope(payload["scope"]), payload["native_id"]
         )
@@ -612,6 +634,19 @@ class RoundService:
             transport, ready = self._resolve_transport(chat)
             if not ready:
                 return
+            if self._schedule:
+                if not await self._schedule.claim(job_id):
+                    return
+                state = await self._job_send_state(job["chat_id"], job_id)
+                if state is not None:
+                    await self._audit.write(
+                        "linger_recovered",
+                        chat_id=job["chat_id"],
+                        job_id=job_id,
+                        send_state=state,
+                    )
+                    await self._schedule.finish(job_id)
+                    return
             actor = payload.get("actor") or ""
             event = self._synthetic(chat, actor, "linger", "", transport=transport)
             batch = Batch(job["chat_id"], [event])
@@ -624,10 +659,11 @@ class RoundService:
                     TriggerPath.SLOW_INTERRUPT,
                     round_trigger=TriggerKind.FOLLOWUP,
                     skip_delay=True,
+                    idempotency_scope=job_id,
                 )
             finally:
                 if self._schedule:
-                    await self._schedule.finish(job["id"])
+                    await self._schedule.finish(job_id)
 
     async def _gate(
         self,
@@ -712,6 +748,7 @@ class RoundService:
         intents: list | None = None,
         extra: str | None = None,
         energy_boost: float = 0.0,
+        idempotency_scope: str | None = None,
     ) -> bool:
         pipeline = Pipeline()
         pipeline.enter(Phase.GATE)
@@ -789,7 +826,11 @@ class RoundService:
         pipeline.enter(Phase.ASSEMBLE)
         rnd = Round(chat_id=batch.chat_id, trigger=round_trigger)
         tx = RoundTransaction(
-            rnd, self._sent_log, self._audit, max_sends=self._max_sends
+            rnd,
+            self._sent_log,
+            self._audit,
+            max_sends=self._max_sends,
+            idempotency_scope=idempotency_scope,
         )
         if self._round_store:
             await self._round_store.create(rnd)

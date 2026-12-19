@@ -76,7 +76,7 @@ class SqlCallbacks:
                 (
                     await s.execute(
                         select(cb_t)
-                        .where(cb_t.c.state == "pending")
+                        .where(cb_t.c.state.in_(("pending", "claimed")))
                         .where((cb_t.c.fire_at.is_(None)) | (cb_t.c.fire_at <= now))
                         .order_by(cb_t.c.created_at)
                     )
@@ -85,6 +85,20 @@ class SqlCallbacks:
                 .all()
             )
         return list(rows)
+
+    async def claim(self, callback_id: str) -> bool:
+        """执行副作用前认领作业；已认领的崩溃遗留作业允许重新认领。"""
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(cb_t)
+                    .where(cb_t.c.id == callback_id)
+                    .where(cb_t.c.state.in_(("pending", "claimed")))
+                    .values(state="claimed")
+                ),
+            )
+        return bool(result.rowcount)
 
     async def done(self, callback_id: str) -> None:
         async with self._db.session() as s:
@@ -119,6 +133,7 @@ class SqlCallbacks:
                     update(cb_t)
                     .where(cb_t.c.id == callback_id)
                     .values(
+                        state="pending",
                         attempts=attempts,
                         fire_at=now + timedelta(seconds=backoff_seconds * attempts),
                     )

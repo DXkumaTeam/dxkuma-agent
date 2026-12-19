@@ -12,7 +12,7 @@ from dxkuma_agent.storage.callbacks import SqlCallbacks
 
 logger = logging.getLogger(__name__)
 
-Tick = Callable[[ChatKey, str], Awaitable[bool]]
+Tick = Callable[[ChatKey, str, str], Awaitable[bool]]
 
 
 async def scan(
@@ -32,8 +32,12 @@ async def scan(
             continue
         if is_busy(chat_id):
             continue
+        if not await callbacks.claim(row["id"]):
+            continue
         try:
-            delivered = await tick(ChatKey.parse(chat_id), row["payload"]["content"])
+            delivered = await tick(
+                ChatKey.parse(chat_id), row["payload"]["content"], row["id"]
+            )
         except Exception:
             logger.warning("callback delivery failed", exc_info=True)
             delivered = False

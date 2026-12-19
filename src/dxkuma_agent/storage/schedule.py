@@ -61,7 +61,7 @@ class SqlSchedule:
                     await s.execute(
                         select(job_t)
                         .where(job_t.c.kind == kind)
-                        .where(job_t.c.state == "pending")
+                        .where(job_t.c.state.in_(("pending", "claimed")))
                         .where(job_t.c.fire_at <= now)
                         .order_by(job_t.c.fire_at)
                     )
@@ -70,6 +70,20 @@ class SqlSchedule:
                 .all()
             )
         return list(rows)
+
+    async def claim(self, job_id: str) -> bool:
+        """执行副作用前认领作业；已认领的崩溃遗留作业允许重新认领。"""
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(job_t)
+                    .where(job_t.c.id == job_id)
+                    .where(job_t.c.state.in_(("pending", "claimed")))
+                    .values(state="claimed", updated_at=datetime.now(UTC))
+                ),
+            )
+        return bool(result.rowcount)
 
     async def finish(self, job_id: str, state: str = "done") -> None:
         async with self._db.session() as s:

@@ -134,12 +134,13 @@ def service(
     cap_proactive: int = 0,
     cap_embedding: int = 0,
     concurrency: int = 2,
+    sent_log=None,
 ) -> tuple[RoundService, MemoryAudit]:
     audit = MemoryAudit()
     return (
         RoundService(
             executor,
-            InMemorySentLog(),
+            sent_log if sent_log is not None else InMemorySentLog(),
             audit,
             max_sends=4,
             wall_seconds=wall,
@@ -1277,4 +1278,205 @@ async def test_callback_silent_commit_is_delivered() -> None:
         assert any(r["kind"] == "round_archived" for r in audit.rows)
     finally:
         await svc.close()
+        await db.dispose()
+
+
+class JobSender:
+    def __init__(self) -> None:
+        self.rounds: list[str] = []
+
+    async def execute(self, round, events, tx, *args, **kwargs) -> None:
+        self.rounds.append(round.id)
+        message_id = f"m{len(self.rounds)}"
+        key = await tx.send("结果")
+        await tx.sent(key, message_id)
+        await tx.commit(
+            CommitPayload(
+                events=[
+                    EventEntry(
+                        participants=["u1"],
+                        description="hi",
+                        occurred_at=datetime.now(),
+                    )
+                ],
+                sent=[
+                    SentEntry(
+                        message_id=message_id,
+                        content="结果",
+                        chat_id=round.chat_id,
+                        sent_at=datetime.now(),
+                    )
+                ],
+            )
+        )
+
+
+async def test_callback_crash_after_send_before_confirm_does_not_resend() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    sender = JobSender()
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    cb_id = await calls.add(
+        str(event().chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    original_done = calls.done
+    crashed = False
+
+    async def crash_before_done(callback_id: str) -> None:
+        nonlocal crashed
+        if not crashed:
+            crashed = True
+            raise RuntimeError("crash before confirm")
+        await original_done(callback_id)
+
+    calls.done = crash_before_done  # type: ignore[method-assign]
+    try:
+        first, audit = service(sender, db=db, sent_log=SqlSentLog(db))
+        with pytest.raises(RuntimeError):
+            await scan(
+                calls,
+                first.callback_tick,
+                audit,
+                now=now,
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=0,
+            )
+        assert len(sender.rounds) == 1
+        restarted, audit = service(sender, db=db, sent_log=SqlSentLog(db))
+        await scan(
+            calls,
+            restarted.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        assert len(sender.rounds) == 1
+        assert await calls.due(now + timedelta(seconds=1)) == []
+        async with db.session() as s:
+            from dxkuma_agent.storage.tables import callback as cb_t
+
+            state = (
+                await s.execute(select(cb_t.c.state).where(cb_t.c.id == cb_id))
+            ).scalar_one()
+        assert state == "delivered"
+    finally:
+        await first.close()
+        await db.dispose()
+
+
+async def test_callback_uncertain_reserve_is_not_resent() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    chat_id = str(event().chat)
+    cb_id = await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    await sent_log.reserve(
+        idempotency_key(chat_id, cb_id, 0),
+        round_id="old-round",
+        chat_id=chat_id,
+        content="结果",
+    )
+    try:
+        svc, audit = service(sender, db=db, sent_log=sent_log)
+        await scan(
+            calls,
+            svc.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        assert sender.rounds == []
+        assert await calls.due(now + timedelta(seconds=1)) == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    chat = event().chat
+    sender = JobSender()
+    sch = SqlSchedule(db)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    original_finish = sch.finish
+    crashed = False
+
+    async def crash_before_finish(job_id: str, state: str = "done") -> None:
+        nonlocal crashed
+        if not crashed:
+            crashed = True
+            raise RuntimeError("crash before finish")
+        await original_finish(job_id, state=state)
+
+    sch.finish = crash_before_finish  # type: ignore[method-assign]
+    try:
+        first, _ = service(
+            sender,
+            db=db,
+            sent_log=SqlSentLog(db),
+            schedule=sch,
+            rng=lambda: 1.0,
+        )
+        with pytest.raises(RuntimeError):
+            await first.linger_tick(dict(jobs[0]))
+        assert len(sender.rounds) == 1
+        restarted, _ = service(
+            sender,
+            db=db,
+            sent_log=SqlSentLog(db),
+            schedule=SqlSchedule(db),
+            rng=lambda: 1.0,
+        )
+        recovered = await SqlSchedule(db).due(now)
+        assert len(recovered) == 1
+        await restarted.linger_tick(dict(recovered[0]))
+        assert len(sender.rounds) == 1
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert state == "done"
+    finally:
+        await first.close()
+        await restarted.close()
         await db.dispose()

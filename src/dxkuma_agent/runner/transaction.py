@@ -23,11 +23,13 @@ class RoundTransaction:
         audit: AuditSink,
         *,
         max_sends: int = 4,
+        idempotency_scope: str | None = None,
     ) -> None:
         self.round = round
         self.sent_log = sent_log
         self.audit = audit
         self.max_sends = max_sends
+        self._idempotency_scope = idempotency_scope
         self._index = 0
         self._degraded = False
         self._lock = asyncio.Lock()
@@ -51,7 +53,11 @@ class RoundTransaction:
         async with self._lock:
             if self.round.sends >= self.max_sends:
                 raise TransactionError("MAX_SENDS_PER_TURN")
-            key = idempotency_key(self.round.chat_id, self.round.id, self._index)
+            key = idempotency_key(
+                self.round.chat_id,
+                self._idempotency_scope or self.round.id,
+                self._index,
+            )
             self._index += 1
             self.round.sends += 1
             try:
