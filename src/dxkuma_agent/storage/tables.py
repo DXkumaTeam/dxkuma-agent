@@ -307,6 +307,7 @@ sent = Table(
     Column("key", String(32), primary_key=True),
     Column("round_id", String(32), nullable=False, index=True),
     _chat(),
+    Column("job_id", String(64), index=True),
     Column("message_id", String(128), unique=True),
     Column("content", Text, nullable=False),
     Column("expects_reply", Boolean, nullable=False, default=False),

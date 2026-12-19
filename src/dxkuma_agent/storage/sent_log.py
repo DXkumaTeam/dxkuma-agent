@@ -23,11 +23,13 @@ class SqlSentLog:
         content: str,
         expects_reply: bool = False,
         quote_message_id: str | None = None,
+        job_id: str | None = None,
     ) -> SentRecord:
         row = sent.insert().values(
             key=key,
             round_id=round_id,
             chat_id=chat_id,
+            job_id=job_id,
             content=content,
             expects_reply=expects_reply,
             quote_message_id=quote_message_id,
@@ -45,6 +47,7 @@ class SqlSentLog:
             content=content,
             expects_reply=expects_reply,
             quote_message_id=quote_message_id,
+            job_id=job_id,
         )
 
     async def commit(self, key: str, message_id: str) -> None:
@@ -61,6 +64,13 @@ class SqlSentLog:
         async with self._db.session() as s:
             rows = (
                 await s.execute(select(sent).where(sent.c.round_id == round_id))
+            ).mappings()
+            return [self._record(r) for r in rows]
+
+    async def by_job(self, job_id: str) -> list[SentRecord]:
+        async with self._db.session() as s:
+            rows = (
+                await s.execute(select(sent).where(sent.c.job_id == job_id))
             ).mappings()
             return [self._record(r) for r in rows]
 
@@ -128,4 +138,5 @@ class SqlSentLog:
             sent_at=row["created_at"],
             recalled=bool(row["recalled"]),
             edit_count=int(row["edit_count"]),
+            job_id=row.get("job_id"),
         )

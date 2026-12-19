@@ -135,6 +135,7 @@ def service(
     cap_embedding: int = 0,
     concurrency: int = 2,
     sent_log=None,
+    max_sends: int = 4,
 ) -> tuple[RoundService, MemoryAudit]:
     audit = MemoryAudit()
     return (
@@ -142,7 +143,7 @@ def service(
             executor,
             sent_log if sent_log is not None else InMemorySentLog(),
             audit,
-            max_sends=4,
+            max_sends=max_sends,
             wall_seconds=wall,
             concurrency=concurrency,
             queue_limit=10,
@@ -1410,6 +1411,7 @@ async def test_callback_uncertain_reserve_is_not_resent() -> None:
         round_id="old-round",
         chat_id=chat_id,
         content="结果",
+        job_id=cb_id,
     )
     try:
         svc, audit = service(sender, db=db, sent_log=sent_log)
@@ -1516,3 +1518,63 @@ async def test_round_archives_without_embedder() -> None:
     assert sorted(rows) == ["hey", "hi"]
     assert holds == ["test:private:c1"]
     assert vec.rows == []
+
+
+async def test_callback_recovery_finds_high_index_sent_record() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    rounds: list[str] = []
+
+    class FailThenSend:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            rounds.append(round.id)
+            failed = await tx.send("bad")
+            await tx.send_failed(failed, reason="boom")
+            key = await tx.send("ok")
+            await tx.sent(key, "m1")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="m1",
+                            content="ok",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                        )
+                    ],
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    try:
+        first, _ = service(
+            FailThenSend(),
+            db=db,
+            sent_log=SqlSentLog(db),
+            max_sends=1,
+        )
+        assert await first.callback_tick(chat, "结果", job_id="job-high-index")
+        assert len(rounds) == 1
+        restarted, _ = service(
+            FailThenSend(),
+            db=db,
+            sent_log=SqlSentLog(db),
+            max_sends=1,
+        )
+        assert await restarted.callback_tick(chat, "结果", job_id="job-high-index")
+        assert len(rounds) == 1
+    finally:
+        await first.close()
+        await restarted.close()
+        await db.dispose()

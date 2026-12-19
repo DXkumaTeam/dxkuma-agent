@@ -28,6 +28,7 @@ class SentRecord:
     sent_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     recalled: bool = False
     edit_count: int = 0
+    job_id: str | None = None
 
 
 class SentLog(Protocol):
@@ -40,6 +41,7 @@ class SentLog(Protocol):
         content: str,
         expects_reply: bool = False,
         quote_message_id: str | None = None,
+        job_id: str | None = None,
     ) -> SentRecord: ...
 
     async def commit(self, key: str, message_id: str) -> None: ...
@@ -47,6 +49,8 @@ class SentLog(Protocol):
     async def release(self, key: str) -> None: ...
 
     async def by_round(self, round_id: str) -> list[SentRecord]: ...
+
+    async def by_job(self, job_id: str) -> list[SentRecord]: ...
 
     async def by_message(self, message_id: str) -> SentRecord | None: ...
 
@@ -76,6 +80,7 @@ class InMemorySentLog:
         content: str,
         expects_reply: bool = False,
         quote_message_id: str | None = None,
+        job_id: str | None = None,
     ) -> SentRecord:
         if key in self._rows:
             raise DuplicateSend(key)
@@ -87,6 +92,7 @@ class InMemorySentLog:
             content=content,
             expects_reply=expects_reply,
             quote_message_id=quote_message_id,
+            job_id=job_id,
         )
         self._rows[key] = rec
         return rec
@@ -99,6 +105,9 @@ class InMemorySentLog:
 
     async def by_round(self, round_id: str) -> list[SentRecord]:
         return [r for r in self._rows.values() if r.round_id == round_id]
+
+    async def by_job(self, job_id: str) -> list[SentRecord]:
+        return [r for r in self._rows.values() if r.job_id == job_id]
 
     async def by_message(self, message_id: str) -> SentRecord | None:
         return next(

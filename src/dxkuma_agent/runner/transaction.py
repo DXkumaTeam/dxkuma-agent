@@ -68,6 +68,7 @@ class RoundTransaction:
                     content=content,
                     expects_reply=expects_reply,
                     quote_message_id=quote_message_id,
+                    job_id=self._idempotency_scope,
                 )
             except BaseException:
                 self.round.sends = max(0, self.round.sends - 1)
