@@ -169,7 +169,11 @@ async def test_bot_loop_breaker_covers_interactions(monkeypatch) -> None:
                 }
             ),
         )
-    assert ticks == [("onebot12:group:g1", "[戳一戳]", {"is_bot": True})]
+    assert len(ticks) == 1
+    chat_id, text, kwargs = ticks[0]
+    assert (chat_id, text) == ("onebot12:group:g1", "[戳一戳]")
+    assert kwargs["is_bot"] is True
+    assert isinstance(kwargs["transport"], FakeBot)
 
 
 async def test_self_poke_goes_reactive(monkeypatch) -> None:
