@@ -19,7 +19,8 @@ uv run ty check .
 ```
 
 - 真机冒烟：按 [`docs/smoke-real-platform.md`](docs/smoke-real-platform.md) 执行；入口
-  `uv run python bot.py`（OneBot 11 反向 WS `/onebot/v11/ws`）。
+  `uv run python bot.py`（OneBot 11 反向 WS `/onebot/v11/ws`；HTTP 上报签名用
+  `ONEBOT_V11_SECRET`）。
 - 契约：需真实 `claude` 与鉴权，`uv run pytest -m contract`；旁路用例另需 `DXKUMA_SIDE_MODEL`，
   embedding 契约另需 `DXKUMA_EMBEDDING_URL`/`KEY`，视觉网关不支持时 xfail。
 - 检索回归：`uv run python scripts/eval_retrieval.py`（recall@3/MRR，低于门槛退出 1；

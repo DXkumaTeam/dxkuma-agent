@@ -5,8 +5,10 @@ from nonebot.adapters.onebot.v11 import Adapter as OneBot11Adapter
 
 nonebot.init()
 
+from dxkuma_agent.entry_auth import validate_onebot_auth  # noqa: E402
 from dxkuma_agent.entry_logging import install_stdlib_logging  # noqa: E402
 
+validate_onebot_auth()
 install_stdlib_logging()
 driver = nonebot.get_driver()
 driver.register_adapter(OneBot11Adapter)

@@ -45,6 +45,7 @@ DRIVER=~fastapi
 HOST=0.0.0.0
 PORT=8080
 ONEBOT_V11_ACCESS_TOKEN=<随机长串>
+ONEBOT_V11_SECRET=<随机长串，HTTP 上报签名密钥>
 DXKUMA_ADMIN_IDS=<管理员QQ>
 DXKUMA_TRIAL_MODE=1
 ANTHROPIC_BASE_URL=<网关或官方>
@@ -109,6 +110,9 @@ DXKUMA_COST_CAP_EMBEDDING=500
 compose 会把 `PORT` 发布到主机。OneBot 在不同主机时，只对该来源放行端口，并保留 Bearer token；
 同一主机同网络时可不发布，直接连 `bot:8080`。OneBot 反向 WS 地址：
 `ws://<host>:<PORT>/onebot/v11/ws`，`Authorization: Bearer <token>`，并带 `X-Self-ID`。
+适配器同时开放 HTTP 上报入口 `/onebot/v11/`、`/onebot/v11/http`，使用独立的
+`ONEBOT_V11_SECRET` 校验 `X-Signature: sha1=...`；不用 HTTP 上报时也应在网络层限制来源，
+且生产启动强制要求 token 与 secret 均为非占位值。
 
 ## 4. 首次启动
 
