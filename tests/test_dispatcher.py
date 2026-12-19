@@ -125,3 +125,38 @@ async def test_close_cancels() -> None:
     await d.submit(event("c1"))
     await asyncio.sleep(0)
     await d.close()
+
+
+async def test_close_waits_for_exclusive_holder() -> None:
+    async def handler(batch: Batch) -> None:
+        await asyncio.sleep(0)
+
+    d = make(handler)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    exited = False
+
+    async def holder() -> None:
+        nonlocal exited
+        async with d.exclusive("test:private:c1") as admitted:
+            assert admitted
+            entered.set()
+            await release.wait()
+        exited = True
+
+    holder_task = asyncio.create_task(holder())
+    try:
+        await entered.wait()
+        closing = asyncio.create_task(d.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        assert d.busy("test:private:c1")
+        release.set()
+        await closing
+        assert exited
+        assert not d.busy("test:private:c1")
+        async with d.exclusive("test:private:c2") as admitted:
+            assert not admitted
+    finally:
+        release.set()
+        await holder_task

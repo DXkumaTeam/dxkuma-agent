@@ -51,6 +51,9 @@ class Dispatcher:
         self._slots: dict[str, _Slot] = {}
         self._sem = asyncio.Semaphore(concurrency)
         self._tasks: set[asyncio.Task[None]] = set()
+        self._exclusive_holders: list[
+            tuple[asyncio.Task[object] | None, asyncio.Event]
+        ] = []
         self._closed = False
         self.errors: list[BaseException] = []
 
@@ -98,9 +101,17 @@ class Dispatcher:
                 slot = _Slot()
                 self._slots[chat_id] = slot
             slot.running = True
+            holder = asyncio.Event()
+            entry: tuple[asyncio.Task[object] | None, asyncio.Event] = (
+                asyncio.current_task(),
+                holder,
+            )
+            self._exclusive_holders.append(entry)
             try:
                 yield True
             finally:
+                self._exclusive_holders.remove(entry)
+                holder.set()
                 slot.running = False
                 if not slot.pending:
                     self._slots.pop(chat_id, None)
@@ -178,4 +189,14 @@ class Dispatcher:
         for task in tuple(self._tasks):
             task.cancel()
         await self.join()
+        current = asyncio.current_task()
+        while True:
+            waits = [
+                holder.wait()
+                for owner, holder in self._exclusive_holders
+                if owner is not current
+            ]
+            if not waits:
+                break
+            await asyncio.gather(*waits)
         self._slots.clear()
