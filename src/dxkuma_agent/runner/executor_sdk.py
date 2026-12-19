@@ -366,6 +366,9 @@ class SdkRoundExecutor:
             k for k, ok in zip(payload.knowledge, allowed, strict=True) if ok
         ]
 
+    def allow_recall(self, chat_id: str) -> bool:
+        return self._recall_budget.allow(chat_id)
+
     def _transport(self, transport: Any) -> Any:
         if transport is not None:
             self._last_transport = transport

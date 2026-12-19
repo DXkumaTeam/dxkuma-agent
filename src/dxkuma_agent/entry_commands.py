@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from nonebot import on_command, on_message, on_notice
@@ -60,7 +61,7 @@ def _event_chat(event: Event) -> ChatKey | None:
 
 
 async def _trial_allows(chat: ChatKey, sender_id: str) -> bool:
-    """测试模式关闭时全放行；开启时只放行管理员私聊与白名单会话（查询异常 fail-closed）。"""
+    """测试模式关闭时全放行；开启时只放行管理员私聊与白名单（异常 fail-closed）。"""
     if not er.SETTINGS.trial_mode:
         return True
     try:
@@ -152,15 +153,29 @@ async def _on_revoke(bot: Bot, event: Event) -> None:
         await revoke_cmd.finish("群里只有监护人能撤回。")
     if er._service is None:
         await revoke_cmd.finish("还没准备好。")
-    message_id = inbound.reply_to or await er._service.sent_log.latest_message(
-        str(inbound.chat)
-    )
+    sent_log = er._service.sent_log
+    message_id = inbound.reply_to or await sent_log.latest_message(str(inbound.chat))
     if not message_id:
         await revoke_cmd.finish("没有可撤回的消息。")
+    rec = await sent_log.by_message(message_id)
+    if rec is None or rec.chat_id != str(inbound.chat):
+        await revoke_cmd.finish("只能撤回本会话里我发出的消息。")
+    if rec.recalled:
+        await revoke_cmd.finish("这条已经撤回过了。")
+    sent_at = rec.sent_at
+    if sent_at.tzinfo is None:
+        sent_at = sent_at.replace(tzinfo=UTC)
+    if (
+        datetime.now(UTC) - sent_at
+    ).total_seconds() > er.SETTINGS.recall_window_seconds:
+        await revoke_cmd.finish("超出撤回窗口。")
+    if er._executor is not None and not er._executor.allow_recall(str(inbound.chat)):
+        await revoke_cmd.finish("撤回太频繁，先不发。")
     try:
         await bot.call_api("delete_msg", message_id=message_id)
     except Exception:
         await revoke_cmd.finish("撤回失败（可能超时或平台不支持）。")
+    await sent_log.mark_recalled(rec.key)
     await revoke_cmd.finish("已撤回。")
 
 

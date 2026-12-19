@@ -532,11 +532,30 @@ async def test_unaddressed_group_message_offers_slow_interrupt(monkeypatch) -> N
 
 
 async def test_revoke_latest_message(monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.memory.sent_log import SentRecord
+
     calls = []
+    recalled = []
 
     class Log:
         async def latest_message(self, chat_id: str) -> str:
             return "m42"
+
+        async def by_message(self, message_id: str):
+            assert message_id == "m42"
+            return SentRecord(
+                key="k42",
+                round_id="r1",
+                chat_id="onebot12:private:u1",
+                message_id="m42",
+                content="hi",
+                sent_at=datetime.now(UTC),
+            )
+
+        async def mark_recalled(self, key: str) -> None:
+            recalled.append(key)
 
     class Service:
         sent_log = Log()
@@ -561,7 +580,66 @@ async def test_revoke_latest_message(monkeypatch) -> None:
     }
     await _on_revoke(Bot(), FakeEvent(raw))
     assert calls == [("delete_msg", {"message_id": "m42"})]
+    assert recalled == ["k42"]
     assert done == ["已撤回。"]
+
+
+async def test_revoke_rejects_message_from_other_chat(monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    import pytest
+    from nonebot.exception import FinishedException
+
+    from dxkuma_agent.memory.sent_log import SentRecord
+
+    calls = []
+
+    class Log:
+        async def latest_message(self, chat_id: str) -> str:
+            return "m42"
+
+        async def by_message(self, message_id: str):
+            return SentRecord(
+                key="k42",
+                round_id="r1",
+                chat_id="onebot12:private:other",
+                message_id=message_id,
+                content="hi",
+                sent_at=datetime.now(UTC),
+            )
+
+        async def mark_recalled(self, key: str) -> None:
+            raise AssertionError("不应标记撤回")
+
+    class Service:
+        sent_log = Log()
+
+    class Bot(FakeBot):
+        async def call_api(self, action, **params):
+            calls.append((action, params))
+
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._service", Service())
+    import dxkuma_agent.entry_commands as ec
+
+    done = []
+
+    async def finish(msg: str) -> None:
+        done.append(msg)
+        raise FinishedException
+
+    monkeypatch.setattr(ec.revoke_cmd, "finish", finish)
+    raw = {
+        "message_id": "rev2",
+        "user_id": "u1",
+        "message": [
+            {"type": "reply", "data": {"id": "m42"}},
+            {"type": "text", "data": {"text": "/revoke"}},
+        ],
+    }
+    with pytest.raises(FinishedException):
+        await _on_revoke(Bot(), FakeEvent(raw))
+    assert calls == []
+    assert done == ["只能撤回本会话里我发出的消息。"]
 
 
 async def test_handler_resets_drive_state(monkeypatch) -> None:
