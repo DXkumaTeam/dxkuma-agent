@@ -10,7 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from nonebot import get_driver, on_message, on_notice
+from nonebot import get_bots, get_driver, on_message, on_notice
 from nonebot.adapters import Event
 from nonebot.adapters.onebot.v11 import Bot
 
@@ -25,6 +25,7 @@ from dxkuma_agent.adapters.onebot12 import (
 )
 from dxkuma_agent.config import SETTINGS
 from dxkuma_agent.domain import AmbientTelemetrySignal, ChatKey, InboundEvent, Scope
+from dxkuma_agent.entry_transport import TransportRouter
 from dxkuma_agent.gating.minimal import MinimalGate
 from dxkuma_agent.gating.pipeline import TriggerPath
 from dxkuma_agent.memory.media import sticker_refs
@@ -126,6 +127,7 @@ _resource: ResourceProbe | None = None
 _chat_settings: SqlChatSettings | None = None
 _tool_registry: ToolRegistry | None = None
 _executor: SdkRoundExecutor | None = None
+_router = TransportRouter(get_bots)
 
 
 def _lore_date(value: Any) -> date | None:
@@ -410,6 +412,7 @@ async def _start() -> None:
         offsets=_offsets,
         slow=_slow,
         status=_status,
+        transport_for=_router.resolve,
         config=RoundConfig(
             embedding_collection=SETTINGS.episodic_collection,
             embed_model=SETTINGS.embedding_model,
@@ -898,6 +901,7 @@ async def _on_notice(bot: Bot, event: Event) -> None:
         Scope.GROUP if group_id else Scope.PRIVATE,
         str(group_id or actor),
     )
+    _router.remember(chat, bot)
 
     async def interaction(ev: Any, text: str) -> None:
         assert _service is not None
@@ -911,6 +915,7 @@ async def _on_notice(bot: Bot, event: Event) -> None:
                 sender_name=str((raw.get("sender") or {}).get("nickname", "")),
                 text=text,
                 is_bot=ev.is_bot,
+                transport=bot,
             )
         )
 
@@ -932,7 +937,7 @@ async def _on_notice(bot: Bot, event: Event) -> None:
             if ev.chat.scope is Scope.GROUP and not ev.is_bot:
                 await _ambient_beat(str(ev.chat))
             await _service.environment_tick(
-                ev.chat, ev.actor_id, text, is_bot=ev.is_bot
+                ev.chat, ev.actor_id, text, is_bot=ev.is_bot, transport=bot
             )
         return
     if SETTINGS.read_status and chat.scope is Scope.PRIVATE:
@@ -955,7 +960,7 @@ async def _on_notice(bot: Bot, event: Event) -> None:
     if signal.chat.scope is Scope.GROUP and not signal.is_bot:
         await _ambient_beat(str(signal.chat))
     await _service.environment_tick(
-        signal.chat, signal.actor_id, signal.text, is_bot=signal.is_bot
+        signal.chat, signal.actor_id, signal.text, is_bot=signal.is_bot, transport=bot
     )
 
 
@@ -974,6 +979,7 @@ async def _on_message(bot: Bot, event: Event) -> None:
     if inbound.chat.scope is Scope.GROUP and not inbound.is_bot:
         await _ambient_beat(str(inbound.chat))
     inbound.transport = bot
+    _router.remember(inbound.chat, bot)
     if _learner:
         _learner.submit(str(inbound.chat), sticker_refs(inbound.segments))
     gate = _ensure_gate(bot.self_id)

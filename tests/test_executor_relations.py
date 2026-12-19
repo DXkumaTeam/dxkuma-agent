@@ -108,13 +108,13 @@ async def test_lookup_relation_registered_before_unlock(
     assert "Bash" in allowed
 
 
-async def test_transport_falls_back_to_last_real_event(db: Database) -> None:
-    # 合成事件没有 transport；沿用同一执行器最近一次真实连接。
+async def test_transport_does_not_reuse_stale_connection(db: Database) -> None:
+    # transport 不跨回合缓存：每次由回合事件/连接路由提供。
     ex = _executor(db, None)
     first, second = object(), object()
     assert ex._transport(None) is None
     assert ex._transport(first) is first
-    assert ex._transport(None) is first
+    assert ex._transport(None) is None
     assert ex._transport(second) is second
 
 

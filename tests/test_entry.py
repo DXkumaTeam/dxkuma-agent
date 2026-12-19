@@ -193,9 +193,11 @@ async def test_self_poke_goes_reactive(monkeypatch) -> None:
         "user_id": "u1",
         "data": {"sub_type": "poke", "target_id": "10000"},
     }
-    await _on_notice(FakeBot(), FakeEvent(raw))
+    bot = FakeBot()
+    await _on_notice(bot, FakeEvent(raw))
     assert got and got[0].text == "[戳一戳]"
     assert str(got[0].chat) == "onebot12:group:g1"
+    assert got[0].transport is bot
 
 
 async def test_reaction_on_own_message_goes_reactive(monkeypatch) -> None:

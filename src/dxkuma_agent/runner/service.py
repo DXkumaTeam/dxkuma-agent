@@ -117,6 +117,7 @@ class RoundService:
         slow: SqlSlowInterrupt | None = None,
         status: SqlTyping | None = None,
         cost=None,
+        transport_for: Callable[[ChatKey], object] | None = None,
         config: RoundConfig | None = None,
     ) -> None:
         cfg = config or RoundConfig()
@@ -155,6 +156,7 @@ class RoundService:
             cfg.offset_down,
         )
         self._cost = cost
+        self._transport_for = transport_for
         self._slow = slow
         self._slow_budget = RateBudget(
             cfg.slow_max_per_window, window_seconds=cfg.slow_window
@@ -349,6 +351,17 @@ class RoundService:
             )
         return render_snapshot(data, self._cfg.snapshot_chars)
 
+    def _resolve_transport(
+        self, chat: ChatKey, explicit: object = None
+    ) -> tuple[object, bool]:
+        """解析当前连接；未配解析器时保持旧的 None 透传（测试替身用）。"""
+        if explicit is not None:
+            return explicit, True
+        if self._transport_for is None:
+            return None, True
+        transport = self._transport_for(chat)
+        return transport, transport is not None
+
     async def drive_tick(
         self,
         chat: ChatKey,
@@ -364,6 +377,11 @@ class RoundService:
                     str(chat), now=now, seconds=max(1.0, self._cfg.reconnect_base / 60)
                 )
             return
+        transport, ready = self._resolve_transport(chat)
+        if not ready:
+            if self._drive:
+                await self._drive.defer(str(chat), now=now, seconds=1.0)
+            return
         event = InboundEvent(
             message_id=f"drive:{uuid.uuid4().hex}",
             chat=chat,
@@ -371,6 +389,7 @@ class RoundService:
             sender_name="",
             text="",
             synthetic=True,
+            transport=transport,
         )
         batch = Batch(str(chat), [event])
         trigger = (
@@ -406,7 +425,13 @@ class RoundService:
 
     @staticmethod
     def _synthetic(
-        chat: ChatKey, actor: str, prefix: str, text: str, *, is_bot: bool = False
+        chat: ChatKey,
+        actor: str,
+        prefix: str,
+        text: str,
+        *,
+        is_bot: bool = False,
+        transport: object = None,
     ) -> InboundEvent:
         return InboundEvent(
             message_id=f"{prefix}:{uuid.uuid4().hex}",
@@ -416,14 +441,18 @@ class RoundService:
             text=text,
             is_bot=is_bot,
             synthetic=True,
+            transport=transport,
         )
 
     async def callback_tick(self, chat: ChatKey, content: str) -> bool:
         """委托完成：无门控（履约）再入一次全量上下文回合。"""
         if self._dispatcher.busy(str(chat)):
             return False
+        transport, ready = self._resolve_transport(chat)
+        if not ready:
+            return False
         actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
-        event = self._synthetic(chat, actor, "callback", "")
+        event = self._synthetic(chat, actor, "callback", "", transport=transport)
         batch = Batch(str(chat), [event])
         return await self._run(
             batch,
@@ -437,12 +466,23 @@ class RoundService:
         )
 
     async def environment_tick(
-        self, chat: ChatKey, actor: str, text: str, *, is_bot: bool = False
+        self,
+        chat: ChatKey,
+        actor: str,
+        text: str,
+        *,
+        is_bot: bool = False,
+        transport: object = None,
     ) -> None:
         """平台显著信号（poke/reaction）：全上下文、过统一门。"""
         if self._dispatcher.busy(str(chat)):
             return
-        event = self._synthetic(chat, actor, "env", text, is_bot=is_bot)
+        resolved, ready = self._resolve_transport(chat, transport)
+        if not ready:
+            return
+        event = self._synthetic(
+            chat, actor, "env", text, is_bot=is_bot, transport=resolved
+        )
         batch = Batch(str(chat), [event])
         await self._run(
             batch,
@@ -458,6 +498,10 @@ class RoundService:
         """群内非 @ 消息在能量窗口内：作为 event 触发源过两级门。"""
         if self._slow is None or self._dispatcher.busy(str(event.chat)):
             return False
+        transport, ready = self._resolve_transport(event.chat, event.transport)
+        if not ready:
+            return False
+        event.transport = transport
         if not await self._slow.enabled(str(event.chat)):
             return False
         last = await self._slow.last_at(str(event.chat))
@@ -556,8 +600,11 @@ class RoundService:
         chat = ChatKey(
             payload["platform"], Scope(payload["scope"]), payload["native_id"]
         )
+        transport, ready = self._resolve_transport(chat)
+        if not ready:
+            return
         actor = payload.get("actor") or ""
-        event = self._synthetic(chat, actor, "linger", "")
+        event = self._synthetic(chat, actor, "linger", "", transport=transport)
         batch = Batch(job["chat_id"], [event])
         try:
             await self._run(

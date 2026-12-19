@@ -129,6 +129,7 @@ def service(
     slow_max_per_window: int = 3,
     status=None,
     cost=None,
+    transport_for=None,
     cap_reply: int = 0,
     cap_proactive: int = 0,
     cap_embedding: int = 0,
@@ -158,6 +159,7 @@ def service(
             slow=slow,
             status=status,
             cost=cost,
+            transport_for=transport_for,
             config=RoundConfig(
                 embed_batch_limit=2,
                 read_delay_base=read_delay_base,
@@ -565,6 +567,31 @@ async def test_linger_scheduled_then_cancelled_by_new_message() -> None:
         assert states[first[0]["id"]] == "cancelled"
     finally:
         await db.dispose()
+
+
+async def test_callback_tick_defers_until_transport_ready_and_uses_new_bot() -> None:
+    seen = []
+
+    class Recorder:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            seen.append(events[0].transport)
+            await tx.commit(CommitPayload())
+
+    holder: dict[str, object] = {"bot": None}
+    svc, _ = service(Recorder(), transport_for=lambda _chat: holder["bot"])
+    try:
+        assert not await svc.callback_tick(event().chat, "结果")
+        assert seen == []
+        first = object()
+        holder["bot"] = first
+        assert await svc.callback_tick(event().chat, "结果")
+        assert seen == [first]
+        reconnected = object()
+        holder["bot"] = reconnected
+        assert await svc.callback_tick(event().chat, "结果")
+        assert seen == [first, reconnected]
+    finally:
+        await svc.close()
 
 
 async def test_linger_tick_runs_periodic_round() -> None:

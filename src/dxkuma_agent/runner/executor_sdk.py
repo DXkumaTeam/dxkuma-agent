@@ -211,9 +211,6 @@ class SdkRoundExecutor:
     ) -> None:
         self._cfg = config
         self._sender_for = sender_for
-        # 合成事件（drive/callback/linger）没有 transport；缓存最近一次真实事件的
-        # 连接，供这类回合发送消息。
-        self._last_transport: Any = None
         self._persona = load_persona(config.persona_path)
         self._sandbox: SandboxSettings | None = cast(
             "SandboxSettings | None", config.sandbox
@@ -370,9 +367,7 @@ class SdkRoundExecutor:
         return self._recall_budget.allow(chat_id)
 
     def _transport(self, transport: Any) -> Any:
-        if transport is not None:
-            self._last_transport = transport
-        return self._last_transport
+        return transport
 
     async def execute(
         self,
