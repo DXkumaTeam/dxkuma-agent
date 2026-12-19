@@ -38,3 +38,16 @@ def test_router_picks_sole_platform_bot_only() -> None:
     assert router.resolve(chat) is first
     connected["20000"] = Bot("20000")
     assert router.resolve(chat) is None
+
+
+def test_router_waits_for_remembered_bot_when_another_is_online() -> None:
+    connected: dict[str, Bot] = {}
+    router = TransportRouter(lambda: connected)
+    chat = ChatKey("onebot12", Scope.PRIVATE, "u1")
+    a = Bot("10000")
+    b = Bot("20000")
+    connected["10000"] = a
+    router.remember(chat, a)
+    connected.clear()
+    connected["20000"] = b
+    assert router.resolve(chat) is None

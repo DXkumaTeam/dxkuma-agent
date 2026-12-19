@@ -25,8 +25,8 @@ class TransportRouter:
             return None
         bots = self._connected()
         remembered = self._by_chat.get(str(chat))
-        if remembered and remembered in bots:
-            return bots[remembered]
+        if remembered:
+            return bots.get(remembered)
         candidates = [
             bot
             for bot in bots.values()
