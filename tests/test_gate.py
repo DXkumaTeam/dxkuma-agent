@@ -107,3 +107,24 @@ async def test_seen_by_message_id_only(mid: str) -> None:
     log = InMemorySentLog()
     assert (await g.check(ev(message_id=mid, chat=PRIVATE), log)).passed
     assert (await g.check(ev(message_id=mid, chat=PRIVATE), log)).reason == "duplicate"
+
+
+async def test_same_message_id_in_different_chats_not_duplicate() -> None:
+    g = gate()
+    log = InMemorySentLog()
+    first = ev(
+        message_id="same", chat=ChatKey("onebot11", Scope.PRIVATE, "a"), text="hi"
+    )
+    second = ev(
+        message_id="same", chat=ChatKey("onebot11", Scope.PRIVATE, "b"), text="hi"
+    )
+    assert (await g.check(first, log)).passed
+    assert (await g.check(second, log)).passed
+
+
+async def test_group_reply_to_other_chat_record_not_addressed() -> None:
+    log = InMemorySentLog()
+    await log.reserve("k", round_id="r", chat_id=str(PRIVATE), content="q")
+    await log.commit("k", "m9")
+    d = await gate().check(ev(reply_to="m9"), log)
+    assert not d.passed and d.reason == "unaddressed"

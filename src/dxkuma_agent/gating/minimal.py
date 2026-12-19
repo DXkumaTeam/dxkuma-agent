@@ -47,10 +47,15 @@ class MinimalGate:
             self._seen.popitem(last=False)
         return True
 
+    def _message_key(self, event: InboundEvent) -> str:
+        return "\x1f".join(
+            (event.chat.platform, self._self_id, str(event.chat), event.message_id)
+        )
+
     async def check(self, event: InboundEvent, sent_log: SentLog) -> GateDecision:
         if event.sender_id == self._self_id:
             return GateDecision(False, "self")
-        if not self._remember(event.message_id):
+        if not self._remember(self._message_key(event)):
             return GateDecision(False, "duplicate")
         if not event.text and not event.segments:
             return GateDecision(False, "empty")
@@ -62,8 +67,10 @@ class MinimalGate:
             for seg in event.segments
         ):
             return GateDecision(True)
-        if event.reply_to and await sent_log.by_message(event.reply_to) is not None:
-            return GateDecision(True)
+        if event.reply_to:
+            own = await sent_log.by_message(event.reply_to)
+            if own is not None and own.chat_id == str(event.chat):
+                return GateDecision(True)
         if called_by_name(event.text, self._names):
             return GateDecision(True)
         return GateDecision(False, "unaddressed")

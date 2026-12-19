@@ -209,7 +209,9 @@ async def test_reaction_on_own_message_goes_reactive(monkeypatch) -> None:
 
     class Log:
         async def by_message(self, message_id: str):
-            return object() if message_id == "own1" else None
+            if message_id != "own1":
+                return None
+            return type("Rec", (), {"chat_id": "onebot12:group:g1"})()
 
     class Service:
         sent_log = Log()
@@ -884,3 +886,32 @@ def test_tick_path_selects_followup_and_skips_group_drive() -> None:
         _tick_path(group, {"override_until": past}, [], now)
         is TriggerPath.IMMEDIATE_FOLLOWUP
     )
+
+
+async def test_reaction_on_other_chat_same_id_goes_environment(monkeypatch) -> None:
+    got = []
+
+    class Log:
+        async def by_message(self, message_id: str):
+            return type("Rec", (), {"chat_id": "onebot12:group:other"})()
+
+    class Service:
+        sent_log = Log()
+        presence = None
+
+        async def submit(self, inbound) -> None:
+            raise AssertionError("其他会话消息不算回应自己")
+
+        async def environment_tick(self, chat, actor, text, **kwargs) -> None:
+            got.append((str(chat), actor, text))
+
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._service", Service())
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._ambient", None)
+    raw = {
+        "notice_type": "group_msg_emoji_like",
+        "group_id": "g1",
+        "user_id": "u1",
+        "data": {"message_id": "own1", "is_add": True},
+    }
+    await _on_notice(FakeBot(), FakeEvent(raw))
+    assert got == [("onebot12:group:g1", "u1", "[表情回应]")]
