@@ -43,6 +43,7 @@ from dxkuma_agent.presence.slow_interrupt import active as slow_active
 from dxkuma_agent.presence.slow_interrupt import boost as slow_boost
 from dxkuma_agent.presence.temporal import period as day_period
 from dxkuma_agent.presence.temporal import time_since
+from dxkuma_agent.runner.callback_scan import CallbackResult
 from dxkuma_agent.runner.dispatcher import Batch, Dispatcher
 from dxkuma_agent.runner.pipeline import Phase, Pipeline
 from dxkuma_agent.runner.round_config import RoundConfig
@@ -459,11 +460,11 @@ class RoundService:
 
     async def callback_tick(
         self, chat: ChatKey, content: str, job_id: str | None = None
-    ) -> bool:
+    ) -> CallbackResult:
         """委托完成：无门控（履约）再入一次全量上下文回合。"""
         async with self._dispatcher.exclusive(str(chat)) as admitted:
             if not admitted:
-                return False
+                return CallbackResult.DEFERRED
             if job_id is not None:
                 state = await self._job_send_state(str(chat), job_id)
                 if state is not None:
@@ -473,14 +474,14 @@ class RoundService:
                         callback_id=job_id,
                         send_state=state,
                     )
-                    return True
+                    return CallbackResult.DELIVERED
             transport, ready = self._resolve_transport(chat)
             if not ready:
-                return False
+                return CallbackResult.DEFERRED
             actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
             event = self._synthetic(chat, actor, "callback", "", transport=transport)
             batch = Batch(str(chat), [event])
-            return await self._run(
+            ok = await self._run(
                 batch,
                 chat,
                 actor,
@@ -491,6 +492,7 @@ class RoundService:
                 extra="后台任务结果：\n" + content,
                 idempotency_scope=job_id,
             )
+            return CallbackResult.DELIVERED if ok else CallbackResult.FAILED
 
     async def environment_tick(
         self,

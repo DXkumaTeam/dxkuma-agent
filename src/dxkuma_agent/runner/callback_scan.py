@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from enum import StrEnum
 
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.ops.audit import AuditSink
@@ -12,7 +13,19 @@ from dxkuma_agent.storage.callbacks import SqlCallbacks
 
 logger = logging.getLogger(__name__)
 
-Tick = Callable[[ChatKey, str, str], Awaitable[bool]]
+
+class CallbackResult(StrEnum):
+    """单次 Callback 执行结果：只有持续未就绪的延期不消耗失败次数。"""
+
+    DELIVERED = "delivered"
+    DEFERRED = "deferred"
+    FAILED = "failed"
+
+    def __bool__(self) -> bool:
+        return self is CallbackResult.DELIVERED
+
+
+Tick = Callable[[ChatKey, str, str], Awaitable[CallbackResult | bool]]
 
 
 async def scan(
@@ -36,14 +49,21 @@ async def scan(
         if token is None:
             continue
         try:
-            delivered = await tick(
+            raw = await tick(
                 ChatKey.parse(chat_id), row["payload"]["content"], row["id"]
             )
         except Exception:
             logger.warning("callback delivery failed", exc_info=True)
-            delivered = False
-        if delivered:
+            raw = CallbackResult.FAILED
+        if isinstance(raw, bool):
+            result = CallbackResult.DELIVERED if raw else CallbackResult.FAILED
+        else:
+            result = raw
+        if result is CallbackResult.DELIVERED:
             await callbacks.done(row["id"], token=token)
+            continue
+        if result is CallbackResult.DEFERRED:
+            await callbacks.defer(row["id"], token=token)
             continue
         attempts = await callbacks.retry(
             row["id"],

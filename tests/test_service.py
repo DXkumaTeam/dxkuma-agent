@@ -612,6 +612,60 @@ async def test_callback_tick_defers_until_transport_ready_and_uses_new_bot() -> 
         await svc.close()
 
 
+async def test_callback_no_transport_defers_without_consuming_attempts() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    chat = event().chat
+    base = datetime(2026, 12, 20, tzinfo=UTC)
+    cb_id = await calls.add(
+        str(chat), content="结果", fire_at=base - timedelta(seconds=1)
+    )
+    svc, audit = service(
+        Committer(),
+        db=db,
+        sent_log=SqlSentLog(db),
+        transport_for=lambda _chat: None,
+    )
+    try:
+        for i in range(3):
+            await scan(
+                calls,
+                svc.callback_tick,
+                audit,
+                now=base + timedelta(seconds=i * 1000),
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=60,
+            )
+        rows = await calls.due(base + timedelta(hours=1))
+        assert [row["id"] for row in rows] == [cb_id]
+        assert rows[0]["attempts"] == 0
+        assert "callback_dead" not in [row["kind"] for row in audit.rows]
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_callback_not_admitted_returns_deferred() -> None:
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+
+    svc, _ = service(Committer())
+    chat = event().chat
+    try:
+        async with svc._dispatcher.exclusive(str(chat)):
+            result = await svc.callback_tick(chat, "结果")
+        assert result is CallbackResult.DEFERRED
+    finally:
+        await svc.close()
+
+
 async def test_linger_tick_runs_periodic_round() -> None:
     from datetime import UTC, datetime, timedelta
 
@@ -1096,6 +1150,7 @@ def test_json_strict_rejects_nonfinite() -> None:
 async def test_concurrent_background_callback_is_single_flight() -> None:
     import asyncio
 
+    from dxkuma_agent.runner.callback_scan import CallbackResult
     from dxkuma_agent.runner.state import TriggerKind
 
     started = asyncio.Event()
@@ -1121,9 +1176,9 @@ async def test_concurrent_background_callback_is_single_flight() -> None:
     try:
         await started.wait()
         second = await svc.callback_tick(event().chat, "b")
-        assert second is False
+        assert second is CallbackResult.DEFERRED
         release.set()
-        assert await first is True
+        assert await first is CallbackResult.DELIVERED
         assert peak == 1
     finally:
         release.set()
@@ -1133,6 +1188,8 @@ async def test_concurrent_background_callback_is_single_flight() -> None:
 
 async def test_background_rounds_share_global_concurrency_limit() -> None:
     import asyncio
+
+    from dxkuma_agent.runner.callback_scan import CallbackResult
 
     started = asyncio.Event()
     release = asyncio.Event()
@@ -1164,8 +1221,8 @@ async def test_background_rounds_share_global_concurrency_limit() -> None:
         await asyncio.sleep(0.01)
         assert len(entered) == 1
         release.set()
-        assert await t1 is True
-        assert await t2 is True
+        assert await t1 is CallbackResult.DELIVERED
+        assert await t2 is CallbackResult.DELIVERED
         assert peak == 1
     finally:
         release.set()
@@ -1176,6 +1233,7 @@ async def test_background_rounds_share_global_concurrency_limit() -> None:
 async def test_message_during_background_round_waits_for_chat_slot() -> None:
     import asyncio
 
+    from dxkuma_agent.runner.callback_scan import CallbackResult
     from dxkuma_agent.runner.state import TriggerKind
 
     started = asyncio.Event()
@@ -1206,7 +1264,7 @@ async def test_message_during_background_round_waits_for_chat_slot() -> None:
         await asyncio.sleep(0.01)
         assert order == [TriggerKind.CALLBACK]
         release.set()
-        assert await t is True
+        assert await t is CallbackResult.DELIVERED
         await svc._dispatcher.join()
         assert order == [TriggerKind.CALLBACK, TriggerKind.MESSAGE]
         assert peak == 1
