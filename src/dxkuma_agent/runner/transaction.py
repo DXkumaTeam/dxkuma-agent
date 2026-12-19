@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from dxkuma_agent.memory.commit import CommitPayload
@@ -29,6 +30,8 @@ class RoundTransaction:
         self.max_sends = max_sends
         self._index = 0
         self._degraded = False
+        self._lock = asyncio.Lock()
+        self._released_keys: set[str] = set()
         self.failed_keys: set[str] = set()
         self.payload: CommitPayload | None = None
         self.profiles: list[dict[str, Any]] = []
@@ -45,31 +48,51 @@ class RoundTransaction:
         expects_reply: bool = False,
         quote_message_id: str | None = None,
     ) -> str:
-        if self.round.sends >= self.max_sends:
-            raise TransactionError("MAX_SENDS_PER_TURN")
-        key = idempotency_key(self.round.chat_id, self.round.id, self._index)
-        self._index += 1
-        await self.sent_log.reserve(
-            key,
-            round_id=self.round.id,
-            chat_id=self.round.chat_id,
-            content=content,
-            expects_reply=expects_reply,
-            quote_message_id=quote_message_id,
-        )
-        self.round.sends += 1
+        async with self._lock:
+            if self.round.sends >= self.max_sends:
+                raise TransactionError("MAX_SENDS_PER_TURN")
+            key = idempotency_key(self.round.chat_id, self.round.id, self._index)
+            self._index += 1
+            self.round.sends += 1
+            try:
+                await self.sent_log.reserve(
+                    key,
+                    round_id=self.round.id,
+                    chat_id=self.round.chat_id,
+                    content=content,
+                    expects_reply=expects_reply,
+                    quote_message_id=quote_message_id,
+                )
+            except BaseException:
+                self.round.sends = max(0, self.round.sends - 1)
+                raise
         return key
 
     async def sent(self, key: str, message_id: str) -> None:
         await self.sent_log.commit(key, message_id)
 
+    async def _release_budget(self, key: str) -> bool:
+        async with self._lock:
+            if key in self._released_keys:
+                return False
+            self._released_keys.add(key)
+            self.round.sends = max(0, self.round.sends - 1)
+            return True
+
     async def send_failed(self, key: str, reason: str | None = None) -> None:
-        await self.sent_log.release(key)
-        self.round.sends -= 1
+        if not await self._release_budget(key):
+            return
         self.failed_keys.add(key)
+        await self.sent_log.release(key)
         await self.audit.write(
             "send_failed", round_id=self.round.id, key=key, reason=reason
         )
+
+    async def release_unsent(self, key: str) -> None:
+        """丢弃尚未发出的预留并归还发送预算。"""
+        if not await self._release_budget(key):
+            return
+        await self.sent_log.release(key)
 
     def queue_profile(self, **fields: Any) -> None:
         """工具期的画像纠正先入内存，随 write 阶段同一事务落库。"""

@@ -37,6 +37,32 @@ async def test_send_failed_releases_and_records() -> None:
     assert r.sends == 0
 
 
+async def test_concurrent_send_respects_hard_cap() -> None:
+    import asyncio
+
+    class SlowLog(InMemorySentLog):
+        async def reserve(self, *args, **kwargs):
+            await asyncio.sleep(0)
+            return await super().reserve(*args, **kwargs)
+
+    r = Round(chat_id="g:1", trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SlowLog(), MemoryAudit(), max_sends=1)
+    results = await asyncio.gather(tx.send("a"), tx.send("b"), return_exceptions=True)
+    assert sum(isinstance(x, TransactionError) for x in results) == 1
+    assert r.sends == 1
+    assert len(await tx.sent_log.by_round(r.id)) == 1
+
+
+async def test_send_failed_returns_budget_only_once() -> None:
+    tx, r = make()
+    await tx.send("a")
+    await tx.send("b")
+    key = (await tx.sent_log.by_round(r.id))[0].key
+    await tx.send_failed(key)
+    await tx.send_failed(key)
+    assert r.sends == 1
+
+
 async def test_commit_requires_sent_coverage() -> None:
     tx, _ = make()
     key = await tx.send("a")

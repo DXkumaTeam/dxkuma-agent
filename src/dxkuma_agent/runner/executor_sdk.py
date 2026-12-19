@@ -501,8 +501,7 @@ class SdkRoundExecutor:
             if rec is None:
                 return fail("handle 不属于本会话")
             if rec.message_id is None:
-                await tx.sent_log.release(handle)
-                round.sends = max(0, round.sends - 1)
+                await tx.release_unsent(handle)
                 await tx.audit.write(
                     "self_recall",
                     round_id=round.id,
