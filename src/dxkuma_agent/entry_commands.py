@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 
 from nonebot import on_command, on_message, on_notice
@@ -26,6 +27,8 @@ from dxkuma_agent.ops.why_query import render as render_why_query
 from dxkuma_agent.ops.why_query import render_offline
 from dxkuma_agent.runner.workspace import remove as remove_workspace
 from dxkuma_agent.storage.affect import SqlAffect
+
+logger = logging.getLogger(__name__)
 
 trial_message_gate = on_message(priority=1, block=False)
 trial_notice_gate = on_notice(priority=1, block=False)
@@ -57,14 +60,18 @@ def _event_chat(event: Event) -> ChatKey | None:
 
 
 async def _trial_allows(chat: ChatKey, sender_id: str) -> bool:
-    """测试模式关闭时全放行；开启时只放行管理员私聊与白名单会话。"""
+    """测试模式关闭时全放行；开启时只放行管理员私聊与白名单会话（查询异常 fail-closed）。"""
     if not er.SETTINGS.trial_mode:
         return True
-    if chat.scope is Scope.PRIVATE and await er._is_admin(sender_id):
-        return True
-    if er._trial is None:
+    try:
+        if chat.scope is Scope.PRIVATE and await er._is_admin(sender_id):
+            return True
+        if er._trial is None:
+            return False
+        return await er._trial.exists(str(chat))
+    except Exception:
+        logger.warning("trial 白名单查询失败，按拒绝处理", exc_info=True)
         return False
-    return await er._trial.exists(str(chat))
 
 
 def _parse_trial_target(tokens: list[str]) -> str | None:

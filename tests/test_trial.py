@@ -176,6 +176,37 @@ async def test_gate_blocks_unlisted_group(store, monkeypatch, app) -> None:
     assert not got
 
 
+async def test_gate_db_error_fails_closed(monkeypatch, app) -> None:
+    got = []
+
+    class Broken:
+        async def exists(self, _chat_id: str) -> bool:
+            raise RuntimeError("db down")
+
+    class Service:
+        sent_log = None
+        presence = None
+
+        async def submit(self, inbound) -> None:
+            got.append(inbound)
+
+    async def not_admin(_user_id: str) -> bool:
+        return False
+
+    monkeypatch.setattr(er, "_service", Service())
+    monkeypatch.setattr(er, "_gate", None)
+    monkeypatch.setattr(er, "_trial", Broken())
+    monkeypatch.setattr(er, "_is_admin", not_admin)
+    monkeypatch.setattr(er, "SETTINGS", replace(er.SETTINGS, trial_mode=True))
+    from nonebot.adapters.onebot.v11 import Bot
+
+    async with app.test_matcher([ec.trial_message_gate, er.matcher]) as ctx:
+        bot = ctx.create_bot(base=Bot)
+        ctx.receive_event(bot, private_event(user_id=2, text="hi"))
+        ctx.should_finished(ec.trial_message_gate)
+    assert not got
+
+
 async def test_trial_add_command(store, monkeypatch, app) -> None:
     trial, guardians = store
     monkeypatch.setattr(er, "_trial", trial)
