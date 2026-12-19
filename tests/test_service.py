@@ -576,7 +576,7 @@ async def test_callback_tick_defers_until_transport_ready_and_uses_new_bot() -> 
     class Recorder:
         async def execute(self, round, events, tx, *args, **kwargs) -> None:
             seen.append(events[0].transport)
-            await tx.commit(CommitPayload())
+            await tx.commit(CommitPayload(), allow_empty=True)
 
     holder: dict[str, object] = {"bot": None}
     svc, _ = service(Recorder(), transport_for=lambda _chat: holder["bot"])
@@ -1097,7 +1097,7 @@ async def test_concurrent_background_callback_is_single_flight() -> None:
                     await release.wait()
             finally:
                 active -= 1
-            await tx.commit(CommitPayload())
+            await tx.commit(CommitPayload(), allow_empty=True)
 
     svc, _ = service(Blocking(), concurrency=1)
     first = asyncio.create_task(svc.callback_tick(event().chat, "a"))
@@ -1135,7 +1135,7 @@ async def test_background_rounds_share_global_concurrency_limit() -> None:
                     await release.wait()
             finally:
                 active -= 1
-            await tx.commit(CommitPayload())
+            await tx.commit(CommitPayload(), allow_empty=True)
 
     svc, _ = service(Blocking(), concurrency=1)
     c1 = ChatKey("test", Scope.PRIVATE, "c1")
@@ -1179,7 +1179,7 @@ async def test_message_during_background_round_waits_for_chat_slot() -> None:
                     await release.wait()
             finally:
                 active -= 1
-            await tx.commit(CommitPayload())
+            await tx.commit(CommitPayload(), allow_empty=True)
 
     svc, _ = service(Blocking(), concurrency=2)
     t = asyncio.create_task(svc.callback_tick(event().chat, "a"))
@@ -1197,3 +1197,84 @@ async def test_message_during_background_round_waits_for_chat_slot() -> None:
         release.set()
         await svc.close()
         await t
+
+
+async def test_callback_executor_error_retries_not_delivered() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+
+    class Boom:
+        async def execute(self, *args, **kwargs) -> None:
+            raise RuntimeError("sdk down")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    chat_id = str(event().chat)
+    cb_id = await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    try:
+        svc, audit = service(Boom(), db=db)
+        await scan(
+            calls,
+            svc.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        due = await calls.due(now + timedelta(seconds=1))
+        assert [r["id"] for r in due] == [cb_id]
+        assert due[0]["attempts"] == 1
+        assert any(r["kind"] == "round_failed" for r in audit.rows)
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_callback_silent_commit_is_delivered() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+
+    class Silent:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    await calls.add(
+        str(event().chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    try:
+        svc, audit = service(Silent(), db=db)
+        await scan(
+            calls,
+            svc.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        assert await calls.due(now + timedelta(seconds=1)) == []
+        assert any(r["kind"] == "round_archived" for r in audit.rows)
+    finally:
+        await svc.close()
+        await db.dispose()

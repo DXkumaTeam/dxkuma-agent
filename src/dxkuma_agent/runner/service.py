@@ -47,7 +47,7 @@ from dxkuma_agent.runner.dispatcher import Batch, Dispatcher
 from dxkuma_agent.runner.pipeline import Phase, Pipeline
 from dxkuma_agent.runner.round_config import RoundConfig
 from dxkuma_agent.runner.self_control import RateBudget
-from dxkuma_agent.runner.state import Round, TriggerKind
+from dxkuma_agent.runner.state import Round, RoundState, TriggerKind
 from dxkuma_agent.runner.transaction import RoundTransaction
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
@@ -1047,10 +1047,10 @@ class RoundService:
             )
         await self._maybe_schedule_linger(chat, actor, affect, records)
         await self._maybe_touch_slow(chat, records)
-        await tx.close(braked=rnd.braked)
+        state = await tx.close(braked=rnd.braked)
         if self._round_store:
             await self._round_store.close(rnd)
-        return True
+        return state is not RoundState.FAILED
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:
         if not self._slow or not records or chat.scope is not Scope.GROUP:
