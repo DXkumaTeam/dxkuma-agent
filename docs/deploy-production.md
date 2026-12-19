@@ -21,11 +21,13 @@ export DXKUMA_IMAGE_TAG=sha-<7位>   # 固定到某个 main 构建，不要用 l
 docker pull ghcr.io/dxkumateam/dxkuma-agent:$DXKUMA_IMAGE_TAG
 ```
 
-需要 compose 时只取这一个文件（仓库私有，用已登录的 `gh`）：
+需要 compose 时只取这两个文件（仓库私有，用已登录的 `gh`；第二个仅受限主机需要）：
 
 ```bash
 gh api repos/DXkumaTeam/dxkuma-agent/contents/docker-compose.yml \
   -H "Accept: application/vnd.github.raw" > docker-compose.yml
+gh api repos/DXkumaTeam/dxkuma-agent/contents/docker-compose.userns.yml \
+  -H "Accept: application/vnd.github.raw" > docker-compose.userns.yml
 ```
 
 不用 compose 也可以（外部 PG/Qdrant 时推荐），见第 4 节 `docker run`。
@@ -110,21 +112,20 @@ compose 会把 `PORT` 发布到主机。OneBot 在不同主机时，只对该来
 
 ## 4. 首次启动
 
-镜像 `linux/amd64`、默认非 root `dxkuma`；主机禁非特权 userns 时按下方参数以 root 起
-（否则沙盒拒绝启动）。启动前按 DSN 自动 `alembic upgrade head`；多副本时除一个外
-设 `DXKUMA_SKIP_MIGRATE=1`。
+镜像 `linux/amd64`、默认非 root `dxkuma`；主机禁非特权 userns 时叠加
+`docker-compose.userns.yml`（见第 4 节末）。启动前按 DSN 自动 `alembic upgrade head`；
+多副本时除一个外设 `DXKUMA_SKIP_MIGRATE=1`。
 
 ```bash
 # 不用 compose（外部 PG/Qdrant）
 docker run -d --name dxkuma --restart unless-stopped \
-  --user 0 --cap-add SYS_ADMIN \
-  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --security-opt seccomp=unconfined \
   --env-file .env -e DXKUMA_ENV=prod -e HOST=0.0.0.0 \
   -p "${PORT:-8080}:${PORT:-8080}" \
   -v dxkuma-data:/app/data -v dxkuma-claude:/home/dxkuma/.claude \
   ghcr.io/dxkumateam/dxkuma-agent:$DXKUMA_IMAGE_TAG
 
-# 或 compose：外部后端只用 bot；bundled 自带后端（compose 文件已带上述权限参数）
+# 或 compose：外部后端只用 bot；bundled 自带后端
 docker compose up -d --no-build bot
 docker compose --profile bundled up -d
 
@@ -143,12 +144,13 @@ sha256）/`socat`，沙盒默认 `enableWeakerNestedSandbox` 适配非特权容�
 
 沙盒还要求容器进程能建 user namespace。若主机禁了非特权 userns（报
 `bwrap: No permissions to create new namespace` 或 `setting up uid map: Permission
-denied`），在 agent 服务上加：
+denied`），改用仓库自带的叠加文件（root + `SYS_ADMIN` + 放开 apparmor）：
 
-```yaml
-user: "0"
-cap_add: ["SYS_ADMIN"]
-security_opt: ["seccomp=unconfined", "apparmor=unconfined"]
+```bash
+docker compose -f docker-compose.yml -f docker-compose.userns.yml up -d --no-build bot
+# docker run 等价写法：
+#   --user 0 --cap-add SYS_ADMIN \
+#   --security-opt seccomp=unconfined --security-opt apparmor=unconfined
 ```
 
 （非 root 用户 + bwrap setuid 也不够，`capset` 仍会 EPERM；已验证 root 组合可用。）

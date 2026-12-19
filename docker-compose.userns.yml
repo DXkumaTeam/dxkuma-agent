@@ -1,0 +1,7 @@
+# 主机禁止非特权 user namespace 时的叠加配置（见 docs/deploy-production.md）。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.userns.yml up -d --no-build bot
+services:
+  bot:
+    user: "0"
+    cap_add: ["SYS_ADMIN"]
+    security_opt: ["seccomp=unconfined", "apparmor=unconfined"]

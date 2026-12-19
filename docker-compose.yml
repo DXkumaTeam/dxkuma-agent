@@ -32,10 +32,9 @@ services:
     image: ghcr.io/dxkumateam/dxkuma-agent:${DXKUMA_IMAGE_TAG:-main}
     build: .
     restart: unless-stopped
-    # 主机禁非特权 userns 时的沙盒部署形态（见 docs/deploy-production.md 故障排查）。
-    user: "0"
-    cap_add: ["SYS_ADMIN"]
-    security_opt: ["seccomp=unconfined", "apparmor=unconfined"]
+    # 默认镜像内非 root 用户 dxkuma；主机禁非特权 userns 时用
+    # docker-compose.userns.yml 叠加权限（见 docs/deploy-production.md）。
+    security_opt: ["seccomp=unconfined"]
     env_file: .env
     environment:
       DXKUMA_ENV: prod

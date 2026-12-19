@@ -40,7 +40,7 @@ docker compose up -d --build
 ```
 
 compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一并起 Postgres 19 与 Qdrant
-1.20.3。生产单独跑镜像时须提供 `DXKUMA_PG_DSN`（`postgresql+asyncpg://`）与
+1.20.3。主机禁非特权 userns 时叠加 `docker-compose.userns.yml`。生产单独跑镜像时须提供 `DXKUMA_PG_DSN`（`postgresql+asyncpg://`）与
 `DXKUMA_QDRANT_URL`（开鉴权另配 `DXKUMA_QDRANT_KEY`），并把 `PORT` 暴露给 OneBot 反向 WS。
 远程生产（拉 GHCR 镜像、试运行闸门、备份/回滚）见 [`docs/deploy-production.md`](docs/deploy-production.md)。
 
