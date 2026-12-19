@@ -56,6 +56,7 @@ from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
 from dxkuma_agent.storage.decision import SqlDecisions
 from dxkuma_agent.storage.drive import SqlDrive
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
 from dxkuma_agent.storage.memory_read import SqlMemory
 from dxkuma_agent.storage.offset import SqlOffset
 from dxkuma_agent.storage.presence import SqlPresence
@@ -134,6 +135,7 @@ class RoundService:
         self._embedder = embedder
         self._vectors = vectors
         self._db = db
+        self._job_outcomes = SqlJobOutcomes(db) if db is not None else None
         self._memory = memory
         self._presence = presence
         self._affect = affect
@@ -467,6 +469,16 @@ class RoundService:
             if not admitted:
                 return CallbackResult.DEFERRED
             if job_id is not None:
+                if self._job_outcomes is not None:
+                    completion = await self._job_outcomes.get(job_id)
+                    if completion is not None:
+                        await self._audit.write(
+                            "callback_recovered",
+                            chat_id=str(chat),
+                            callback_id=job_id,
+                            send_state=completion.outcome,
+                        )
+                        return CallbackResult.DELIVERED
                 state = await self._job_send_state(str(chat), job_id)
                 if state is not None:
                     await self._audit.write(
@@ -646,6 +658,17 @@ class RoundService:
                 token = await self._schedule.claim(job_id)
                 if token is None:
                     return
+                if self._job_outcomes is not None:
+                    completion = await self._job_outcomes.get(job_id)
+                    if completion is not None:
+                        await self._audit.write(
+                            "linger_recovered",
+                            chat_id=job["chat_id"],
+                            job_id=job_id,
+                            send_state=completion.outcome,
+                        )
+                        await self._schedule.finish(job_id, token=token)
+                        return
                 state = await self._job_send_state(job["chat_id"], job_id)
                 if state is not None:
                     await self._audit.write(
@@ -1115,6 +1138,17 @@ class RoundService:
             uncertain_sends=len(records) - len(delivered_records),
             degraded=rnd.degraded,
         )
+        if (
+            idempotency_scope is not None
+            and self._job_outcomes is not None
+            and outcome.completed
+        ):
+            await self._job_outcomes.record(
+                idempotency_scope,
+                chat_id=rnd.chat_id,
+                outcome=outcome.kind,
+                round_id=rnd.id,
+            )
         await tx.close(braked=rnd.braked)
         if self._round_store:
             await self._round_store.close(rnd)

@@ -1,0 +1,72 @@
+"""持久化作业完成事实，覆盖无发送记录的合法沉默。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sqlalchemy import select, update
+
+from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.tables import job_completion as jc_t
+
+
+@dataclass(slots=True, frozen=True)
+class JobCompletion:
+    job_id: str
+    chat_id: str
+    outcome: str
+    round_id: str | None = None
+
+
+class SqlJobOutcomes:
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def get(self, job_id: str) -> JobCompletion | None:
+        async with self._db.session() as s:
+            row = (
+                (await s.execute(select(jc_t).where(jc_t.c.job_id == job_id)))
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        return JobCompletion(
+            job_id=row["job_id"],
+            chat_id=row["chat_id"],
+            outcome=row["outcome"],
+            round_id=row.get("round_id"),
+        )
+
+    async def record(
+        self,
+        job_id: str,
+        *,
+        chat_id: str,
+        outcome: str,
+        round_id: str | None = None,
+    ) -> None:
+        async with self._db.session() as s:
+            exists = (
+                await s.execute(select(jc_t.c.job_id).where(jc_t.c.job_id == job_id))
+            ).scalar_one_or_none()
+            if exists is None:
+                await s.execute(
+                    jc_t.insert().values(
+                        job_id=job_id,
+                        chat_id=chat_id,
+                        outcome=outcome,
+                        round_id=round_id,
+                    )
+                )
+            else:
+                await s.execute(
+                    update(jc_t)
+                    .where(jc_t.c.job_id == job_id)
+                    .values(
+                        outcome=outcome,
+                        round_id=round_id,
+                        updated_at=datetime.now(UTC),
+                    )
+                )

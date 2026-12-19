@@ -1395,6 +1395,87 @@ async def test_callback_silent_commit_is_delivered() -> None:
         await db.dispose()
 
 
+async def test_callback_silent_crash_before_confirm_does_not_rerun() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    executions: list[str] = []
+
+    class Silent:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            executions.append(round.id)
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    cb_id = await calls.add(
+        str(event().chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    original_done = calls.done
+    crashed = False
+
+    async def crash_before_done(callback_id: str, *, token: str | None = None) -> bool:
+        nonlocal crashed
+        if not crashed:
+            crashed = True
+            raise RuntimeError("crash before confirm")
+        return await original_done(callback_id, token=token)
+
+    calls.done = crash_before_done  # type: ignore[method-assign]
+    first = restarted = None
+    try:
+        first, audit = service(Silent(), db=db)
+        with pytest.raises(RuntimeError):
+            await scan(
+                calls,
+                first.callback_tick,
+                audit,
+                now=now,
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=0,
+            )
+        assert len(executions) == 1
+        restarted, audit = service(Silent(), db=db)
+        await calls.recover_claimed()
+        await scan(
+            calls,
+            restarted.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        assert len(executions) == 1
+        async with db.session() as s:
+            state = (
+                await s.execute(select(cb_t.c.state).where(cb_t.c.id == cb_id))
+            ).scalar_one()
+        assert state == "delivered"
+    finally:
+        if first is not None:
+            await first.close()
+        if restarted is not None:
+            await restarted.close()
+        await db.dispose()
+
+
 class JobSender:
     def __init__(self) -> None:
         self.rounds: list[str] = []

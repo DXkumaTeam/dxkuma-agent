@@ -277,6 +277,17 @@ skill = Table(
     _created(),
 )
 
+job_completion = Table(
+    "job_completion",
+    metadata,
+    Column("job_id", String(64), primary_key=True),
+    Column("chat_id", String(128), nullable=False),
+    Column("outcome", String(32), nullable=False),
+    Column("round_id", String(32)),
+    _created(),
+    _updated(),
+)
+
 callback = Table(
     "callback",
     metadata,
