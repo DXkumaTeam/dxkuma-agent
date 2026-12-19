@@ -103,16 +103,25 @@ class Dispatcher:
             while slot.pending and not self._closed:
                 batch = Batch(chat_id, slot.pending)
                 slot.pending = []
-                async with self._sem:
-                    await self._handler(batch)
+                try:
+                    async with self._sem:
+                        await self._handler(batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.errors.append(exc)
+                    logger.warning("回合处理失败：%s", exc, exc_info=True)
+        except asyncio.CancelledError as exc:
+            self.errors.append(exc)
         except BaseException as exc:
             self.errors.append(exc)
-            if not isinstance(exc, asyncio.CancelledError):
-                logger.warning("回合处理失败：%s", exc, exc_info=True)
+            logger.warning("回合处理失败：%s", exc, exc_info=True)
         finally:
             slot.running = False
             if not slot.pending:
                 self._slots.pop(chat_id, None)
+            elif not self._closed:
+                slot.timer = self._spawn(self._debounced(chat_id))
 
     def _spawn(self, coro: Coroutine[object, object, None]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)

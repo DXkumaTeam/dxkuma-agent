@@ -42,6 +42,29 @@ async def test_batches_same_chat_while_running() -> None:
     assert batches == [["a"], ["b"]]
 
 
+async def test_handler_error_keeps_processing_pending() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    batches: list[list[str]] = []
+
+    async def handler(batch: Batch) -> None:
+        batches.append([e.text for e in batch.events])
+        if len(batches) == 1:
+            started.set()
+            await release.wait()
+            raise RuntimeError("boom")
+
+    d = make(handler)
+    await d.submit(event("c1", "1"))
+    await started.wait()
+    await d.submit(event("c1", "2"))
+    release.set()
+    await d.join()
+    assert batches == [["1"], ["2"]]
+    assert any(isinstance(e, RuntimeError) for e in d.errors)
+    assert not d.busy("test:private:c1")
+
+
 async def test_has_pending_only_counts_humans() -> None:
     started = asyncio.Event()
     release = asyncio.Event()
