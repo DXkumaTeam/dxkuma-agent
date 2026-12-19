@@ -637,7 +637,8 @@ class RoundService:
             if not ready:
                 return
             if self._schedule:
-                if not await self._schedule.claim(job_id):
+                token = await self._schedule.claim(job_id)
+                if token is None:
                     return
                 state = await self._job_send_state(job["chat_id"], job_id)
                 if state is not None:
@@ -647,8 +648,10 @@ class RoundService:
                         job_id=job_id,
                         send_state=state,
                     )
-                    await self._schedule.finish(job_id)
+                    await self._schedule.finish(job_id, token=token)
                     return
+            else:
+                token = None
             actor = payload.get("actor") or ""
             event = self._synthetic(chat, actor, "linger", "", transport=transport)
             batch = Batch(job["chat_id"], [event])
@@ -665,7 +668,7 @@ class RoundService:
                 )
             finally:
                 if self._schedule:
-                    await self._schedule.finish(job_id)
+                    await self._schedule.finish(job_id, token=token)
 
     async def _gate(
         self,

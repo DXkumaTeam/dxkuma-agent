@@ -1345,12 +1345,12 @@ async def test_callback_crash_after_send_before_confirm_does_not_resend() -> Non
     original_done = calls.done
     crashed = False
 
-    async def crash_before_done(callback_id: str) -> None:
+    async def crash_before_done(callback_id: str, *, token: str | None = None) -> bool:
         nonlocal crashed
         if not crashed:
             crashed = True
             raise RuntimeError("crash before confirm")
-        await original_done(callback_id)
+        return await original_done(callback_id, token=token)
 
     calls.done = crash_before_done  # type: ignore[method-assign]
     try:
@@ -1367,6 +1367,7 @@ async def test_callback_crash_after_send_before_confirm_does_not_resend() -> Non
             )
         assert len(sender.rounds) == 1
         restarted, audit = service(sender, db=db, sent_log=SqlSentLog(db))
+        await calls.recover_claimed()
         await scan(
             calls,
             restarted.callback_tick,
@@ -1458,12 +1459,14 @@ async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
     original_finish = sch.finish
     crashed = False
 
-    async def crash_before_finish(job_id: str, state: str = "done") -> None:
+    async def crash_before_finish(
+        job_id: str, state: str = "done", *, token: str | None = None
+    ) -> bool:
         nonlocal crashed
         if not crashed:
             crashed = True
             raise RuntimeError("crash before finish")
-        await original_finish(job_id, state=state)
+        return await original_finish(job_id, state=state, token=token)
 
     sch.finish = crash_before_finish  # type: ignore[method-assign]
     try:
@@ -1477,14 +1480,16 @@ async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
         with pytest.raises(RuntimeError):
             await first.linger_tick(dict(jobs[0]))
         assert len(sender.rounds) == 1
+        restarted_sch = SqlSchedule(db)
         restarted, _ = service(
             sender,
             db=db,
             sent_log=SqlSentLog(db),
-            schedule=SqlSchedule(db),
+            schedule=restarted_sch,
             rng=lambda: 1.0,
         )
-        recovered = await SqlSchedule(db).due(now)
+        await restarted_sch.recover_claimed()
+        recovered = await restarted_sch.due(now)
         assert len(recovered) == 1
         await restarted.linger_tick(dict(recovered[0]))
         assert len(sender.rounds) == 1

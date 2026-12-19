@@ -32,7 +32,8 @@ async def scan(
             continue
         if is_busy(chat_id):
             continue
-        if not await callbacks.claim(row["id"]):
+        token = await callbacks.claim(row["id"], now=now)
+        if token is None:
             continue
         try:
             delivered = await tick(
@@ -42,10 +43,14 @@ async def scan(
             logger.warning("callback delivery failed", exc_info=True)
             delivered = False
         if delivered:
-            await callbacks.done(row["id"])
+            await callbacks.done(row["id"], token=token)
             continue
         attempts = await callbacks.retry(
-            row["id"], max_attempts=max_attempts, backoff_seconds=backoff_seconds
+            row["id"],
+            token=token,
+            max_attempts=max_attempts,
+            backoff_seconds=backoff_seconds,
+            now=now,
         )
         if max_attempts > 0 and attempts >= max_attempts:
             await audit.write(

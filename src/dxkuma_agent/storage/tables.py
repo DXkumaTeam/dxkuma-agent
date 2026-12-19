@@ -286,6 +286,8 @@ callback = Table(
     Column("payload", JSONType, nullable=False),
     Column("state", String(16), nullable=False, default="pending"),
     Column("attempts", Integer, nullable=False, server_default="0"),
+    Column("claim_token", String(32)),
+    Column("claimed_at", DateTime(timezone=True)),
     Column("fire_at", DateTime(timezone=True)),
     _created(),
 )
@@ -394,6 +396,8 @@ scheduled_job = Table(
     Column("payload", JSONType, nullable=False),
     Column("state", String(16), nullable=False, default="pending"),
     Column("attempts", Integer, nullable=False, default=0),
+    Column("claim_token", String(32)),
+    Column("claimed_at", DateTime(timezone=True)),
     Column("last_error", Text),
     _created(),
     _updated(),

@@ -6,8 +6,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, RowMapping, select, update
+from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
 
+from dxkuma_agent.storage.claims import stale_cutoff
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import scheduled_job as job_t
 
@@ -55,13 +56,25 @@ class SqlSchedule:
         return int(result.rowcount or 0)
 
     async def due(self, now: datetime, *, kind: str = "linger") -> list[RowMapping]:
+        cutoff = stale_cutoff(now)
         async with self._db.session() as s:
             rows = (
                 (
                     await s.execute(
                         select(job_t)
                         .where(job_t.c.kind == kind)
-                        .where(job_t.c.state.in_(("pending", "claimed")))
+                        .where(
+                            or_(
+                                job_t.c.state == "pending",
+                                and_(
+                                    job_t.c.state == "claimed",
+                                    or_(
+                                        job_t.c.claimed_at.is_(None),
+                                        job_t.c.claimed_at <= cutoff,
+                                    ),
+                                ),
+                            )
+                        )
                         .where(job_t.c.fire_at <= now)
                         .order_by(job_t.c.fire_at)
                     )
@@ -71,24 +84,75 @@ class SqlSchedule:
             )
         return list(rows)
 
-    async def claim(self, job_id: str) -> bool:
-        """执行副作用前认领作业；已认领的崩溃遗留作业允许重新认领。"""
+    async def claim(self, job_id: str, *, now: datetime | None = None) -> str | None:
+        """原子认领并返回所有者令牌；租约过期的 claimed 才允许被重新认领。"""
+        claimed_at = now or datetime.now(UTC)
+        cutoff = stale_cutoff(claimed_at)
+        token = uuid.uuid4().hex
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
                     update(job_t)
                     .where(job_t.c.id == job_id)
-                    .where(job_t.c.state.in_(("pending", "claimed")))
-                    .values(state="claimed", updated_at=datetime.now(UTC))
+                    .where(
+                        or_(
+                            job_t.c.state == "pending",
+                            and_(
+                                job_t.c.state == "claimed",
+                                or_(
+                                    job_t.c.claimed_at.is_(None),
+                                    job_t.c.claimed_at <= cutoff,
+                                ),
+                            ),
+                        )
+                    )
+                    .values(
+                        state="claimed",
+                        claim_token=token,
+                        claimed_at=claimed_at,
+                        updated_at=claimed_at,
+                    )
+                ),
+            )
+        return token if result.rowcount else None
+
+    async def recover_claimed(self) -> int:
+        """启动恢复：把本进程崩溃遗留的 claimed 作业放回可认领队列。"""
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(job_t)
+                    .where(job_t.c.state == "claimed")
+                    .values(
+                        state="pending",
+                        claim_token=None,
+                        claimed_at=None,
+                        updated_at=datetime.now(UTC),
+                    )
+                ),
+            )
+        return int(result.rowcount or 0)
+
+    async def finish(
+        self, job_id: str, state: str = "done", *, token: str | None = None
+    ) -> bool:
+        async with self._db.session() as s:
+            stmt = update(job_t).where(job_t.c.id == job_id)
+            if token is not None:
+                stmt = stmt.where(job_t.c.state == "claimed").where(
+                    job_t.c.claim_token == token
+                )
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    stmt.values(
+                        state=state,
+                        claim_token=None,
+                        claimed_at=None,
+                        updated_at=datetime.now(UTC),
+                    )
                 ),
             )
         return bool(result.rowcount)
-
-    async def finish(self, job_id: str, state: str = "done") -> None:
-        async with self._db.session() as s:
-            await s.execute(
-                update(job_t)
-                .where(job_t.c.id == job_id)
-                .values(state=state, updated_at=datetime.now(UTC))
-            )

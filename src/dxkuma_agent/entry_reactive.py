@@ -254,6 +254,8 @@ async def _start() -> None:
     )
     _schedule = SqlSchedule(_db)
     _callbacks = SqlCallbacks(_db)
+    await _schedule.recover_claimed()
+    await _callbacks.recover_claimed()
     _cost = SqlCost(_db)
     _stickers = SqlStickers(_db)
     _skills = SqlSkills(_db)
