@@ -66,3 +66,27 @@ async def test_schedule_claim_exclusive_and_owner_guarded(db: Database) -> None:
             await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
         ).scalar_one()
     assert state == "done"
+
+
+async def test_claimed_linger_is_invalidated_by_cancel_or_new_schedule(
+    db: Database,
+) -> None:
+    schedule = SqlSchedule(db)
+    now = datetime.now(UTC)
+    chat = "onebot12:private:1"
+    past = now - timedelta(seconds=1)
+    later = now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+
+    job_id = await schedule.schedule_linger(chat, fire_at=past, payload={})
+    assert await schedule.claim(job_id, now=now)
+    assert await schedule.cancel(chat) == 1
+    assert await schedule.due(later) == []
+
+    old_id = await schedule.schedule_linger(chat, fire_at=past, payload={})
+    old_token = await schedule.claim(old_id, now=now)
+    assert old_token
+    new_id = await schedule.schedule_linger(
+        chat, fire_at=past + timedelta(seconds=10), payload={}
+    )
+    assert [row["id"] for row in await schedule.due(later)] == [new_id]
+    assert await schedule.finish(old_id, token=old_token) is False

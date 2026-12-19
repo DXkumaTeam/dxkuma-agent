@@ -27,8 +27,13 @@ class SqlSchedule:
                 update(job_t)
                 .where(job_t.c.chat_id == chat_id)
                 .where(job_t.c.kind == kind)
-                .where(job_t.c.state == "pending")
-                .values(state="cancelled", updated_at=datetime.now(UTC))
+                .where(job_t.c.state.in_(("pending", "claimed")))
+                .values(
+                    state="cancelled",
+                    claim_token=None,
+                    claimed_at=None,
+                    updated_at=datetime.now(UTC),
+                )
             )
             await s.execute(
                 job_t.insert().values(
@@ -49,8 +54,13 @@ class SqlSchedule:
                     update(job_t)
                     .where(job_t.c.chat_id == chat_id)
                     .where(job_t.c.kind == kind)
-                    .where(job_t.c.state == "pending")
-                    .values(state="cancelled", updated_at=datetime.now(UTC))
+                    .where(job_t.c.state.in_(("pending", "claimed")))
+                    .values(
+                        state="cancelled",
+                        claim_token=None,
+                        claimed_at=None,
+                        updated_at=datetime.now(UTC),
+                    )
                 ),
             )
         return int(result.rowcount or 0)
