@@ -111,3 +111,61 @@ async def test_failure_notifies(env) -> None:
 
     due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
     assert due and "深挖失败" in due[0]["payload"]["content"]
+
+
+async def test_concurrent_start_admits_one_per_chat(env) -> None:
+    db, store, calls = env
+    gate = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        await gate.wait()
+        return "ok"
+
+    d = Delegator(store, calls, run)
+    try:
+        results = await asyncio.gather(d.start("c", "a"), d.start("c", "b"))
+        assert sum(r is not None for r in results) == 1
+        assert results.count(None) == 1
+        assert len(d._tasks) == 1
+        from sqlalchemy import func, select
+
+        from dxkuma_agent.storage.tables import delegate_task as t
+
+        async with db.session() as s:
+            count = (
+                await s.execute(
+                    select(func.count()).select_from(t).where(t.c.chat_id == "c")
+                )
+            ).scalar_one()
+        assert count == 1
+    finally:
+        gate.set()
+        await drain(d)
+
+
+async def test_delegate_running_unique_per_chat(env) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    _, store, _ = env
+    await store.create("c", "a")
+    with pytest.raises(IntegrityError):
+        await store.create("c", "b")
+
+
+async def test_second_instance_start_sees_db_running(env) -> None:
+    _, store, calls = env
+    gate = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        await gate.wait()
+        return "ok"
+
+    first = Delegator(store, calls, run)
+    second = Delegator(store, calls, run)
+    try:
+        assert await first.start("c", "a") is not None
+        assert await second.start("c", "b") is None
+    finally:
+        gate.set()
+        await drain(first)
+        await drain(second)

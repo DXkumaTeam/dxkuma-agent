@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
+from sqlalchemy.exc import IntegrityError
 
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.ops.audit import AuditSink
@@ -106,21 +107,27 @@ class Delegator:
     async def start(
         self, chat_id: str, prompt: str, *, preemptible: bool = False
     ) -> str | None:
-        if self.busy(chat_id):
-            return None
-        if self._cost is not None and await self._cost.over("delegate", self._cap):
-            if self._audit is not None:
-                await self._audit.write("delegate_over_budget", chat_id=chat_id)
-            return "over_budget"
-        task_id = await self._db.create(chat_id, prompt, preemptible=preemptible)
-        if self._cost is not None:
-            await self._cost.add("delegate", chat_id=chat_id)
-        task = asyncio.create_task(self._work(chat_id, task_id, prompt))
-        self._tasks[chat_id] = task
-        self._ids[chat_id] = task_id
-        self._preemptible[chat_id] = preemptible
-        task.add_done_callback(self._forget(chat_id, task))
-        return task_id
+        async with self._lock(chat_id):
+            if self.busy(chat_id):
+                return None
+            if self._cost is not None and await self._cost.over("delegate", self._cap):
+                if self._audit is not None:
+                    await self._audit.write("delegate_over_budget", chat_id=chat_id)
+                return "over_budget"
+            try:
+                task_id = await self._db.create(
+                    chat_id, prompt, preemptible=preemptible
+                )
+            except IntegrityError:
+                return None
+            if self._cost is not None:
+                await self._cost.add("delegate", chat_id=chat_id)
+            task = asyncio.create_task(self._work(chat_id, task_id, prompt))
+            self._tasks[chat_id] = task
+            self._ids[chat_id] = task_id
+            self._preemptible[chat_id] = preemptible
+            task.add_done_callback(self._forget(chat_id, task))
+            return task_id
 
     async def preempt(self, chat_id: str) -> bool:
         preemptible = self._preemptible.get(chat_id)

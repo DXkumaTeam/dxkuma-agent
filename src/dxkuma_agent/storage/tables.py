@@ -24,6 +24,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -491,6 +492,13 @@ delegate_task = Table(
     Column("result", Text),
     _created(),
     _updated(),
+    Index(
+        "uq_delegate_running_chat",
+        "chat_id",
+        unique=True,
+        sqlite_where=text("state = 'running'"),
+        postgresql_where=text("state = 'running'"),
+    ),
 )
 
 guardian = Table(
