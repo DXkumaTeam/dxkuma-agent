@@ -29,6 +29,7 @@ class SentRecord:
     recalled: bool = False
     edit_count: int = 0
     job_id: str | None = None
+    delivered: bool = False
 
 
 class SentLog(Protocol):
@@ -44,7 +45,7 @@ class SentLog(Protocol):
         job_id: str | None = None,
     ) -> SentRecord: ...
 
-    async def commit(self, key: str, message_id: str) -> None: ...
+    async def commit(self, key: str, message_id: str | None) -> None: ...
 
     async def release(self, key: str) -> None: ...
 
@@ -97,8 +98,9 @@ class InMemorySentLog:
         self._rows[key] = rec
         return rec
 
-    async def commit(self, key: str, message_id: str) -> None:
+    async def commit(self, key: str, message_id: str | None) -> None:
         self._rows[key].message_id = message_id
+        self._rows[key].delivered = True
 
     async def release(self, key: str) -> None:
         self._rows.pop(key, None)

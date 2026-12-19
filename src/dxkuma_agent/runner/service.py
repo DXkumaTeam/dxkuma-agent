@@ -453,7 +453,7 @@ class RoundService:
         if not records:
             return None
         for rec in records:
-            if rec.message_id is None:
+            if not rec.delivered:
                 return "uncertain"
         return "sent"
 
@@ -916,10 +916,13 @@ class RoundService:
                     await self._presence.add_unanswered(rnd.chat_id, r.message_id)
         pipeline.enter(Phase.COMMIT)
         written = False
+        delivered_records = [
+            r for r in records if r.delivered or r.message_id is not None
+        ]
         # 未接话的插句嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
         ephemeral = (
             round_trigger in {TriggerKind.SLOW_INTERRUPT, TriggerKind.ENVIRONMENT}
-            and not records
+            and not delivered_records
         )
         if rnd.committed and tx.payload and self._db and not ephemeral:
             try:

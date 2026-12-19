@@ -1578,3 +1578,92 @@ async def test_callback_recovery_finds_high_index_sent_record() -> None:
         await first.close()
         await restarted.close()
         await db.dispose()
+
+
+async def test_slow_interrupt_reserved_only_not_archived() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    class ReserveThenFail:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.send("reply")
+            raise RuntimeError("before platform send")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    emb, vec = FakeEmbedder(), FakeVectors()
+    try:
+        await pres.bump_unlock("test:private:c1", events=30)
+        svc, _ = service(
+            ReserveThenFail(), db=db, presence=pres, embedder=emb, vectors=vec
+        )
+        ev = event()
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.EVENT,
+            TriggerPath.SLOW_INTERRUPT,
+            round_trigger=TriggerKind.SLOW_INTERRUPT,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            assert (await s.execute(select(event_t))).all() == []
+            assert (await s.execute(select(archive_t))).all() == []
+        assert vec.rows == []
+        assert emb.calls == []
+    finally:
+        await db.dispose()
+
+
+async def test_slow_interrupt_file_send_without_message_id_counts() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    class FileReply:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            key = await tx.send("file")
+            await tx.sent(key, None)
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    try:
+        await pres.bump_unlock("test:private:c1", events=30)
+        svc, _ = service(FileReply(), db=db, presence=pres)
+        ev = event()
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.EVENT,
+            TriggerPath.SLOW_INTERRUPT,
+            round_trigger=TriggerKind.SLOW_INTERRUPT,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            assert len((await s.execute(select(event_t))).all()) == 1
+            archive_rows = (await s.execute(select(archive_t))).all()
+        assert len(archive_rows) == 1
+    finally:
+        await db.dispose()

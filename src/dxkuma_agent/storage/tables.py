@@ -309,6 +309,7 @@ sent = Table(
     _chat(),
     Column("job_id", String(64), index=True),
     Column("message_id", String(128), unique=True),
+    Column("delivered", Boolean, nullable=False, default=False),
     Column("content", Text, nullable=False),
     Column("expects_reply", Boolean, nullable=False, default=False),
     Column("quote_message_id", String(128)),

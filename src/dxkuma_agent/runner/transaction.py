@@ -75,7 +75,7 @@ class RoundTransaction:
                 raise
         return key
 
-    async def sent(self, key: str, message_id: str) -> None:
+    async def sent(self, key: str, message_id: str | None = None) -> None:
         await self.sent_log.commit(key, message_id)
 
     async def _release(self, key: str) -> bool:

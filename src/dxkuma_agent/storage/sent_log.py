@@ -50,10 +50,12 @@ class SqlSentLog:
             job_id=job_id,
         )
 
-    async def commit(self, key: str, message_id: str) -> None:
+    async def commit(self, key: str, message_id: str | None) -> None:
         async with self._db.session() as s:
             await s.execute(
-                sent.update().where(sent.c.key == key).values(message_id=message_id)
+                sent.update()
+                .where(sent.c.key == key)
+                .values(message_id=message_id, delivered=True)
             )
 
     async def release(self, key: str) -> None:
@@ -139,4 +141,5 @@ class SqlSentLog:
             recalled=bool(row["recalled"]),
             edit_count=int(row["edit_count"]),
             job_id=row.get("job_id"),
+            delivered=bool(row.get("delivered", False)),
         )

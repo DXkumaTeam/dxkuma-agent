@@ -501,6 +501,8 @@ class SdkRoundExecutor:
             if rec is None:
                 return fail("handle 不属于本会话")
             if rec.message_id is None:
+                if rec.delivered:
+                    return fail("这条消息没有可撤回的消息 ID")
                 await tx.release_unsent(handle)
                 await tx.audit.write(
                     "self_recall",
@@ -709,6 +711,7 @@ class SdkRoundExecutor:
                             key, reason=f"{type(exc).__name__}: {exc}"[:300]
                         )
                         return fail(f"技能全文发送失败：{type(exc).__name__}")
+                    await tx.sent(key, None)
                     dirty = True
                     return ok(f"全文 {len(content)} 字已作为文件发送")
                 return ok(
