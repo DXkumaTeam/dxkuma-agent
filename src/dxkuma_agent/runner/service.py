@@ -1000,7 +1000,7 @@ class RoundService:
                 except Exception as exc:
                     await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
-        if self._db and self._vectors and self._embedder:
+        if self._db and self._vectors and self._embedder and not ephemeral:
             chat = batch.events[0].chat
             embed_archive = not await self._embed_over()
             if not embed_archive:

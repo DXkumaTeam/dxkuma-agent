@@ -246,17 +246,29 @@ async def test_unreplied_slow_interrupt_not_persisted() -> None:
     from dxkuma_agent.runner.dispatcher import Batch
     from dxkuma_agent.runner.state import TriggerKind
     from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import archive as archive_t
 
     class Silent:
         async def execute(self, round, events, tx, *args, **kwargs) -> None:
-            await tx.commit(CommitPayload())
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
 
     db = Database("sqlite+aiosqlite://")
     await db.create_all()
     pres = SqlPresence(db)
+    emb, vec = FakeEmbedder(), FakeVectors()
     try:
         await pres.bump_unlock("test:private:c1", events=30)
-        svc, _ = service(Silent(), db=db, presence=pres)
+        svc, _ = service(Silent(), db=db, presence=pres, embedder=emb, vectors=vec)
         ev = event()
         await svc._run(
             Batch(str(ev.chat), [ev]),
@@ -269,6 +281,9 @@ async def test_unreplied_slow_interrupt_not_persisted() -> None:
         )
         async with db.session() as s:
             assert (await s.execute(select(event_t))).all() == []
+            assert (await s.execute(select(archive_t))).all() == []
+        assert vec.rows == []
+        assert emb.calls == []
     finally:
         await db.dispose()
 
