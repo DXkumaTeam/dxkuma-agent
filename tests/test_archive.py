@@ -236,3 +236,43 @@ async def test_archive_failure_threshold(db: Database) -> None:
         assert (await s.execute(sel(fail_t))).mappings().one()["failed"] is True
     async with db.session() as s:
         assert len((await s.execute(sel(archive_t))).all()) == 3
+
+
+async def test_archive_vectors_bind_to_inserted_rows(db: Database) -> None:
+    vecs = Vecs()
+
+    class Interleaving:
+        async def embed(self, texts):
+            async with db.session() as s:
+                await s.execute(
+                    archive_t.insert().values(
+                        id="late",
+                        chat_id="p:1",
+                        role="user",
+                        content="late",
+                        occurred_at=datetime.now(UTC),
+                        embedded=False,
+                        created_at=datetime.now(UTC) + timedelta(seconds=10),
+                    )
+                )
+            return [[1.0] for _ in texts]
+
+    await write_archive(db, [entry("early")], vectors=vecs, embedder=Interleaving())
+    async with db.session() as s:
+        rows = {
+            r["id"]: (r["content"], bool(r["embedded"]))
+            for r in (await s.execute(select(archive_t))).mappings().all()
+        }
+    assert rows["late"] == ("late", False)
+    early_id = next(row_id for row_id in rows if row_id != "late")
+    assert rows[early_id] == ("early", True)
+    assert [vid for _, vid, _ in vecs.rows] == [early_id]
+
+
+async def test_write_archive_rejects_vector_count_mismatch(db: Database) -> None:
+    class Short:
+        async def embed(self, texts):
+            return []
+
+    with pytest.raises(ValueError):
+        await write_archive(db, [entry("a")], vectors=Vecs(), embedder=Short())

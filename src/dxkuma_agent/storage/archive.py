@@ -80,11 +80,12 @@ async def write_archive(
         return 0
     chat_id = entries[0].chat_id
     try:
+        recorded = [(uuid.uuid4().hex, e) for e in entries]
         async with db.session() as s:
-            for e in entries:
+            for row_id, e in recorded:
                 await s.execute(
                     archive_t.insert().values(
-                        id=uuid.uuid4().hex,
+                        id=row_id,
                         chat_id=e.chat_id,
                         role=e.role,
                         sender_id=e.sender_id,
@@ -100,23 +101,18 @@ async def write_archive(
             await bump_hold(s, chat_id)
         if vectors and embedder:
             vectors_batch = await embedder.embed([e.content for e in entries])
+            if len(vectors_batch) != len(entries):
+                raise ValueError(
+                    f"embedding 返回 {len(vectors_batch)} 条，期望 {len(entries)} 条"
+                )
         else:
             vectors_batch = []
         if vectors and vectors_batch:
             async with db.session() as s:
-                rows = (
-                    await s.execute(
-                        select(archive_t)
-                        .where(archive_t.c.chat_id == chat_id)
-                        .where(archive_t.c.embedded.is_(False))
-                        .order_by(archive_t.c.created_at.desc())
-                        .limit(len(entries))
-                    )
-                ).all()
-                for e, vector in zip(rows, vectors_batch, strict=False):
+                for (row_id, e), vector in zip(recorded, vectors_batch, strict=True):
                     await vectors.upsert(
                         collection,
-                        e.id,
+                        row_id,
                         vector,
                         {
                             "kind": "archive",
@@ -129,7 +125,7 @@ async def write_archive(
                     )
                     await s.execute(
                         archive_t.update()
-                        .where(archive_t.c.id == e.id)
+                        .where(archive_t.c.id == row_id)
                         .values(embedded=True)
                     )
         async with db.session() as s:
