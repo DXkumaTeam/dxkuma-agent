@@ -123,3 +123,29 @@ async def test_degrade_marks_round() -> None:
     )
     assert (await tx.close()).value == "archived"
     assert r.degraded
+
+
+async def test_release_failure_keeps_budget_and_is_retryable() -> None:
+    class Flaky(InMemorySentLog):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+
+        async def release(self, key: str) -> None:
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("db down")
+            await super().release(key)
+
+    r = Round(chat_id="g:1", trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, Flaky(), MemoryAudit(), max_sends=1)
+    key = await tx.send("a")
+    with pytest.raises(RuntimeError):
+        await tx.send_failed(key)
+    assert r.sends == 1
+    assert len(await tx.sent_log.by_round(r.id)) == 1
+    await tx.send_failed(key)
+    assert r.sends == 0
+    assert await tx.sent_log.by_round(r.id) == []
+    await tx.send("b")
+    assert r.sends == 1

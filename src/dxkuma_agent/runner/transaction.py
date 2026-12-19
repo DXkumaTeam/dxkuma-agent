@@ -77,28 +77,27 @@ class RoundTransaction:
     async def sent(self, key: str, message_id: str) -> None:
         await self.sent_log.commit(key, message_id)
 
-    async def _release_budget(self, key: str) -> bool:
+    async def _release(self, key: str) -> bool:
         async with self._lock:
             if key in self._released_keys:
                 return False
+            await self.sent_log.release(key)
             self._released_keys.add(key)
             self.round.sends = max(0, self.round.sends - 1)
             return True
 
     async def send_failed(self, key: str, reason: str | None = None) -> None:
-        if not await self._release_budget(key):
+        if not await self._release(key):
             return
         self.failed_keys.add(key)
-        await self.sent_log.release(key)
         await self.audit.write(
             "send_failed", round_id=self.round.id, key=key, reason=reason
         )
 
     async def release_unsent(self, key: str) -> None:
         """丢弃尚未发出的预留并归还发送预算。"""
-        if not await self._release_budget(key):
+        if not await self._release(key):
             return
-        await self.sent_log.release(key)
 
     def queue_profile(self, **fields: Any) -> None:
         """工具期的画像纠正先入内存，随 write 阶段同一事务落库。"""
