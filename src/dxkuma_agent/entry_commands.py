@@ -278,9 +278,7 @@ async def _on_reloadprompt(bot: Bot, event: Event) -> None:
     inbound = normalize(er.to_onebot12(event))
     if inbound is None:
         return
-    if inbound.chat.scope is not Scope.PRIVATE and not await er._is_admin(
-        inbound.sender_id
-    ):
+    if not await er._is_admin(inbound.sender_id):
         await reloadprompt_cmd.finish("只有监护人能重载人格。")
     if er._executor is None:
         await reloadprompt_cmd.finish("还没准备好。")

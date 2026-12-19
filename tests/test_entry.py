@@ -721,8 +721,12 @@ async def test_reloadprompt_reloads(monkeypatch) -> None:
     class Settings:
         persona_path = "persona.md"
 
+    async def admin(_user: str) -> bool:
+        return True
+
     monkeypatch.setattr(er, "_executor", Executor())
     monkeypatch.setattr(er, "SETTINGS", Settings())
+    monkeypatch.setattr(er, "_is_admin", admin)
     monkeypatch.setattr(ec.reloadprompt_cmd, "finish", finish)
     raw = {
         "message_id": "m1",
@@ -733,6 +737,44 @@ async def test_reloadprompt_reloads(monkeypatch) -> None:
         await ec._on_reloadprompt(FakeBot(), FakeEvent(raw))
     assert 1 in calls
     assert "重载" in calls[-1]
+
+
+async def test_reloadprompt_rejects_non_admin_private(monkeypatch) -> None:
+    import pytest
+    from nonebot.exception import FinishedException
+
+    import dxkuma_agent.entry_commands as ec
+    import dxkuma_agent.entry_reactive as er
+
+    calls = []
+
+    class Executor:
+        def reload_persona(self) -> None:
+            calls.append("reloaded")
+
+    async def finish(msg: str) -> None:
+        calls.append(msg)
+        raise FinishedException
+
+    async def not_admin(_user: str) -> bool:
+        return False
+
+    class Settings:
+        persona_path = "persona.md"
+
+    monkeypatch.setattr(er, "_executor", Executor())
+    monkeypatch.setattr(er, "SETTINGS", Settings())
+    monkeypatch.setattr(er, "_is_admin", not_admin)
+    monkeypatch.setattr(ec.reloadprompt_cmd, "finish", finish)
+    raw = {
+        "message_id": "m1",
+        "user_id": "u1",
+        "message": [{"type": "text", "data": {"text": "/reloadprompt"}}],
+    }
+    with pytest.raises(FinishedException):
+        await ec._on_reloadprompt(FakeBot(), FakeEvent(raw))
+    assert "reloaded" not in calls
+    assert "只有监护人" in calls[-1]
 
 
 def test_tick_path_selects_followup_and_skips_group_drive() -> None:
