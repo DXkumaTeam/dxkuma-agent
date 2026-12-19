@@ -45,10 +45,11 @@ from dxkuma_agent.presence.temporal import period as day_period
 from dxkuma_agent.presence.temporal import time_since
 from dxkuma_agent.runner.callback_scan import CallbackResult
 from dxkuma_agent.runner.dispatcher import Batch, Dispatcher
+from dxkuma_agent.runner.outcome import RunOutcome
 from dxkuma_agent.runner.pipeline import Phase, Pipeline
 from dxkuma_agent.runner.round_config import RoundConfig
 from dxkuma_agent.runner.self_control import RateBudget
-from dxkuma_agent.runner.state import Round, RoundState, TriggerKind
+from dxkuma_agent.runner.state import Round, TriggerKind
 from dxkuma_agent.runner.transaction import RoundTransaction
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
@@ -481,7 +482,7 @@ class RoundService:
             actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
             event = self._synthetic(chat, actor, "callback", "", transport=transport)
             batch = Batch(str(chat), [event])
-            ok = await self._run(
+            outcome = await self._run(
                 batch,
                 chat,
                 actor,
@@ -492,7 +493,9 @@ class RoundService:
                 extra="后台任务结果：\n" + content,
                 idempotency_scope=job_id,
             )
-            return CallbackResult.DELIVERED if ok else CallbackResult.FAILED
+            return (
+                CallbackResult.DELIVERED if outcome.completed else CallbackResult.FAILED
+            )
 
     async def environment_tick(
         self,
@@ -551,7 +554,7 @@ class RoundService:
                 half_life_seconds=self._cfg.slow_half_life,
             )
             batch = Batch(str(event.chat), [event])
-            return await self._run(
+            outcome = await self._run(
                 batch,
                 event.chat,
                 event.sender_id,
@@ -561,6 +564,7 @@ class RoundService:
                 skip_delay=False,
                 energy_boost=boost,
             )
+            return outcome.completed
 
     async def _embed_over(self) -> bool:
         return self._cost is not None and await self._cost.over(
@@ -756,7 +760,7 @@ class RoundService:
         extra: str | None = None,
         energy_boost: float = 0.0,
         idempotency_scope: str | None = None,
-    ) -> bool:
+    ) -> RunOutcome:
         pipeline = Pipeline()
         pipeline.enter(Phase.GATE)
         unlock = await self._presence.unlock(str(chat)) if self._presence else 1.0
@@ -785,14 +789,14 @@ class RoundService:
                 await self._audit.write(
                     "gate_silent", chat_id=str(chat), verdict=verdict.value
                 )
-                return False
+                return RunOutcome(committed=False)
             if not await self._cost_allow(pool, chat, path):
-                return False
+                return RunOutcome(committed=False)
             await self._presence.touch(str(chat))
             await self._presence.clear_unanswered(str(chat))
         elif kind is None:
             if not await self._cost_allow(pool, chat, path):
-                return False
+                return RunOutcome(committed=False)
             if self._decisions:
                 decision_id = await self._decisions.write(
                     str(chat),
@@ -811,7 +815,7 @@ class RoundService:
                 )
         else:
             if not await self._cost_allow(pool, chat, path):
-                return False
+                return RunOutcome(committed=False)
         if not skip_delay:
             pipeline.enter(Phase.DELAY)
             ceiling = (
@@ -929,7 +933,10 @@ class RoundService:
             round_trigger in {TriggerKind.SLOW_INTERRUPT, TriggerKind.ENVIRONMENT}
             and not delivered_records
         )
-        if rnd.committed and tx.payload and self._db and not ephemeral:
+        persist_required = bool(
+            rnd.committed and tx.payload and self._db and not ephemeral
+        )
+        if persist_required and tx.payload:
             try:
                 async with self._db.transaction() as s:
                     await write_commit(
@@ -1099,10 +1106,19 @@ class RoundService:
             )
         await self._maybe_schedule_linger(chat, actor, affect, records)
         await self._maybe_touch_slow(chat, records)
-        state = await tx.close(braked=rnd.braked)
+        outcome = RunOutcome(
+            committed=rnd.committed,
+            persist_required=persist_required,
+            persisted=written if persist_required else True,
+            delivered_sends=len(delivered_records),
+            failed_sends=len(tx.failed_keys),
+            uncertain_sends=len(records) - len(delivered_records),
+            degraded=rnd.degraded,
+        )
+        await tx.close(braked=rnd.braked)
         if self._round_store:
             await self._round_store.close(rnd)
-        return state is not RoundState.FAILED
+        return outcome
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:
         if not self._slow or not records or chat.scope is not Scope.GROUP:

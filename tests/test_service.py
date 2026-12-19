@@ -1310,6 +1310,46 @@ async def test_callback_executor_error_retries_not_delivered() -> None:
         await db.dispose()
 
 
+async def test_callback_send_failure_then_commit_not_delivered() -> None:
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+
+    class FailSendCommit:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            key = await tx.send("结果")
+            await tx.send_failed(key, reason="platform down")
+            await tx.commit(CommitPayload(), allow_empty=True)
+
+    svc, audit = service(FailSendCommit())
+    try:
+        result = await svc.callback_tick(event().chat, "结果")
+    finally:
+        await svc.close()
+    assert result is CallbackResult.FAILED
+    assert any(row["kind"] == "send_failed" for row in audit.rows)
+
+
+async def test_callback_write_failure_not_delivered(monkeypatch) -> None:
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+
+    async def boom(*args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("dxkuma_agent.runner.service.write_commit", boom)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, audit = service(Committer(), db=db)
+    try:
+        result = await svc.callback_tick(event().chat, "结果")
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert result is CallbackResult.FAILED
+    assert any(
+        row["kind"] == "ingest_degraded" and str(row["reason"]).startswith("write:")
+        for row in audit.rows
+    )
+
+
 async def test_callback_silent_commit_is_delivered() -> None:
     from datetime import UTC, datetime, timedelta
 
