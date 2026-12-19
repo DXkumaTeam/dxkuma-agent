@@ -133,6 +133,7 @@ def service(
     cap_reply: int = 0,
     cap_proactive: int = 0,
     cap_embedding: int = 0,
+    concurrency: int = 2,
 ) -> tuple[RoundService, MemoryAudit]:
     audit = MemoryAudit()
     return (
@@ -142,7 +143,7 @@ def service(
             audit,
             max_sends=4,
             wall_seconds=wall,
-            concurrency=2,
+            concurrency=concurrency,
             queue_limit=10,
             debounce_seconds=0,
             embedder=embedder,
@@ -1073,3 +1074,126 @@ def test_json_strict_rejects_nonfinite() -> None:
 
     with pytest.raises(ValueError):
         json_strict({"score": float("inf")})
+
+
+async def test_concurrent_background_callback_is_single_flight() -> None:
+    import asyncio
+
+    from dxkuma_agent.runner.state import TriggerKind
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    peak = 0
+
+    class Blocking:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                if round.trigger is TriggerKind.CALLBACK and not started.is_set():
+                    started.set()
+                    await release.wait()
+            finally:
+                active -= 1
+            await tx.commit(CommitPayload())
+
+    svc, _ = service(Blocking(), concurrency=1)
+    first = asyncio.create_task(svc.callback_tick(event().chat, "a"))
+    try:
+        await started.wait()
+        second = await svc.callback_tick(event().chat, "b")
+        assert second is False
+        release.set()
+        assert await first is True
+        assert peak == 1
+    finally:
+        release.set()
+        await svc.close()
+        await first
+
+
+async def test_background_rounds_share_global_concurrency_limit() -> None:
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    peak = 0
+    entered: list[str] = []
+
+    class Blocking:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            entered.append(round.chat_id)
+            try:
+                if len(entered) == 1:
+                    started.set()
+                    await release.wait()
+            finally:
+                active -= 1
+            await tx.commit(CommitPayload())
+
+    svc, _ = service(Blocking(), concurrency=1)
+    c1 = ChatKey("test", Scope.PRIVATE, "c1")
+    c2 = ChatKey("test", Scope.PRIVATE, "c2")
+    t1 = asyncio.create_task(svc.callback_tick(c1, "a"))
+    t2 = asyncio.create_task(svc.callback_tick(c2, "b"))
+    try:
+        await started.wait()
+        await asyncio.sleep(0.01)
+        assert len(entered) == 1
+        release.set()
+        assert await t1 is True
+        assert await t2 is True
+        assert peak == 1
+    finally:
+        release.set()
+        await svc.close()
+        await asyncio.gather(t1, t2)
+
+
+async def test_message_during_background_round_waits_for_chat_slot() -> None:
+    import asyncio
+
+    from dxkuma_agent.runner.state import TriggerKind
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    peak = 0
+    order: list[object] = []
+
+    class Blocking:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            order.append(round.trigger)
+            try:
+                if round.trigger is TriggerKind.CALLBACK:
+                    started.set()
+                    await release.wait()
+            finally:
+                active -= 1
+            await tx.commit(CommitPayload())
+
+    svc, _ = service(Blocking(), concurrency=2)
+    t = asyncio.create_task(svc.callback_tick(event().chat, "a"))
+    try:
+        await started.wait()
+        await svc.submit(event())
+        await asyncio.sleep(0.01)
+        assert order == [TriggerKind.CALLBACK]
+        release.set()
+        assert await t is True
+        await svc._dispatcher.join()
+        assert order == [TriggerKind.CALLBACK, TriggerKind.MESSAGE]
+        assert peak == 1
+    finally:
+        release.set()
+        await svc.close()
+        await t

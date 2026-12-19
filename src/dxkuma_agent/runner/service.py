@@ -371,57 +371,60 @@ class RoundService:
     ) -> None:
         """Drive Tick：冷场/时机覆盖/未决意图到点后的周期评估。"""
         now = datetime.now(UTC)
-        if self._dispatcher.busy(str(chat)):
-            if self._drive:
-                await self._drive.defer(
-                    str(chat), now=now, seconds=max(1.0, self._cfg.reconnect_base / 60)
+        async with self._dispatcher.exclusive(str(chat)) as admitted:
+            if not admitted:
+                if self._drive:
+                    await self._drive.defer(
+                        str(chat),
+                        now=now,
+                        seconds=max(1.0, self._cfg.reconnect_base / 60),
+                    )
+                return
+            transport, ready = self._resolve_transport(chat)
+            if not ready:
+                if self._drive:
+                    await self._drive.defer(str(chat), now=now, seconds=1.0)
+                return
+            event = InboundEvent(
+                message_id=f"drive:{uuid.uuid4().hex}",
+                chat=chat,
+                sender_id=actor,
+                sender_name="",
+                text="",
+                synthetic=True,
+                transport=transport,
+            )
+            batch = Batch(str(chat), [event])
+            trigger = (
+                TriggerKind.FOLLOWUP
+                if path is TriggerPath.IMMEDIATE_FOLLOWUP
+                else (
+                    TriggerKind.ENVIRONMENT
+                    if path is TriggerPath.ENVIRONMENT_SIGNAL
+                    else TriggerKind.DRIVE
                 )
-            return
-        transport, ready = self._resolve_transport(chat)
-        if not ready:
-            if self._drive:
-                await self._drive.defer(str(chat), now=now, seconds=1.0)
-            return
-        event = InboundEvent(
-            message_id=f"drive:{uuid.uuid4().hex}",
-            chat=chat,
-            sender_id=actor,
-            sender_name="",
-            text="",
-            synthetic=True,
-            transport=transport,
-        )
-        batch = Batch(str(chat), [event])
-        trigger = (
-            TriggerKind.FOLLOWUP
-            if path is TriggerPath.IMMEDIATE_FOLLOWUP
-            else (
-                TriggerKind.ENVIRONMENT
-                if path is TriggerPath.ENVIRONMENT_SIGNAL
-                else TriggerKind.DRIVE
             )
-        )
-        proceeded = await self._run(
-            batch,
-            chat,
-            actor,
-            GateKind.PERIODIC,
-            path,
-            round_trigger=trigger,
-            skip_delay=True,
-            light=not any(i.get("context_mode") for i in intents),
-            intents=intents,
-        )
-        if not self._drive:
-            return
-        if proceeded:
-            for intent in intents:
-                await self._drive.take_intent(intent["id"])
-            await self._drive.clear_override(str(chat))
-        else:
-            await self._drive.defer(
-                str(chat), now=now, seconds=max(1.0, self._cfg.reconnect_base / 2)
+            proceeded = await self._run(
+                batch,
+                chat,
+                actor,
+                GateKind.PERIODIC,
+                path,
+                round_trigger=trigger,
+                skip_delay=True,
+                light=not any(i.get("context_mode") for i in intents),
+                intents=intents,
             )
+            if not self._drive:
+                return
+            if proceeded:
+                for intent in intents:
+                    await self._drive.take_intent(intent["id"])
+                await self._drive.clear_override(str(chat))
+            else:
+                await self._drive.defer(
+                    str(chat), now=now, seconds=max(1.0, self._cfg.reconnect_base / 2)
+                )
 
     @staticmethod
     def _synthetic(
@@ -446,24 +449,25 @@ class RoundService:
 
     async def callback_tick(self, chat: ChatKey, content: str) -> bool:
         """委托完成：无门控（履约）再入一次全量上下文回合。"""
-        if self._dispatcher.busy(str(chat)):
-            return False
-        transport, ready = self._resolve_transport(chat)
-        if not ready:
-            return False
-        actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
-        event = self._synthetic(chat, actor, "callback", "", transport=transport)
-        batch = Batch(str(chat), [event])
-        return await self._run(
-            batch,
-            chat,
-            actor,
-            None,
-            TriggerPath.CALLBACK,
-            round_trigger=TriggerKind.CALLBACK,
-            skip_delay=True,
-            extra="后台任务结果：\n" + content,
-        )
+        async with self._dispatcher.exclusive(str(chat)) as admitted:
+            if not admitted:
+                return False
+            transport, ready = self._resolve_transport(chat)
+            if not ready:
+                return False
+            actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
+            event = self._synthetic(chat, actor, "callback", "", transport=transport)
+            batch = Batch(str(chat), [event])
+            return await self._run(
+                batch,
+                chat,
+                actor,
+                None,
+                TriggerPath.CALLBACK,
+                round_trigger=TriggerKind.CALLBACK,
+                skip_delay=True,
+                extra="后台任务结果：\n" + content,
+            )
 
     async def environment_tick(
         self,
@@ -475,59 +479,63 @@ class RoundService:
         transport: object = None,
     ) -> None:
         """平台显著信号（poke/reaction）：全上下文、过统一门。"""
-        if self._dispatcher.busy(str(chat)):
-            return
-        resolved, ready = self._resolve_transport(chat, transport)
-        if not ready:
-            return
-        event = self._synthetic(
-            chat, actor, "env", text, is_bot=is_bot, transport=resolved
-        )
-        batch = Batch(str(chat), [event])
-        await self._run(
-            batch,
-            chat,
-            actor,
-            GateKind.ENVIRONMENT,
-            TriggerPath.ENVIRONMENT_SIGNAL,
-            round_trigger=TriggerKind.ENVIRONMENT,
-            skip_delay=True,
-        )
+        async with self._dispatcher.exclusive(str(chat)) as admitted:
+            if not admitted:
+                return
+            resolved, ready = self._resolve_transport(chat, transport)
+            if not ready:
+                return
+            event = self._synthetic(
+                chat, actor, "env", text, is_bot=is_bot, transport=resolved
+            )
+            batch = Batch(str(chat), [event])
+            await self._run(
+                batch,
+                chat,
+                actor,
+                GateKind.ENVIRONMENT,
+                TriggerPath.ENVIRONMENT_SIGNAL,
+                round_trigger=TriggerKind.ENVIRONMENT,
+                skip_delay=True,
+            )
 
     async def slow_interrupt(self, event: InboundEvent) -> bool:
         """群内非 @ 消息在能量窗口内：作为 event 触发源过两级门。"""
-        if self._slow is None or self._dispatcher.busy(str(event.chat)):
+        if self._slow is None:
             return False
-        transport, ready = self._resolve_transport(event.chat, event.transport)
-        if not ready:
-            return False
-        event.transport = transport
-        if not await self._slow.enabled(str(event.chat)):
-            return False
-        last = await self._slow.last_at(str(event.chat))
-        if last is None:
-            return False
-        seconds = (datetime.now(UTC) - last).total_seconds()
-        if not slow_active(seconds, window_seconds=self._cfg.slow_window):
-            return False
-        if not self._slow_allow(str(event.chat)):
-            return False
-        boost = slow_boost(
-            seconds,
-            peak=self._cfg.slow_peak_boost,
-            half_life_seconds=self._cfg.slow_half_life,
-        )
-        batch = Batch(str(event.chat), [event])
-        return await self._run(
-            batch,
-            event.chat,
-            event.sender_id,
-            GateKind.EVENT,
-            TriggerPath.SLOW_INTERRUPT,
-            round_trigger=TriggerKind.SLOW_INTERRUPT,
-            skip_delay=False,
-            energy_boost=boost,
-        )
+        async with self._dispatcher.exclusive(str(event.chat)) as admitted:
+            if not admitted:
+                return False
+            transport, ready = self._resolve_transport(event.chat, event.transport)
+            if not ready:
+                return False
+            event.transport = transport
+            if not await self._slow.enabled(str(event.chat)):
+                return False
+            last = await self._slow.last_at(str(event.chat))
+            if last is None:
+                return False
+            seconds = (datetime.now(UTC) - last).total_seconds()
+            if not slow_active(seconds, window_seconds=self._cfg.slow_window):
+                return False
+            if not self._slow_allow(str(event.chat)):
+                return False
+            boost = slow_boost(
+                seconds,
+                peak=self._cfg.slow_peak_boost,
+                half_life_seconds=self._cfg.slow_half_life,
+            )
+            batch = Batch(str(event.chat), [event])
+            return await self._run(
+                batch,
+                event.chat,
+                event.sender_id,
+                GateKind.EVENT,
+                TriggerPath.SLOW_INTERRUPT,
+                round_trigger=TriggerKind.SLOW_INTERRUPT,
+                skip_delay=False,
+                energy_boost=boost,
+            )
 
     async def _embed_over(self) -> bool:
         return self._cost is not None and await self._cost.over(
@@ -595,30 +603,31 @@ class RoundService:
     async def linger_tick(self, job: dict) -> None:
         """linger 作业到点：周期触发再过一次统一两级门。"""
         payload = job["payload"]
-        if self._dispatcher.busy(job["chat_id"]):
-            return
         chat = ChatKey(
             payload["platform"], Scope(payload["scope"]), payload["native_id"]
         )
-        transport, ready = self._resolve_transport(chat)
-        if not ready:
-            return
-        actor = payload.get("actor") or ""
-        event = self._synthetic(chat, actor, "linger", "", transport=transport)
-        batch = Batch(job["chat_id"], [event])
-        try:
-            await self._run(
-                batch,
-                chat,
-                actor,
-                GateKind.PERIODIC,
-                TriggerPath.SLOW_INTERRUPT,
-                round_trigger=TriggerKind.FOLLOWUP,
-                skip_delay=True,
-            )
-        finally:
-            if self._schedule:
-                await self._schedule.finish(job["id"])
+        async with self._dispatcher.exclusive(job["chat_id"]) as admitted:
+            if not admitted:
+                return
+            transport, ready = self._resolve_transport(chat)
+            if not ready:
+                return
+            actor = payload.get("actor") or ""
+            event = self._synthetic(chat, actor, "linger", "", transport=transport)
+            batch = Batch(job["chat_id"], [event])
+            try:
+                await self._run(
+                    batch,
+                    chat,
+                    actor,
+                    GateKind.PERIODIC,
+                    TriggerPath.SLOW_INTERRUPT,
+                    round_trigger=TriggerKind.FOLLOWUP,
+                    skip_delay=True,
+                )
+            finally:
+                if self._schedule:
+                    await self._schedule.finish(job["id"])
 
     async def _gate(
         self,

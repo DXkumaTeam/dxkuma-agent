@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from dxkuma_agent.domain import InboundEvent
@@ -71,6 +72,42 @@ class Dispatcher:
     def busy(self, chat_id: str) -> bool:
         slot = self._slots.get(chat_id)
         return bool(slot and slot.running)
+
+    def _occupied(self, chat_id: str) -> bool:
+        slot = self._slots.get(chat_id)
+        return bool(slot and (slot.running or slot.timer is not None or slot.pending))
+
+    @asynccontextmanager
+    async def exclusive(self, chat_id: str) -> AsyncGenerator[bool]:
+        """后台回合的原子占用：同 chat 单飞并计入全局并发。
+
+        占用成功 yield True，并持有一个执行槽直至退出；该 chat 已有排队或运行
+        中的回合时 yield False。占用期间新提交的消息会在释放后重新进入防抖队列。
+        """
+        if self._closed or self._occupied(chat_id):
+            yield False
+            return
+        await self._sem.acquire()
+        slot: _Slot | None = None
+        try:
+            if self._closed or self._occupied(chat_id):
+                yield False
+                return
+            slot = self._slots.get(chat_id)
+            if slot is None:
+                slot = _Slot()
+                self._slots[chat_id] = slot
+            slot.running = True
+            try:
+                yield True
+            finally:
+                slot.running = False
+                if not slot.pending:
+                    self._slots.pop(chat_id, None)
+                elif not self._closed:
+                    slot.timer = self._spawn(self._debounced(chat_id))
+        finally:
+            self._sem.release()
 
     def has_pending(self, chat_id: str) -> bool:
         """是否有真人事件已到但尚未成批（自主委托的起点闸用）。"""
