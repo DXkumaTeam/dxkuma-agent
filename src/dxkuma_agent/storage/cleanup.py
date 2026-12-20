@@ -51,6 +51,9 @@ from dxkuma_agent.storage.tables import (
     round as round_t,
 )
 from dxkuma_agent.storage.tables import (
+    scheduled_job as scheduled_job_t,
+)
+from dxkuma_agent.storage.tables import (
     sent as sent_t,
 )
 from dxkuma_agent.storage.tables import (
@@ -70,6 +73,7 @@ SHORT_TABLES = (
     cost_t,
     callback_t,
     completion_t,
+    scheduled_job_t,
     sticker_t,
     delegate_t,
     attempt_t,
@@ -137,6 +141,15 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
                 await s.execute(delete(table).where(table.c.created_at < cutoff)),
             )
             removed += result.rowcount or 0
+        result = cast(
+            "CursorResult[Any]",
+            await s.execute(
+                delete(scheduled_job_t)
+                .where(scheduled_job_t.c.created_at < cutoff)
+                .where(scheduled_job_t.c.state.in_(("done", "cancelled")))
+            ),
+        )
+        removed += result.rowcount or 0
         result = cast(
             "CursorResult[Any]",
             await s.execute(delete(audit_t).where(audit_t.c.ts < cutoff)),
