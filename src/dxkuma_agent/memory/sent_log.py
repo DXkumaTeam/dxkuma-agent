@@ -16,6 +16,16 @@ def idempotency_key(chat_id: str, round_id: str, index: int) -> str:
     return hashlib.sha256(f"{chat_id}|{round_id}|{index}".encode()).hexdigest()[:32]
 
 
+def is_ordinary_legacy_key(
+    chat_id: str, round_id: str, key: str, *, max_sends: int = 4
+) -> bool:
+    """旧版发送行是否可由自身 round_id 解释为普通回合发送。"""
+    limit = max(max_sends, 1) + 1
+    return any(
+        key == idempotency_key(chat_id, round_id, index) for index in range(limit)
+    )
+
+
 @dataclass(slots=True)
 class SentRecord:
     key: str

@@ -37,7 +37,7 @@ from dxkuma_agent.memory.commit import (
 )
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
-from dxkuma_agent.memory.sent_log import SentLog, idempotency_key
+from dxkuma_agent.memory.sent_log import SentLog, is_ordinary_legacy_key
 from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.memory.trigger import match
 from dxkuma_agent.memory.vectors import VectorStore
@@ -729,10 +729,8 @@ class RoundService:
     def _ordinary_legacy_mark(self, chat_id: str, job_id: str, mark) -> bool:
         if mark.round_id == job_id:
             return False
-        limit = max(self._max_sends, 1) + 1
-        return any(
-            mark.key == idempotency_key(chat_id, mark.round_id, index)
-            for index in range(limit)
+        return is_ordinary_legacy_key(
+            chat_id, mark.round_id, mark.key, max_sends=self._max_sends
         )
 
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
@@ -760,7 +758,7 @@ class RoundService:
             matched_rounds: set[str] = set()
             prefix = f"{chat_id}|{job_id}|".encode()
             chunk = 512
-            for index in range(LEGACY_INDEX_SEARCH_CAP):
+            for index in range(LEGACY_INDEX_SEARCH_CAP + 1):
                 key = hashlib.sha256(prefix + str(index).encode()).hexdigest()[:32]
                 mark = remaining.pop(key, None)
                 if mark is not None:

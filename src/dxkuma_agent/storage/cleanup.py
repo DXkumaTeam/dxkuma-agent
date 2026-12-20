@@ -7,7 +7,7 @@ from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, exists, or_, select, update
 
-from dxkuma_agent.memory.sent_log import idempotency_key
+from dxkuma_agent.memory.sent_log import is_ordinary_legacy_key
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND
 from dxkuma_agent.storage.tables import (
@@ -98,8 +98,6 @@ CLEAN_TABLES = (
 )
 # per-chat 状态没有 created_at，只在 /forget 时按 chat 清。
 FORGET_STATE_TABLES = (offset_t, learning_t, hold_t)
-# 旧版 sent 没有 job_id：只按活跃调度作业可能用到的幂等键保留必要证据。
-LEGACY_EVIDENCE_INDEX_LIMIT = 256
 
 
 async def forget_version(db: Database, chat_id: str) -> int:
@@ -156,7 +154,7 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
     return counts
 
 
-async def cleanup(db: Database, vectors, days: int = 30) -> int:
+async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=days)
     held = exists(
         select(1).where(
@@ -181,10 +179,33 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
             )
         ).all()
         active_job_ids = {job_id for job_id, _chat_id in active_jobs}
-        legacy_evidence_keys: set[str] = set()
+        active_chat_jobs: dict[str, set[str]] = {}
         for job_id, chat_id in active_jobs:
-            for index in range(LEGACY_EVIDENCE_INDEX_LIMIT):
-                legacy_evidence_keys.add(idempotency_key(chat_id, job_id, index))
+            active_chat_jobs.setdefault(chat_id, set()).add(job_id)
+        preserved_legacy_keys: set[str] = set()
+        if active_chat_jobs:
+            legacy_rows = (
+                (
+                    await s.execute(
+                        select(sent_t.c.key, sent_t.c.chat_id, sent_t.c.round_id)
+                        .where(sent_t.c.job_id.is_(None))
+                        .where(sent_t.c.created_at < cutoff)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for row in legacy_rows:
+                jobs = active_chat_jobs.get(row["chat_id"])
+                if not jobs:
+                    continue
+                if row["round_id"] in jobs or not is_ordinary_legacy_key(
+                    row["chat_id"],
+                    row["round_id"],
+                    row["key"],
+                    max_sends=max_sends,
+                ):
+                    preserved_legacy_keys.add(row["key"])
         removed = 0
         for table in CLEAN_TABLES:
             stmt = delete(table).where(table.c.created_at < cutoff)
@@ -196,7 +217,7 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
                     ),
                     and_(
                         table.c.job_id.is_(None),
-                        table.c.key.in_(legacy_evidence_keys),
+                        table.c.key.in_(preserved_legacy_keys),
                     ),
                 )
                 stmt = stmt.where(~preserve)

@@ -4389,6 +4389,55 @@ async def test_mixed_sends_with_sdk_interrupt_stays_uncertain_across_entries(
         await mdb2.dispose()
 
 
+async def test_cleanup_keeps_active_job_legacy_evidence_at_high_indices() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    chat = event().chat
+    chat_id = str(chat)
+    for index in (255, 256, 257, 262144):
+        db = Database("sqlite+aiosqlite://")
+        await db.create_all()
+        try:
+            sch = SqlSchedule(db)
+            job_id = await sch.schedule_linger(
+                chat_id, fire_at=now + timedelta(hours=1), payload={}
+            )
+            sent_log = SqlSentLog(db)
+            key = idempotency_key(chat_id, job_id, index)
+            await sent_log.reserve(
+                key, round_id="old-round", chat_id=chat_id, content="旧作业证据"
+            )
+            await sent_log.commit(key, f"out-{index}")
+            async with db.session() as s:
+                await s.execute(
+                    sent_t.update().where(sent_t.c.key == key).values(created_at=old)
+                )
+            svc, _ = service(JobSender(), db=db, sent_log=sent_log)
+            try:
+                before = await svc._job_send_state(chat_id, job_id)
+                await cleanup(db, FakeVectors(), days=30)
+                after = await svc._job_send_state(chat_id, job_id)
+                async with db.session() as s:
+                    remaining = (
+                        await s.execute(select(sent_t.c.key).where(sent_t.c.key == key))
+                    ).scalar_one_or_none()
+            finally:
+                await svc.close()
+            assert before == "sent", f"index={index}"
+            assert remaining == key, f"index={index}"
+            assert after == "sent", f"index={index}"
+        finally:
+            await db.dispose()
+
+
 async def test_cleanup_removes_unrelated_legacy_sent_in_active_job_chat() -> None:
     from datetime import UTC, timedelta
 

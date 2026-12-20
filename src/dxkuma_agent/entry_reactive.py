@@ -496,7 +496,12 @@ async def _cleanup_loop() -> None:
     assert _db is not None and _vectors is not None
     while True:
         try:
-            await cleanup(_db, _vectors, SETTINGS.retention_days)
+            await cleanup(
+                _db,
+                _vectors,
+                SETTINGS.retention_days,
+                max_sends=SETTINGS.max_sends_per_turn,
+            )
             if SETTINGS.workspace_isolation:
                 from datetime import UTC, datetime, timedelta
 
