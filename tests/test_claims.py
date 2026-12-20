@@ -234,3 +234,56 @@ async def test_old_linger_guard_does_not_cancel_newer_schedule(tmp_path) -> None
     finally:
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_expired_token_cannot_finish_or_retry(db: Database) -> None:
+    callbacks = SqlCallbacks(db)
+    schedule = SqlSchedule(db)
+    now = datetime.now(UTC)
+    old = now - timedelta(seconds=CLAIM_LEASE_SECONDS + 10)
+    chat = "onebot12:private:1"
+
+    async def expired_callback() -> tuple[str, str]:
+        cb_id = await callbacks.add(chat, content="x", fire_at=now)
+        token = await callbacks.claim(cb_id, now=now)
+        assert token
+        async with db.session() as s:
+            await s.execute(
+                cb_t.update().where(cb_t.c.id == cb_id).values(claimed_at=old)
+            )
+        return cb_id, token
+
+    done_id, done_token = await expired_callback()
+    assert await callbacks.done(done_id, token=done_token) is False
+    defer_id, defer_token = await expired_callback()
+    assert await callbacks.defer(defer_id, token=defer_token) is False
+    retry_id, retry_token = await expired_callback()
+    assert (
+        await callbacks.retry(retry_id, token=retry_token, now=now, backoff_seconds=0)
+        == 0
+    )
+    job_id = await schedule.schedule_linger(chat, fire_at=now, payload={})
+    job_token = await schedule.claim(job_id, now=now)
+    assert job_token
+    async with db.session() as s:
+        await s.execute(
+            job_t.update().where(job_t.c.id == job_id).values(claimed_at=old)
+        )
+    assert await schedule.finish(job_id, token=job_token) is False
+    async with db.session() as s:
+        cb_states = (
+            (
+                await s.execute(
+                    select(cb_t.c.state).where(
+                        cb_t.c.id.in_((done_id, defer_id, retry_id))
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        job_state = (
+            await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+        ).scalar_one()
+    assert set(cb_states) == {"claimed"}
+    assert job_state == "claimed"

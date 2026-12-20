@@ -219,11 +219,14 @@ class SqlCallbacks:
             return await check(s)
 
     async def done(self, callback_id: str, *, token: str | None = None) -> bool:
+        cutoff = stale_cutoff(utcnow())
         async with self._db.session() as s:
             stmt = update(cb_t).where(cb_t.c.id == callback_id)
             if token is not None:
-                stmt = stmt.where(cb_t.c.state == "claimed").where(
-                    cb_t.c.claim_token == token
+                stmt = (
+                    stmt.where(cb_t.c.state == "claimed")
+                    .where(cb_t.c.claim_token == token)
+                    .where(cb_t.c.claimed_at > cutoff)
                 )
             result = cast(
                 "CursorResult[Any]",
@@ -235,6 +238,7 @@ class SqlCallbacks:
 
     async def defer(self, callback_id: str, *, token: str) -> bool:
         """暂时无法投递：不记失败次数，释放所有权回到 pending。"""
+        cutoff = stale_cutoff(utcnow())
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
@@ -243,6 +247,7 @@ class SqlCallbacks:
                     .where(cb_t.c.id == callback_id)
                     .where(cb_t.c.state == "claimed")
                     .where(cb_t.c.claim_token == token)
+                    .where(cb_t.c.claimed_at > cutoff)
                     .values(state="pending", claim_token=None, claimed_at=None)
                 ),
             )
@@ -259,11 +264,14 @@ class SqlCallbacks:
     ) -> int:
         """记一次失败；未到上限则退避重排，到上限置 dead。返回累计次数。"""
         fired = now or utcnow()
+        cutoff = stale_cutoff(fired)
         async with self._db.session() as s:
             query = select(cb_t.c.attempts).where(cb_t.c.id == callback_id)
             if token is not None:
-                query = query.where(cb_t.c.state == "claimed").where(
-                    cb_t.c.claim_token == token
+                query = (
+                    query.where(cb_t.c.state == "claimed")
+                    .where(cb_t.c.claim_token == token)
+                    .where(cb_t.c.claimed_at > cutoff)
                 )
             current = (await s.execute(query)).scalar_one_or_none()
             if current is None:
@@ -271,8 +279,10 @@ class SqlCallbacks:
             attempts = int(current) + 1
             stmt = update(cb_t).where(cb_t.c.id == callback_id)
             if token is not None:
-                stmt = stmt.where(cb_t.c.state == "claimed").where(
-                    cb_t.c.claim_token == token
+                stmt = (
+                    stmt.where(cb_t.c.state == "claimed")
+                    .where(cb_t.c.claim_token == token)
+                    .where(cb_t.c.claimed_at > cutoff)
                 )
             if max_attempts > 0 and attempts >= max_attempts:
                 stmt = stmt.values(

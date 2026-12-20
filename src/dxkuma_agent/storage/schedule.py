@@ -254,11 +254,14 @@ class SqlSchedule:
     async def finish(
         self, job_id: str, state: str = "done", *, token: str | None = None
     ) -> bool:
+        cutoff = stale_cutoff(utcnow())
         async with self._db.session() as s:
             stmt = update(job_t).where(job_t.c.id == job_id)
             if token is not None:
-                stmt = stmt.where(job_t.c.state == "claimed").where(
-                    job_t.c.claim_token == token
+                stmt = (
+                    stmt.where(job_t.c.state == "claimed")
+                    .where(job_t.c.claim_token == token)
+                    .where(job_t.c.claimed_at > cutoff)
                 )
             result = cast(
                 "CursorResult[Any]",
