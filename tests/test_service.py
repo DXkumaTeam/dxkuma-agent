@@ -3439,3 +3439,128 @@ async def test_mixed_sends_semantics_consistent_across_entries(
     finally:
         await svc4.close()
         await mdb2.dispose()
+
+
+async def test_stale_stage_keeps_new_owner_pending_outcome(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage import claims as claim_cfg
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database(f"sqlite+aiosqlite:///{(tmp_path / 'r6-t03.db').as_posix()}")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    outcomes = SqlJobOutcomes(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    cb_id = await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    old_token = await calls.claim(cb_id, now=now)
+    assert old_token is not None
+    payload = CommitPayload(
+        events=[
+            EventEntry(
+                participants=["u1"],
+                description="old-owner",
+                occurred_at=now,
+            )
+        ]
+    )
+    original_stage = SqlJobOutcomes.stage
+
+    async def racing_stage(self, job_id, *args, **kwargs):
+        async with db.session() as s:
+            await s.execute(
+                cb_t.update()
+                .where(cb_t.c.id == cb_id)
+                .values(claimed_at=now - timedelta(seconds=CLAIM_LEASE_SECONDS + 1))
+            )
+        new_token = await calls.claim(cb_id, now=now + timedelta(seconds=1))
+        assert new_token is not None and new_token != old_token
+        await original_stage(
+            self,
+            job_id,
+            chat_id=chat_id,
+            round_id="round-b",
+            pending_outcome="interrupted",
+            payload=payload_to_json(payload),
+            senders=[["u1", "u"]],
+            profiles=[],
+        )
+        return await original_stage(self, job_id, *args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "stage", racing_stage)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    token_var = claim_cfg.current_claim.set((cb_id, old_token))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=cb_id)
+    finally:
+        claim_cfg.current_claim.reset(token_var)
+        await svc.close()
+    completion = await outcomes.get(cb_id)
+    assert result is CallbackResult.FAILED
+    assert completion is not None
+    assert completion.round_id == "round-b"
+    assert completion.outcome == "pending"
+    await db.dispose()
+
+
+async def test_stage_guard_rejects_non_owner_round_advance() -> None:
+    import inspect
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    outcomes = SqlJobOutcomes(db)
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[
+            EventEntry(participants=["u1"], description="new-owner", occurred_at=now)
+        ]
+    )
+
+    async def stale_guard(_session) -> bool:
+        return False
+
+    try:
+        await outcomes.stage(
+            "job-t04",
+            chat_id="onebot12:private:1",
+            round_id="round-b",
+            pending_outcome="interrupted",
+            payload=payload_to_json(payload),
+        )
+        if "guard" in inspect.signature(outcomes.stage).parameters:
+            await outcomes.stage(
+                "job-t04",
+                chat_id="onebot12:private:1",
+                round_id="round-a",
+                pending_outcome="silent",
+                payload=payload_to_json(payload),
+                guard=stale_guard,
+            )
+        else:
+            await outcomes.stage(
+                "job-t04",
+                chat_id="onebot12:private:1",
+                round_id="round-a",
+                pending_outcome="silent",
+                payload=payload_to_json(payload),
+            )
+        completion = await outcomes.get("job-t04")
+    finally:
+        await db.dispose()
+    assert completion is not None
+    assert completion.round_id == "round-b"
+    assert completion.outcome == "pending"

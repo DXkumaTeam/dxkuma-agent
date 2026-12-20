@@ -580,6 +580,7 @@ class RoundService:
                 senders=pending.senders,
                 profiles=pending.profiles,
                 pending_outcome=pending.pending_outcome,
+                guard=owner_guard.check_in if owner_guard is not None else None,
             )
         except Exception as exc:
             with suppress(Exception):
@@ -638,6 +639,7 @@ class RoundService:
                     profiles=completion.profiles,
                     pending_outcome=pending_outcome,
                     session=s,
+                    guard=owner_guard.check_in if owner_guard is not None else None,
                 )
         except Exception as exc:
             with suppress(Exception):
@@ -1430,6 +1432,7 @@ class RoundService:
                         payload=payload_to_json(tx.payload),
                         senders=[[e.sender_id, e.sender_name] for e in batch.events],
                         profiles=profiles_to_json(tx.profiles),
+                        guard=owner_guard.check_in if owner_guard is not None else None,
                     )
                 except Exception as exc:
                     with suppress(Exception):
@@ -1464,6 +1467,11 @@ class RoundService:
                             outcome=pre_outcome.kind,
                             round_id=rnd.id,
                             session=s,
+                            guard=(
+                                owner_guard.check_in
+                                if owner_guard is not None
+                                else None
+                            ),
                         )
                         if applied is False:
                             raise JobInvalidated(idempotency_scope)

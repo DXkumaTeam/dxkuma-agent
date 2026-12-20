@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -13,6 +14,7 @@ from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import job_completion as jc_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
+OwnerCheck = Callable[[AsyncSession], Awaitable[bool]]
 
 
 @dataclass(slots=True, frozen=True)
@@ -63,11 +65,12 @@ class SqlJobOutcomes:
         profiles: list[dict[str, Any]] | None = None,
         pending_outcome: str | None = None,
         session: AsyncSession | None = None,
+        guard: OwnerCheck | None = None,
     ) -> bool:
         """条件写入完成事实：只允许推进同一轮次，或让终态覆盖待恢复记录。
 
         已存在的终态只能被同轮次、同结果的幂等写入更新，旧轮次不能覆盖新
-        持有者已经落库的结果。
+        持有者已经落库的结果。传入 guard 时，在同一事务内先确认持有权。
         """
         if session is not None:
             return await self._record(
@@ -80,6 +83,7 @@ class SqlJobOutcomes:
                 senders=senders,
                 profiles=profiles,
                 pending_outcome=pending_outcome,
+                guard=guard,
             )
         async with self._db.session() as s:
             return await self._record(
@@ -92,6 +96,7 @@ class SqlJobOutcomes:
                 senders=senders,
                 profiles=profiles,
                 pending_outcome=pending_outcome,
+                guard=guard,
             )
 
     async def stage(
@@ -104,9 +109,12 @@ class SqlJobOutcomes:
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
+        guard: OwnerCheck | None = None,
     ) -> bool:
         """在主事务之前持久化待恢复来源，供跨实例恢复载荷与最终结果。"""
         async with self._db.session() as s:
+            if guard is not None and not await guard(s):
+                return False
             existing = (
                 (
                     await s.execute(
@@ -145,8 +153,16 @@ class SqlJobOutcomes:
             )
             return bool(result.rowcount)
 
-    async def discard_pending(self, job_id: str, *, round_id: str) -> bool:
+    async def discard_pending(
+        self,
+        job_id: str,
+        *,
+        round_id: str,
+        guard: OwnerCheck | None = None,
+    ) -> bool:
         async with self._db.session() as s:
+            if guard is not None and not await guard(s):
+                return False
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -176,7 +192,10 @@ class SqlJobOutcomes:
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
         pending_outcome: str | None = None,
+        guard: OwnerCheck | None = None,
     ) -> bool:
+        if guard is not None and not await guard(s):
+            return False
         existing = (
             (
                 await s.execute(
