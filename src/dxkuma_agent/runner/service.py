@@ -1584,14 +1584,15 @@ class RoundService:
                 },
             )
         if not ownership_lost:
-            await self._maybe_schedule_linger(
-                chat,
-                actor,
-                affect,
-                delivered_records,
-                owner_check=owner_check,
-                linger_claim=linger_claim,
-            )
+            if not (persist_required and not written):
+                await self._maybe_schedule_linger(
+                    chat,
+                    actor,
+                    affect,
+                    delivered_records,
+                    owner_check=owner_check,
+                    linger_claim=linger_claim,
+                )
             await self._maybe_touch_slow(chat, delivered_records)
         outcome = RunOutcome(
             committed=rnd.committed,

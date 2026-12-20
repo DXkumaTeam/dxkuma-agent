@@ -2536,6 +2536,74 @@ async def test_linger_memory_failure_stays_due_for_recovery(monkeypatch) -> None
         await db.dispose()
 
 
+async def test_linger_memory_failure_does_not_schedule_replacement(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    sender = JobSender()
+    svc, _ = service(
+        sender,
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 0.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            rows = (await s.execute(select(job_t.c.id, job_t.c.state))).all()
+        completion = await SqlJobOutcomes(db).get(job_id)
+        assert len(sender.rounds) == 1
+        assert rows == [(job_id, "pending")]
+        assert completion is not None and completion.outcome == "memory_failed"
+        due = await sch.due(now)
+        assert len(due) == 1 and due[0]["id"] == job_id
+        await svc.linger_tick(dict(due[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        completion = await SqlJobOutcomes(db).get(job_id)
+        assert state == "done"
+        assert completion is not None and completion.outcome == "sent"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_unlock_failure_keeps_completion_fact(monkeypatch) -> None:
     from dxkuma_agent.runner.callback_scan import CallbackResult
     from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
