@@ -128,11 +128,25 @@ class Delegator:
                     lease_until=datetime.now(UTC)
                     + timedelta(seconds=delegate_store.DELEGATE_LEASE_SECONDS),
                 )
-            except IntegrityError:
+            except IntegrityError as exc:
+                message = str(exc.orig)
+                duplicate = (
+                    "uq_delegate_running_chat" in message
+                    or "delegate_task.chat_id" in message
+                )
+                if not duplicate and await self._db.latest_running(chat_id) is None:
+                    raise
                 return None
-            if self._cost is not None:
-                await self._cost.add("delegate", chat_id=chat_id)
-            task = asyncio.create_task(self._work(chat_id, task_id, prompt))
+            try:
+                if self._cost is not None:
+                    await self._cost.add("delegate", chat_id=chat_id)
+                task = asyncio.create_task(self._work(chat_id, task_id, prompt))
+            except BaseException as exc:
+                state = (
+                    "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                )
+                await self._db.finish(task_id, state=state, result=None)
+                raise
             self._tasks[chat_id] = task
             self._ids[chat_id] = task_id
             self._preemptible[chat_id] = preemptible

@@ -1,6 +1,9 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from sqlalchemy.exc import IntegrityError
+
 from dxkuma_agent.ops.audit import MemoryAudit
 from dxkuma_agent.runner.callback_scan import scan
 from dxkuma_agent.runner.delegator import Delegator
@@ -93,6 +96,90 @@ async def test_recover_delegates_keeps_active_lease() -> None:
     finally:
         release.set()
         await first._tasks["c"]
+        await db.dispose()
+
+
+async def test_start_cost_failure_compensates_running_row() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+
+    class FlakyCost:
+        fail = True
+
+        async def over(self, kind, cap):
+            return False
+
+        async def add(self, kind, **kwargs):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("cost down")
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    delegator = Delegator(store, calls, run, cost=FlakyCost())
+    try:
+        with pytest.raises(RuntimeError):
+            await delegator.start("c", "a")
+        assert not delegator.busy("c")
+        assert await store.running() == []
+        task_id = await delegator.start("c", "a")
+        assert task_id is not None
+        await delegator._tasks["c"]
+        row = await store.by_id(task_id)
+        assert row is not None and row["state"] == "done"
+    finally:
+        await db.dispose()
+
+
+async def test_start_cancel_after_create_compensates_running_row() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    entered = asyncio.Event()
+
+    class BlockingCost:
+        async def over(self, kind, cap):
+            return False
+
+        async def add(self, kind, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    delegator = Delegator(store, calls, run, cost=BlockingCost())
+    try:
+        starting = asyncio.create_task(delegator.start("c", "a"))
+        await entered.wait()
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert not delegator.busy("c")
+        assert await store.running() == []
+    finally:
+        await db.dispose()
+
+
+async def test_start_does_not_mask_unrelated_integrity_error() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+
+    class BrokenStore(SqlDelegate):
+        async def create(self, *args, **kwargs):
+            raise IntegrityError("INSERT", {}, Exception("other constraint"))
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    delegator = Delegator(BrokenStore(db), calls, run)
+    try:
+        with pytest.raises(IntegrityError):
+            await delegator.start("c", "a")
+    finally:
         await db.dispose()
 
 
