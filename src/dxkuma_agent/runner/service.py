@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -95,6 +96,8 @@ class _OwnerGuard:
 
 
 LEGACY_INDEX_SEARCH_CAP = 262144
+PENDING_COMPLETION_TTL_SECONDS = 3600.0
+PENDING_COMPLETION_MAX = 256
 
 
 class RoundExecutor(Protocol):
@@ -161,6 +164,13 @@ class RoundService:
         self._db = db
         self._job_outcomes = SqlJobOutcomes(db) if db is not None else None
         self._pending_completions: dict[str, JobCompletion] = {}
+        self._pending_stamps: dict[str, float] = {}
+        self._remove_forget_listener = (
+            db.add_forget_listener(self._drop_pending_chat) if db is not None else None
+        )
+        self._remove_job_listener = (
+            db.add_job_listener(self._drop_pending_job) if db is not None else None
+        )
         self._callbacks = SqlCallbacks(db) if db is not None else None
         self._memory = memory
         self._presence = presence
@@ -502,14 +512,58 @@ class RoundService:
 
         return _OwnerGuard(check, check_in)
 
+    def _pop_pending(self, job_id: str) -> None:
+        self._pending_completions.pop(job_id, None)
+        self._pending_stamps.pop(job_id, None)
+
+    def _prune_pending(self) -> None:
+        if not self._pending_completions:
+            self._pending_stamps.clear()
+            return
+        cutoff = time.monotonic() - PENDING_COMPLETION_TTL_SECONDS
+        for job_id in list(self._pending_completions):
+            stamp = self._pending_stamps.get(job_id)
+            if stamp is None or stamp <= cutoff:
+                self._pop_pending(job_id)
+        while len(self._pending_completions) > PENDING_COMPLETION_MAX:
+            oldest = min(
+                self._pending_completions,
+                key=lambda job_id: self._pending_stamps.get(job_id, 0.0),
+            )
+            self._pop_pending(oldest)
+
+    def _remember_pending(self, completion: JobCompletion) -> None:
+        self._prune_pending()
+        self._pending_completions[completion.job_id] = completion
+        self._pending_stamps[completion.job_id] = time.monotonic()
+        while len(self._pending_completions) > PENDING_COMPLETION_MAX:
+            oldest = min(
+                self._pending_completions,
+                key=lambda job_id: self._pending_stamps.get(job_id, 0.0),
+            )
+            self._pop_pending(oldest)
+
+    def _drop_pending_job(self, job_id: str) -> None:
+        self._pop_pending(job_id)
+
+    def _drop_pending_chat(self, chat_id: str) -> None:
+        job_ids = [
+            job_id
+            for job_id, completion in self._pending_completions.items()
+            if completion.chat_id == chat_id
+        ]
+        for job_id in job_ids:
+            self._pop_pending(job_id)
+
     async def _load_completion(
         self, job_id: str, owner_guard: _OwnerGuard | None = None
     ) -> JobCompletion | None:
         if self._job_outcomes is None:
             return None
+        self._prune_pending()
         completion = await self._job_outcomes.get(job_id)
         if completion is not None:
-            self._pending_completions.pop(job_id, None)
+            self._pop_pending(job_id)
             return completion
         pending = self._pending_completions.get(job_id)
         if pending is None:
@@ -536,7 +590,7 @@ class RoundService:
                     reason=f"{type(exc).__name__}: {exc}"[:300],
                 )
             return pending
-        self._pending_completions.pop(job_id, None)
+        self._pop_pending(job_id)
         if applied is False:
             latest = await self._job_outcomes.get(job_id)
             return latest if latest is not None else pending
@@ -568,11 +622,11 @@ class RoundService:
             profiles=profiles_to_json(profiles),
             pending_outcome=pending_outcome,
         )
-        self._pending_completions[job_id] = completion
+        self._remember_pending(completion)
         try:
             async with self._db.transaction() as s:
                 if owner_guard is not None and not await owner_guard.check_in(s):
-                    self._pending_completions.pop(job_id, None)
+                    self._pop_pending(job_id)
                     return False
                 applied = await self._job_outcomes.record(
                     job_id,
@@ -594,7 +648,7 @@ class RoundService:
                     reason=f"{type(exc).__name__}: {exc}"[:300],
                 )
             return False
-        self._pending_completions.pop(job_id, None)
+        self._pop_pending(job_id)
         return applied is not False
 
     async def _recover_job_memory(self, completion, owner_guard=None) -> str | None:
@@ -1686,4 +1740,12 @@ class RoundService:
         )
 
     async def close(self) -> None:
+        if self._remove_forget_listener is not None:
+            self._remove_forget_listener()
+            self._remove_forget_listener = None
+        if self._remove_job_listener is not None:
+            self._remove_job_listener()
+            self._remove_job_listener = None
+        self._pending_completions.clear()
+        self._pending_stamps.clear()
         await self._dispatcher.close()

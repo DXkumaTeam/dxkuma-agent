@@ -36,8 +36,21 @@ class SqlSchedule:
         job_id = uuid.uuid4().hex
         for _ in range(5):
             try:
+                cancelled_ids: list[str] = []
                 async with self._db.session() as s:
                     now = utcnow()
+                    active_ids = list(
+                        (
+                            await s.execute(
+                                select(job_t.c.id)
+                                .where(job_t.c.chat_id == chat_id)
+                                .where(job_t.c.kind == kind)
+                                .where(job_t.c.state.in_(("pending", "claimed")))
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
                     if guard is not None:
                         guard_id, guard_token = guard
                         owned_id = (
@@ -91,6 +104,9 @@ class SqlSchedule:
                             payload=payload,
                         )
                     )
+                    cancelled_ids = active_ids
+                for old_id in cancelled_ids:
+                    self._db.notify_job(old_id)
                 return job_id
             except IntegrityError:
                 continue
@@ -98,6 +114,18 @@ class SqlSchedule:
 
     async def cancel(self, chat_id: str, *, kind: str = "linger") -> int:
         async with self._db.session() as s:
+            active_ids = list(
+                (
+                    await s.execute(
+                        select(job_t.c.id)
+                        .where(job_t.c.chat_id == chat_id)
+                        .where(job_t.c.kind == kind)
+                        .where(job_t.c.state.in_(("pending", "claimed")))
+                    )
+                )
+                .scalars()
+                .all()
+            )
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -113,6 +141,8 @@ class SqlSchedule:
                     )
                 ),
             )
+        for job_id in active_ids:
+            self._db.notify_job(job_id)
         return int(result.rowcount or 0)
 
     async def due(self, now: datetime, *, kind: str = "linger") -> list[RowMapping]:
@@ -274,4 +304,7 @@ class SqlSchedule:
                     )
                 ),
             )
-        return bool(result.rowcount)
+        removed = bool(result.rowcount)
+        if removed and state != "pending":
+            self._db.notify_job(job_id)
+        return removed

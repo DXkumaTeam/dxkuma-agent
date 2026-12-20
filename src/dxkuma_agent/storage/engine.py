@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -158,6 +158,36 @@ class Database:
         self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
         if self._engine.dialect.name == "sqlite":
             event.listen(self._engine.sync_engine, "connect", _sqlite_pragmas)
+        self._forget_listeners: dict[object, Callable[[str], None]] = {}
+        self._job_listeners: dict[object, Callable[[str], None]] = {}
+
+    def add_forget_listener(
+        self, listener: Callable[[str], None]
+    ) -> Callable[[], None]:
+        token = object()
+        self._forget_listeners[token] = listener
+
+        def remove() -> None:
+            self._forget_listeners.pop(token, None)
+
+        return remove
+
+    def add_job_listener(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        token = object()
+        self._job_listeners[token] = listener
+
+        def remove() -> None:
+            self._job_listeners.pop(token, None)
+
+        return remove
+
+    def notify_forget(self, chat_id: str) -> None:
+        for listener in list(self._forget_listeners.values()):
+            listener(chat_id)
+
+    def notify_job(self, job_id: str) -> None:
+        for listener in list(self._job_listeners.values()):
+            listener(job_id)
 
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:

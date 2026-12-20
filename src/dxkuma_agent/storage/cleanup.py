@@ -112,6 +112,7 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
                 await s.execute(delete(table).where(table.c.chat_id == chat_id)),
             )
             counts[table.name] = result.rowcount or 0
+    db.notify_forget(chat_id)
     for point in ids:
         await vectors.delete("checkpoint", point)
     return counts

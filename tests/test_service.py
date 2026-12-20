@@ -3235,3 +3235,83 @@ async def test_legacy_sent_above_old_index_boundary_is_recognized() -> None:
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_pending_recovery_cache_released_on_forget(monkeypatch) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    async def fail_write(*args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    async def fail_record(self, *args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", fail_record)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id="job-forget-cache")
+        assert result is CallbackResult.FAILED
+        assert len(svc._pending_completions) == 1
+        await forget_chat(db, FakeVectors(), str(chat))
+        assert svc._pending_completions == {}
+        assert svc._pending_stamps == {}
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_pending_recovery_cache_released_on_dead(monkeypatch) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    async def fail_write(*args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    async def fail_record(self, *args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", fail_record)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    cb_id = await calls.add(
+        str(chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=cb_id)
+        assert result is CallbackResult.FAILED
+        assert len(svc._pending_completions) == 1
+        token = await calls.claim(cb_id, now=now)
+        assert token
+        attempts = await calls.retry(
+            cb_id, token=token, max_attempts=1, backoff_seconds=0, now=now
+        )
+        assert attempts == 1
+        async with db.session() as s:
+            state = (
+                await s.execute(select(cb_t.c.state).where(cb_t.c.id == cb_id))
+            ).scalar_one()
+        assert state == "dead"
+        assert svc._pending_completions == {}
+        assert svc._pending_stamps == {}
+    finally:
+        await svc.close()
+        await db.dispose()

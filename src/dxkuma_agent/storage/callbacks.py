@@ -89,7 +89,10 @@ class SqlCallbacks:
             if chat_id is not None:
                 stmt = stmt.where(cb_t.c.chat_id == chat_id)
             result = cast("CursorResult[Any]", await s.execute(stmt))
-        return bool(result.rowcount)
+        removed = bool(result.rowcount)
+        if removed:
+            self._db.notify_job(callback_id)
+        return removed
 
     async def due(self, now: datetime) -> list[RowMapping]:
         cutoff = stale_cutoff(now)
@@ -235,7 +238,10 @@ class SqlCallbacks:
                     stmt.values(state="delivered", claim_token=None, claimed_at=None)
                 ),
             )
-        return bool(result.rowcount)
+        removed = bool(result.rowcount)
+        if removed:
+            self._db.notify_job(callback_id)
+        return removed
 
     async def defer(self, callback_id: str, *, token: str) -> bool:
         """暂时无法投递：不记失败次数，释放所有权回到 pending。"""
@@ -303,4 +309,7 @@ class SqlCallbacks:
             result = cast("CursorResult[Any]", await s.execute(stmt))
             if not result.rowcount:
                 return 0
+        dead = max_attempts > 0 and attempts >= max_attempts
+        if dead:
+            self._db.notify_job(callback_id)
         return attempts
