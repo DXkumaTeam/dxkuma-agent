@@ -77,6 +77,30 @@ def _resolve_sqlite_delegate_duplicates(conn: Connection) -> None:
             seen.add(chat_id)
 
 
+def _resolve_sqlite_scheduled_duplicates(conn: Connection) -> None:
+    rows = conn.execute(
+        text(
+            "SELECT id, chat_id, kind FROM scheduled_job "
+            "WHERE state IN ('pending', 'claimed') "
+            "ORDER BY chat_id, kind, created_at DESC, id DESC"
+        )
+    ).all()
+    seen: set[tuple[str, str]] = set()
+    for job_id, chat_id, kind in rows:
+        key = (kind, chat_id)
+        if key in seen:
+            conn.execute(
+                text(
+                    "UPDATE scheduled_job SET state = 'cancelled', "
+                    "claim_token = NULL, claimed_at = NULL, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE id = :id"
+                ),
+                {"id": job_id},
+            )
+        else:
+            seen.add(key)
+
+
 def _upgrade_sqlite_schema(conn: Connection) -> None:
     """SQLite dev 库的轻量升级：create_all 不补已有表的列和索引。"""
     inspector = inspect(conn)
@@ -118,6 +142,11 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
                 and index.name == "uq_delegate_running_chat"
             ):
                 _resolve_sqlite_delegate_duplicates(conn)
+            if (
+                table.name == "scheduled_job"
+                and index.name == "uq_scheduled_active_chat_kind"
+            ):
+                _resolve_sqlite_scheduled_duplicates(conn)
             index.create(conn, checkfirst=True)
 
 

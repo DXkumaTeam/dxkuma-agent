@@ -418,6 +418,14 @@ scheduled_job = Table(
     _created(),
     _updated(),
     Index("ix_scheduled_due", "kind", "state", "fire_at"),
+    Index(
+        "uq_scheduled_active_chat_kind",
+        "kind",
+        "chat_id",
+        unique=True,
+        sqlite_where=text("state IN ('pending', 'claimed')"),
+        postgresql_where=text("state IN ('pending', 'claimed')"),
+    ),
 )
 
 silence_budget = Table(

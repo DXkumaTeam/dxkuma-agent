@@ -152,3 +152,85 @@ async def test_startup_recovery_keeps_valid_leases(db: Database) -> None:
     assert await schedule.recover_claimed() == 1
     assert await callbacks.claim(cb_id, now=now) is not None
     assert await schedule.claim(job_id, now=now) is not None
+
+
+async def test_old_linger_guard_does_not_cancel_newer_schedule(tmp_path) -> None:
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    class PausingSession:
+        def __init__(self, session, entered, release) -> None:
+            self._session = session
+            self._entered = entered
+            self._release = release
+            self._paused = False
+
+        async def execute(self, stmt, *args, **kwargs):
+            result = await self._session.execute(stmt, *args, **kwargs)
+            sql = str(stmt)
+            if (
+                not self._paused
+                and "SELECT scheduled_job.id" in sql
+                and "scheduled_job.claim_token" in sql
+            ):
+                self._paused = True
+                self._entered.set()
+                await self._release.wait()
+            return result
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 't05.db').as_posix()}"
+    db_a = Database(dsn)
+    db_b = Database(dsn)
+    await db_a.create_all()
+    await db_b.create_all()
+    schedule_a = SqlSchedule(db_a)
+    schedule_b = SqlSchedule(db_b)
+    chat = "onebot12:private:1"
+    now = datetime.now(UTC)
+    old_id = await schedule_a.schedule_linger(chat, fire_at=now, payload={"n": "old"})
+    old_token = await schedule_a.claim(old_id, now=now)
+    assert old_token
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_session = db_a.session
+
+    @asynccontextmanager
+    async def pausing_session():
+        async with original_session() as session:
+            yield PausingSession(session, entered, release)
+
+    db_a.session = pausing_session
+    try:
+        replacing = asyncio.create_task(
+            schedule_a.schedule_linger(
+                chat,
+                fire_at=now + timedelta(seconds=5),
+                payload={"n": "old-new"},
+                guard=(old_id, old_token),
+            )
+        )
+        await entered.wait()
+        new_id = await schedule_b.schedule_linger(
+            chat, fire_at=now + timedelta(seconds=5), payload={"n": "new"}
+        )
+        release.set()
+        await replacing
+        async with db_a.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(job_t.c.id, job_t.c.state, job_t.c.payload)
+                        .where(job_t.c.chat_id == chat)
+                        .where(job_t.c.state.in_(("pending", "claimed")))
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        assert len(rows) == 1
+        assert rows[0]["id"] == new_id
+        assert rows[0]["state"] == "pending"
+        assert rows[0]["payload"] == {"n": "new"}
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()

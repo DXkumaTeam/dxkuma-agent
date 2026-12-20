@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
@@ -33,43 +34,67 @@ class SqlSchedule:
         避免已失效的旧执行者取消更新登记的作业。
         """
         job_id = uuid.uuid4().hex
-        async with self._db.session() as s:
-            if guard is not None:
-                guard_id, guard_token = guard
-                owned_id = (
+        for _ in range(5):
+            try:
+                async with self._db.session() as s:
+                    now = utcnow()
+                    if guard is not None:
+                        guard_id, guard_token = guard
+                        owned_id = (
+                            await s.execute(
+                                select(job_t.c.id)
+                                .where(job_t.c.id == guard_id)
+                                .where(job_t.c.state == "claimed")
+                                .where(job_t.c.claim_token == guard_token)
+                                .where(job_t.c.claimed_at > stale_cutoff(now))
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        if owned_id is None:
+                            return job_id
+                        result = cast(
+                            "CursorResult[Any]",
+                            await s.execute(
+                                update(job_t)
+                                .where(job_t.c.id == guard_id)
+                                .where(job_t.c.state == "claimed")
+                                .where(job_t.c.claim_token == guard_token)
+                                .where(job_t.c.claimed_at > stale_cutoff(now))
+                                .values(
+                                    state="cancelled",
+                                    claim_token=None,
+                                    claimed_at=None,
+                                    updated_at=now,
+                                )
+                            ),
+                        )
+                        if not result.rowcount:
+                            return job_id
                     await s.execute(
-                        select(job_t.c.id)
-                        .where(job_t.c.id == guard_id)
-                        .where(job_t.c.state == "claimed")
-                        .where(job_t.c.claim_token == guard_token)
-                        .where(job_t.c.claimed_at > stale_cutoff(utcnow()))
-                        .limit(1)
+                        update(job_t)
+                        .where(job_t.c.chat_id == chat_id)
+                        .where(job_t.c.kind == kind)
+                        .where(job_t.c.state.in_(("pending", "claimed")))
+                        .values(
+                            state="cancelled",
+                            claim_token=None,
+                            claimed_at=None,
+                            updated_at=datetime.now(UTC),
+                        )
                     )
-                ).scalar_one_or_none()
-                if owned_id is None:
-                    return job_id
-            await s.execute(
-                update(job_t)
-                .where(job_t.c.chat_id == chat_id)
-                .where(job_t.c.kind == kind)
-                .where(job_t.c.state.in_(("pending", "claimed")))
-                .values(
-                    state="cancelled",
-                    claim_token=None,
-                    claimed_at=None,
-                    updated_at=datetime.now(UTC),
-                )
-            )
-            await s.execute(
-                job_t.insert().values(
-                    id=job_id,
-                    kind=kind,
-                    chat_id=chat_id,
-                    fire_at=fire_at,
-                    payload=payload,
-                )
-            )
-        return job_id
+                    await s.execute(
+                        job_t.insert().values(
+                            id=job_id,
+                            kind=kind,
+                            chat_id=chat_id,
+                            fire_at=fire_at,
+                            payload=payload,
+                        )
+                    )
+                return job_id
+            except IntegrityError:
+                continue
+        raise RuntimeError("scheduled job replacement conflict")
 
     async def cancel(self, chat_id: str, *, kind: str = "linger") -> int:
         async with self._db.session() as s:
