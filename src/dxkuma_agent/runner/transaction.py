@@ -55,6 +55,10 @@ class RoundTransaction:
             "round_ack", round_id=self.round.id, chat_id=self.round.chat_id
         )
 
+    @property
+    def has_owner(self) -> bool:
+        return self._owner_check is not None or self._owner_check_in is not None
+
     async def check_owner(self) -> None:
         """关键外部副作用前的持有权校验。"""
         if self._owner_check is not None and not await self._owner_check():

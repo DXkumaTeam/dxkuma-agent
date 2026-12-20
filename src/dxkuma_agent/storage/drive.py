@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import RowMapping, delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import intent as intent_t
@@ -167,9 +169,12 @@ class SqlDrive:
         *,
         fire_at: datetime | None = None,
         context_mode: bool = False,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         intent_id = uuid.uuid4().hex
         async with self._db.session() as s:
+            if guard is not None:
+                await guard(s)
             await s.execute(
                 intent_t.insert().values(
                     id=intent_id,

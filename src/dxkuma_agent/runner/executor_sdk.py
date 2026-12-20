@@ -776,6 +776,7 @@ class SdkRoundExecutor:
                 content=content,
                 source="reminder",
                 fire_at=datetime.now(UTC) + timedelta(seconds=delay),
+                guard=tx.check_owner_in if tx.has_owner else None,
             )
             await tx.audit.write(
                 "callback_registered",
@@ -801,7 +802,11 @@ class SdkRoundExecutor:
             if not callback_id:
                 return fail("callback_id 为空")
             await tx.check_owner()
-            if not await self._callbacks.cancel(callback_id, chat_id=round.chat_id):
+            if not await self._callbacks.cancel(
+                callback_id,
+                chat_id=round.chat_id,
+                guard=tx.check_owner_in if tx.has_owner else None,
+            ):
                 return fail("没有待送达的这条 callback")
             await tx.audit.write(
                 "callback_cancelled",
@@ -842,6 +847,7 @@ class SdkRoundExecutor:
                 content,
                 fire_at=fire_at,
                 context_mode=bool(args.get("context_mode", True)),
+                guard=tx.check_owner_in if tx.has_owner else None,
             )
             await tx.audit.write(
                 "intent_noted",
@@ -1373,11 +1379,18 @@ class SdkRoundExecutor:
                 and self._human_pending(chat_id)
             ):
                 return fail("真人正说话，先让这轮，稍后再委托")
-            task_id = await self._delegator.start(
-                chat_id,
-                prompt,
-                preemptible=autonomous and self._cfg.delegate_preemptible,
-            )
+            preemptible = autonomous and self._cfg.delegate_preemptible
+            if tx.has_owner:
+                task_id = await self._delegator.start(
+                    chat_id,
+                    prompt,
+                    preemptible=preemptible,
+                    owner_guard=tx.check_owner_in,
+                )
+            else:
+                task_id = await self._delegator.start(
+                    chat_id, prompt, preemptible=preemptible
+                )
             if task_id is None:
                 return fail("之前那个还在弄，先等它跑完")
             if task_id == "over_budget":

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -34,9 +34,12 @@ class SqlDelegate:
         preemptible: bool = False,
         owner_id: str | None = None,
         lease_until: datetime | None = None,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         task_id = uuid.uuid4().hex
         async with self._db.session() as s:
+            if guard is not None:
+                await guard(s)
             await s.execute(
                 t.insert().values(
                     id=task_id,

@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.ops.audit import AuditSink
@@ -113,7 +114,12 @@ class Delegator:
         return task is not None and not task.done()
 
     async def start(
-        self, chat_id: str, prompt: str, *, preemptible: bool = False
+        self,
+        chat_id: str,
+        prompt: str,
+        *,
+        preemptible: bool = False,
+        owner_guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str | None:
         async with self._lock(chat_id):
             if self.busy(chat_id):
@@ -131,6 +137,7 @@ class Delegator:
                     owner_id=self._instance_id,
                     lease_until=datetime.now(UTC)
                     + timedelta(seconds=delegate_store.DELEGATE_LEASE_SECONDS),
+                    guard=owner_guard,
                 )
             except IntegrityError as exc:
                 message = str(exc.orig)

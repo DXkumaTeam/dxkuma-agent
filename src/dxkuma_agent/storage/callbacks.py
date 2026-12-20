@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -12,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import callback as cb_t
+
+Guard = Callable[[AsyncSession], Awaitable[None]]
 
 
 class SqlCallbacks:
@@ -26,6 +29,7 @@ class SqlCallbacks:
         source: str = "task_completion",
         fire_at: datetime | None = None,
         session: AsyncSession | None = None,
+        guard: Guard | None = None,
     ) -> str:
         callback_id = uuid.uuid4().hex
         stmt = cb_t.insert().values(
@@ -36,9 +40,13 @@ class SqlCallbacks:
             fire_at=fire_at or datetime.now(UTC),
         )
         if session is not None:
+            if guard is not None:
+                await guard(session)
             await session.execute(stmt)
             return callback_id
         async with self._db.session() as s:
+            if guard is not None:
+                await guard(s)
             await s.execute(stmt)
         return callback_id
 
@@ -62,8 +70,16 @@ class SqlCallbacks:
                 .values(state="cancelled")
             )
 
-    async def cancel(self, callback_id: str, *, chat_id: str | None = None) -> bool:
+    async def cancel(
+        self,
+        callback_id: str,
+        *,
+        chat_id: str | None = None,
+        guard: Guard | None = None,
+    ) -> bool:
         async with self._db.session() as s:
+            if guard is not None:
+                await guard(s)
             stmt = (
                 update(cb_t)
                 .where(cb_t.c.id == callback_id)

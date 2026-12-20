@@ -309,6 +309,51 @@ async def test_registration_tools_require_owner(
             )
 
 
+async def test_register_callback_rechecks_owner_at_insert(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.runner.transaction import JobInvalidated
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner() -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit(), owner_check=check_owner)
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    original_trim = calls.trim
+
+    async def cancelling_trim(chat_id: str, *, keep: int) -> None:
+        await original_trim(chat_id, keep=keep)
+        owner_ok[0] = False
+
+    monkeypatch.setattr(calls, "trim", cancelling_trim)
+    raised = False
+    try:
+        await captured["tools"]["register_callback"].handler(
+            {"delay_seconds": 1, "content": "new"}
+        )
+    except JobInvalidated:
+        raised = True
+    async with db.session() as s:
+        rows = (await s.execute(select(cb_t))).all()
+    assert raised
+    assert rows == []
+
+
 async def test_cancel_tools_require_owner(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
