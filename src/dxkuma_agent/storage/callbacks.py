@@ -132,6 +132,7 @@ class SqlCallbacks:
                 await s.execute(
                     update(cb_t)
                     .where(cb_t.c.id == callback_id)
+                    .where(or_(cb_t.c.fire_at.is_(None), cb_t.c.fire_at <= claimed_at))
                     .where(
                         or_(
                             cb_t.c.state == "pending",

@@ -287,3 +287,21 @@ async def test_expired_token_cannot_finish_or_retry(db: Database) -> None:
         ).scalar_one()
     assert set(cb_states) == {"claimed"}
     assert job_state == "claimed"
+
+
+async def test_stale_candidate_claim_respects_backoff(db: Database) -> None:
+    callbacks = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    cb_id = await callbacks.add(
+        "onebot12:private:1", content="x", fire_at=now - timedelta(seconds=1)
+    )
+    candidates = await callbacks.due(now)
+    assert [row["id"] for row in candidates] == [cb_id]
+    token = await callbacks.claim(cb_id, now=now)
+    assert token
+    attempts = await callbacks.retry(
+        cb_id, token=token, max_attempts=3, backoff_seconds=600, now=now
+    )
+    assert attempts == 1
+    assert await callbacks.due(now) == []
+    assert await callbacks.claim(cb_id, now=now) is None
