@@ -3564,3 +3564,64 @@ async def test_stage_guard_rejects_non_owner_round_advance() -> None:
     assert completion is not None
     assert completion.round_id == "round-b"
     assert completion.outcome == "pending"
+
+
+async def test_send_failed_commit_records_completion_and_does_not_replay() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.memory.commit import Sensitivity
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    class SendFailedCommit:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            key = await tx.send("hi")
+            await tx.send_failed(key, reason="platform down")
+            tx.queue_profile(
+                user_id="u1",
+                key="food",
+                value="apple",
+                chat_id=round.chat_id,
+                round_id=round.id,
+                sensitivity=Sensitivity.NORMAL,
+                category=None,
+            )
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="send failed but committed",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sender = SendFailedCommit()
+    svc, _ = service(sender, db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc.callback_tick(event().chat, "结果", job_id="job-send-failed")
+        second = await svc.callback_tick(event().chat, "结果", job_id="job-send-failed")
+        completion = await SqlJobOutcomes(db).get("job-send-failed")
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            facts = len((await s.execute(select(fact_t))).all())
+        assert first is CallbackResult.FAILED
+        assert second is CallbackResult.FAILED
+        assert sender.calls == 1
+        assert events == 1
+        assert facts == 1
+        assert completion is not None
+        assert completion.outcome == "send_failed"
+    finally:
+        await svc.close()
+        await db.dispose()

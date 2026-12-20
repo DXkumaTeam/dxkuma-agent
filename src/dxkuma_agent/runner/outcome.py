@@ -59,12 +59,15 @@ class RunOutcome:
 
     @property
     def records_completion(self) -> bool:
-        """已产生不可随意重放的核心状态，需持久化完成事实。"""
-        return (
-            self.committed
-            and not self.ownership_lost
-            and self.kind in {"sent", "silent", "uncertain", "interrupted"}
-        )
+        """已执行过的结果需持久化完成事实，非成功结果也不自动重放。"""
+        return not self.ownership_lost and self.kind in {
+            "sent",
+            "silent",
+            "uncertain",
+            "interrupted",
+            "send_failed",
+            "failed",
+        }
 
     def __bool__(self) -> bool:
         return self.completed
