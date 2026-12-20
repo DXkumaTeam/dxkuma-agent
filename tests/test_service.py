@@ -3315,3 +3315,127 @@ async def test_pending_recovery_cache_released_on_dead(monkeypatch) -> None:
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_mixed_sends_semantics_consistent_across_entries(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class MixedSender:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            first = await tx.send("confirmed")
+            await tx.sent(first, "m1")
+            await tx.send("uncertain")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="mixed",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="m1",
+                            content="confirmed",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                        )
+                    ],
+                )
+            )
+
+    async def counts(db: Database) -> tuple[int, int]:
+        async with db.session() as s:
+            sends = len((await s.execute(select(sent_t))).all())
+            events = len((await s.execute(select(event_t))).all())
+        return sends, events
+
+    chat = event().chat
+    normal_dsn = f"sqlite+aiosqlite:///{(tmp_path / 't18-normal.db').as_posix()}"
+    db = Database(normal_dsn)
+    await db.create_all()
+    first_exec = MixedSender()
+    svc1, _ = service(first_exec, db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc1.callback_tick(chat, "结果", job_id="mixed-normal")
+        comp = await SqlJobOutcomes(db).get("mixed-normal")
+        assert first is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert first_exec.calls == 1
+        assert await counts(db) == (2, 1)
+    finally:
+        await svc1.close()
+        await db.dispose()
+
+    db2 = Database(normal_dsn)
+    await db2.create_all()
+    restarted_exec = MixedSender()
+    svc2, _ = service(restarted_exec, db=db2, sent_log=SqlSentLog(db2))
+    try:
+        restarted = await svc2.callback_tick(chat, "结果", job_id="mixed-normal")
+        comp = await SqlJobOutcomes(db2).get("mixed-normal")
+        assert restarted is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert restarted_exec.calls == 0
+        assert await counts(db2) == (2, 1)
+    finally:
+        await svc2.close()
+        await db2.dispose()
+
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    faults = [True]
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+    mem_dsn = f"sqlite+aiosqlite:///{(tmp_path / 't18-memory.db').as_posix()}"
+    mdb = Database(mem_dsn)
+    await mdb.create_all()
+    mem_exec = MixedSender()
+    svc3, _ = service(mem_exec, db=mdb, sent_log=SqlSentLog(mdb))
+    try:
+        failed_result = await svc3.callback_tick(chat, "结果", job_id="mixed-memory")
+        assert failed_result is CallbackResult.FAILED
+        assert mem_exec.calls == 1
+    finally:
+        await svc3.close()
+        await mdb.dispose()
+
+    mdb2 = Database(mem_dsn)
+    await mdb2.create_all()
+    restarted_mem_exec = MixedSender()
+    svc4, _ = service(restarted_mem_exec, db=mdb2, sent_log=SqlSentLog(mdb2))
+    try:
+        faults[0] = False
+        recovered = await svc4.callback_tick(chat, "结果", job_id="mixed-memory")
+        comp = await SqlJobOutcomes(mdb2).get("mixed-memory")
+        assert recovered is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert mem_exec.calls == 1 and restarted_mem_exec.calls == 0
+        assert await counts(mdb2) == (2, 1)
+    finally:
+        await svc4.close()
+        await mdb2.dispose()
