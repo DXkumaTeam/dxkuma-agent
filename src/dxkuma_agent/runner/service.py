@@ -1733,6 +1733,7 @@ class RoundService:
                 chat_id=rnd.chat_id,
                 outcome=outcome.kind,
                 round_id=rnd.id,
+                guard=owner_guard.check_in if owner_guard is not None else None,
             )
         await tx.close(braked=rnd.braked)
         if self._round_store:
