@@ -36,6 +36,9 @@ from dxkuma_agent.storage.tables import (
     ingest_job as ingest_t,
 )
 from dxkuma_agent.storage.tables import (
+    job_completion as completion_t,
+)
+from dxkuma_agent.storage.tables import (
     learned_sticker as sticker_t,
 )
 from dxkuma_agent.storage.tables import (
@@ -66,6 +69,7 @@ SHORT_TABLES = (
     audit_t,
     cost_t,
     callback_t,
+    completion_t,
     sticker_t,
     delegate_t,
     attempt_t,
@@ -77,6 +81,7 @@ CLEAN_TABLES = (
     decision_t,
     cost_t,
     callback_t,
+    completion_t,
     sticker_t,
     delegate_t,
     attempt_t,

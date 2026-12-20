@@ -27,6 +27,9 @@ from dxkuma_agent.storage.tables import (
     callback as callback_t,
 )
 from dxkuma_agent.storage.tables import (
+    job_completion as completion_t,
+)
+from dxkuma_agent.storage.tables import (
     round as round_t,
 )
 from dxkuma_agent.storage.tables import (
@@ -160,6 +163,41 @@ async def test_cleanup_old_only(db: Database) -> None:
         callbacks = (await s.execute(select(callback_t.c.id))).all()
     assert [r[0] for r in rows] == ["new"]
     assert callbacks == []
+
+
+async def test_forget_removes_job_completion(db: Database) -> None:
+    async with db.session() as s:
+        for job_id, chat_id in (("j1", "p:1"), ("j2", "p:2")):
+            await s.execute(
+                completion_t.insert().values(
+                    job_id=job_id, chat_id=chat_id, outcome="sent"
+                )
+            )
+    counts = await forget_chat(db, Vecs(), "p:1")
+    assert counts["job_completion"] == 1
+    async with db.session() as s:
+        left = (await s.execute(select(completion_t.c.job_id))).all()
+    assert [r[0] for r in left] == ["j2"]
+
+
+async def test_cleanup_removes_old_job_completion(db: Database) -> None:
+    old = datetime.now(UTC) - timedelta(days=40)
+    async with db.session() as s:
+        for job_id, created_at in (("old", old), ("new", datetime.now(UTC))):
+            await s.execute(
+                completion_t.insert().values(
+                    job_id=job_id,
+                    chat_id="p:1",
+                    outcome="sent",
+                    created_at=created_at,
+                    updated_at=created_at,
+                )
+            )
+    removed = await cleanup(db, Vecs(), days=30)
+    assert removed == 1
+    async with db.session() as s:
+        left = (await s.execute(select(completion_t.c.job_id))).all()
+    assert [r[0] for r in left] == ["new"]
 
 
 async def test_cleanup_keeps_held_rows(db: Database) -> None:
