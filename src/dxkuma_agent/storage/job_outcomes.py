@@ -35,6 +35,14 @@ class SqlJobOutcomes:
     def __init__(self, db: Database) -> None:
         self._db = db
 
+    async def _guard_write(self, s: AsyncSession, guard: OwnerCheck | None) -> bool:
+        if guard is not None and not await guard(s):
+            return False
+        if await self._db.acquire_write_lock(s) and guard is not None:
+            if not await guard(s):
+                return False
+        return True
+
     async def get(self, job_id: str) -> JobCompletion | None:
         async with self._db.session() as s:
             row = (
@@ -87,7 +95,7 @@ class SqlJobOutcomes:
                 pending_outcome=pending_outcome,
                 guard=guard,
             )
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
             return await self._record(
                 s,
                 job_id,
@@ -114,8 +122,8 @@ class SqlJobOutcomes:
         guard: OwnerCheck | None = None,
     ) -> bool:
         """在主事务之前持久化待恢复来源，供跨实例恢复载荷与最终结果。"""
-        async with self._db.session() as s:
-            if guard is not None and not await guard(s):
+        async with self._db.transaction() as s:
+            if not await self._guard_write(s, guard):
                 return False
             existing = (
                 (
@@ -162,8 +170,8 @@ class SqlJobOutcomes:
         round_id: str,
         guard: OwnerCheck | None = None,
     ) -> bool:
-        async with self._db.session() as s:
-            if guard is not None and not await guard(s):
+        async with self._db.transaction() as s:
+            if not await self._guard_write(s, guard):
                 return False
             result = cast(
                 "CursorResult[Any]",
@@ -256,7 +264,7 @@ class SqlJobOutcomes:
         pending_outcome: str | None = None,
         guard: OwnerCheck | None = None,
     ) -> bool:
-        if guard is not None and not await guard(s):
+        if not await self._guard_write(s, guard):
             return False
         existing = (
             (

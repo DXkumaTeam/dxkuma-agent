@@ -220,6 +220,16 @@ class Database:
     def notify_job(self, job_id: str) -> None:
         _notify_listeners(_job_listeners, self._listener_key, job_id)
 
+    async def acquire_write_lock(self, session: AsyncSession) -> bool:
+        """SQLite 在事务第一次写前取得写锁；成功取得时返回 True。"""
+        if self._engine.dialect.name != "sqlite" or session.info.get(
+            "sqlite_immediate"
+        ):
+            return False
+        await session.execute(text("BEGIN IMMEDIATE"))
+        session.info["sqlite_immediate"] = True
+        return True
+
     async def guard_write(
         self,
         session: AsyncSession,
@@ -229,11 +239,7 @@ class Database:
         if guard is None:
             return
         await guard(session)
-        if self._engine.dialect.name == "sqlite" and not session.info.get(
-            "sqlite_immediate"
-        ):
-            await session.execute(text("BEGIN IMMEDIATE"))
-            session.info["sqlite_immediate"] = True
+        if await self.acquire_write_lock(session):
             await guard(session)
 
     async def create_all(self) -> None:

@@ -3518,6 +3518,200 @@ async def test_stale_stage_keeps_new_owner_pending_outcome(
     await db.dispose()
 
 
+async def test_sqlite_stage_guard_race_keeps_new_owner_pending(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t01.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    calls_a = SqlCallbacks(db_a)
+    calls_b = SqlCallbacks(db_b)
+    outcomes_a = SqlJobOutcomes(db_a)
+    outcomes_b = SqlJobOutcomes(db_b)
+    chat_id = str(event().chat)
+    now = datetime.now(UTC)
+    cb_id = await calls_a.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    old_token = await calls_a.claim(cb_id, now=now)
+    assert old_token is not None
+    payload_b = CommitPayload(
+        events=[
+            EventEntry(participants=["u1"], description="new-owner", occurred_at=now)
+        ]
+    )
+    raced = [False]
+
+    async def racing_guard(session) -> bool:
+        ok = await calls_a.owned(cb_id, old_token, session=session)
+        if ok and not raced[0]:
+            raced[0] = True
+            new_token = await calls_b.claim(
+                cb_id, now=now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+            )
+            assert new_token is not None and new_token != old_token
+            assert await outcomes_b.stage(
+                cb_id,
+                chat_id=chat_id,
+                round_id="round-b",
+                pending_outcome="interrupted",
+                payload=payload_to_json(payload_b),
+            )
+        return ok
+
+    try:
+        staged = await outcomes_a.stage(
+            cb_id,
+            chat_id=chat_id,
+            round_id="round-a",
+            pending_outcome="silent",
+            guard=racing_guard,
+        )
+        completion = await outcomes_a.get(cb_id)
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()
+    assert staged is False
+    assert completion is not None
+    assert completion.round_id == "round-b"
+    assert completion.outcome == "pending"
+    assert completion.pending_outcome == "interrupted"
+
+
+async def test_sqlite_record_guard_race_does_not_overwrite_new_pending(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t02.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    calls_a = SqlCallbacks(db_a)
+    calls_b = SqlCallbacks(db_b)
+    outcomes_a = SqlJobOutcomes(db_a)
+    outcomes_b = SqlJobOutcomes(db_b)
+    chat_id = str(event().chat)
+    now = datetime.now(UTC)
+    cb_id = await calls_a.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    old_token = await calls_a.claim(cb_id, now=now)
+    assert old_token is not None
+    payload_b = CommitPayload(
+        events=[
+            EventEntry(participants=["u1"], description="new-owner", occurred_at=now)
+        ]
+    )
+    raced = [False]
+
+    async def racing_guard(session) -> bool:
+        ok = await calls_a.owned(cb_id, old_token, session=session)
+        if ok and not raced[0]:
+            raced[0] = True
+            new_token = await calls_b.claim(
+                cb_id, now=now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+            )
+            assert new_token is not None and new_token != old_token
+            assert await outcomes_b.stage(
+                cb_id,
+                chat_id=chat_id,
+                round_id="round-b",
+                pending_outcome="interrupted",
+                payload=payload_to_json(payload_b),
+            )
+        return ok
+
+    try:
+        applied = await outcomes_a.record(
+            cb_id,
+            chat_id=chat_id,
+            outcome="silent",
+            round_id="round-a",
+            guard=racing_guard,
+        )
+        completion = await outcomes_a.get(cb_id)
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()
+    assert applied is False
+    assert completion is not None
+    assert completion.round_id == "round-b"
+    assert completion.outcome == "pending"
+
+
+async def test_sqlite_discard_guard_race_keeps_new_owner_pending(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t02b.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    calls_a = SqlCallbacks(db_a)
+    calls_b = SqlCallbacks(db_b)
+    outcomes_a = SqlJobOutcomes(db_a)
+    outcomes_b = SqlJobOutcomes(db_b)
+    chat_id = str(event().chat)
+    now = datetime.now(UTC)
+    cb_id = await calls_a.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    old_token = await calls_a.claim(cb_id, now=now)
+    assert old_token is not None
+    payload_b = CommitPayload(
+        events=[
+            EventEntry(participants=["u1"], description="new-owner", occurred_at=now)
+        ]
+    )
+    raced = [False]
+
+    async def racing_guard(session) -> bool:
+        ok = await calls_a.owned(cb_id, old_token, session=session)
+        if ok and not raced[0]:
+            raced[0] = True
+            new_token = await calls_b.claim(
+                cb_id, now=now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+            )
+            assert new_token is not None and new_token != old_token
+            assert await outcomes_b.stage(
+                cb_id,
+                chat_id=chat_id,
+                round_id="round-b",
+                pending_outcome="interrupted",
+                payload=payload_to_json(payload_b),
+            )
+        return ok
+
+    try:
+        removed = await outcomes_a.discard_pending(
+            cb_id, round_id="round-b", guard=racing_guard
+        )
+        completion = await outcomes_a.get(cb_id)
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()
+    assert removed is False
+    assert completion is not None
+    assert completion.round_id == "round-b"
+    assert completion.outcome == "pending"
+
+
 async def test_stage_guard_rejects_non_owner_round_advance() -> None:
     import inspect
     from datetime import UTC, datetime

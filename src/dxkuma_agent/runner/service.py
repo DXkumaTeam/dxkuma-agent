@@ -633,11 +633,14 @@ class RoundService:
             pending_outcome=pending_outcome,
         )
         self._remember_pending(completion)
+
+        async def require_owner(session: AsyncSession) -> None:
+            if owner_guard is not None and not await owner_guard.check_in(session):
+                raise JobInvalidated(job_id)
+
         try:
             async with self._db.transaction() as s:
-                if owner_guard is not None and not await owner_guard.check_in(s):
-                    self._pop_pending(job_id)
-                    return False
+                await self._db.guard_write(s, require_owner)
                 applied = await self._job_outcomes.record(
                     job_id,
                     chat_id=chat_id,
@@ -650,6 +653,9 @@ class RoundService:
                     session=s,
                     guard=owner_guard.check_in if owner_guard is not None else None,
                 )
+                if applied is False:
+                    self._pop_pending(job_id)
+                    return False
         except Exception as exc:
             with suppress(Exception):
                 await self._audit.write(
@@ -679,9 +685,13 @@ class RoundService:
             else:
                 # 旧记录缺原始执行结果；已确认发送也不能证明执行器完整成功。
                 final = "uncertain"
-            async with self._db.transaction() as s:
-                if guard is not None and not await guard.check_in(s):
+
+            async def require_owner(session: AsyncSession) -> None:
+                if guard is not None and not await guard.check_in(session):
                     raise JobInvalidated(completion.job_id)
+
+            async with self._db.transaction() as s:
+                await self._db.guard_write(s, require_owner)
                 await write_commit(
                     self._db,
                     payload,
@@ -1525,7 +1535,13 @@ class RoundService:
                 ):
                     with suppress(Exception):
                         await self._job_outcomes.discard_pending(
-                            idempotency_scope, round_id=rnd.id
+                            idempotency_scope,
+                            round_id=rnd.id,
+                            guard=(
+                                owner_guard.check_in
+                                if owner_guard is not None
+                                else None
+                            ),
                         )
                 with suppress(Exception):
                     await tx.degrade("owner_lost")
