@@ -627,19 +627,34 @@ class RoundService:
             return None
 
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
-        """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
+        """稳定作业 ID 对应发件记录的状态。
+
+        新格式记录按 job_id 查询；旧格式（job_id 为空）只能按固定序号哈希
+        回查，避免受当前发送预算上限约束。旧记录未能全部匹配时保守返回
+        uncertain，防止重复发送。
+        """
         records = await self._sent_log.by_job(job_id)
         seen = {rec.key for rec in records}
-        for index in range(self._max_sends):
-            rec = await self._sent_log.by_key(idempotency_key(chat_id, job_id, index))
-            if rec is not None and rec.job_id is None and rec.key not in seen:
-                records.append(rec)
-                seen.add(rec.key)
+        legacy = {
+            rec.key: rec
+            for rec in await self._sent_log.legacy_by_chat(chat_id)
+            if rec.key not in seen
+        }
+        unmatched_legacy = bool(legacy)
+        if legacy:
+            for index in range(LEGACY_SEND_INDEX_LIMIT):
+                rec = legacy.pop(idempotency_key(chat_id, job_id, index), None)
+                if rec is not None:
+                    records.append(rec)
+                if not legacy:
+                    unmatched_legacy = False
+                    break
         if not records:
             return None
-        for rec in records:
-            if not rec.delivered:
-                return "uncertain"
+        if any(not rec.confirmed for rec in records) or unmatched_legacy:
+            return "uncertain"
+        if any(rec.job_id is not None for rec in records):
+            return "missing"
         return "sent"
 
     async def callback_tick(
@@ -650,33 +665,30 @@ class RoundService:
             if not admitted:
                 return CallbackResult.DEFERRED
             if job_id is not None:
-                if self._job_outcomes is not None:
-                    completion = await self._job_outcomes.get(job_id)
-                    if completion is not None:
-                        if completion.outcome == "memory_failed":
-                            final = await self._recover_job_memory(completion)
-                            await self._audit.write(
-                                "callback_recovered",
-                                chat_id=str(chat),
-                                callback_id=job_id,
-                                send_state=(
-                                    "memory_failed"
-                                    if final is None
-                                    else "memory_recovered"
-                                ),
-                            )
-                            if final in {"sent", "silent"}:
-                                return CallbackResult.DELIVERED
-                            return CallbackResult.FAILED
+                completion = await self._load_completion(job_id)
+                if completion is not None:
+                    if completion.outcome == "memory_failed":
+                        final = await self._recover_job_memory(completion)
                         await self._audit.write(
                             "callback_recovered",
                             chat_id=str(chat),
                             callback_id=job_id,
-                            send_state=completion.outcome,
+                            send_state=(
+                                "memory_failed" if final is None else "memory_recovered"
+                            ),
                         )
-                        if completion.outcome in {"sent", "silent"}:
+                        if final in {"sent", "silent"}:
                             return CallbackResult.DELIVERED
                         return CallbackResult.FAILED
+                    await self._audit.write(
+                        "callback_recovered",
+                        chat_id=str(chat),
+                        callback_id=job_id,
+                        send_state=completion.outcome,
+                    )
+                    if completion.outcome in {"sent", "silent"}:
+                        return CallbackResult.DELIVERED
+                    return CallbackResult.FAILED
                 state = await self._job_send_state(str(chat), job_id)
                 if state is not None:
                     await self._audit.write(
@@ -861,32 +873,33 @@ class RoundService:
                 token = await self._schedule.claim(job_id)
                 if token is None:
                     return
-                if self._job_outcomes is not None:
-                    completion = await self._job_outcomes.get(job_id)
-                    if completion is not None:
-                        if completion.outcome == "memory_failed":
-                            final = await self._recover_job_memory(completion)
-                            await self._audit.write(
-                                "linger_recovered",
-                                chat_id=job["chat_id"],
-                                job_id=job_id,
-                                send_state=(
-                                    "memory_failed"
-                                    if final is None
-                                    else "memory_recovered"
-                                ),
-                            )
-                            if final is not None:
-                                await self._schedule.finish(job_id, token=token)
-                            return
+                completion = await self._load_completion(job_id)
+                if completion is not None:
+                    if completion.outcome == "memory_failed":
+                        final = await self._recover_job_memory(completion)
                         await self._audit.write(
                             "linger_recovered",
                             chat_id=job["chat_id"],
                             job_id=job_id,
-                            send_state=completion.outcome,
+                            send_state=(
+                                "memory_failed" if final is None else "memory_recovered"
+                            ),
                         )
-                        await self._schedule.finish(job_id, token=token)
+                        if final is None:
+                            await self._schedule.finish(
+                                job_id, state="pending", token=token
+                            )
+                        else:
+                            await self._schedule.finish(job_id, token=token)
                         return
+                    await self._audit.write(
+                        "linger_recovered",
+                        chat_id=job["chat_id"],
+                        job_id=job_id,
+                        send_state=completion.outcome,
+                    )
+                    await self._schedule.finish(job_id, token=token)
+                    return
                 state = await self._job_send_state(job["chat_id"], job_id)
                 if state is not None:
                     await self._audit.write(
@@ -897,6 +910,10 @@ class RoundService:
                     )
                     if state == "sent":
                         await self._schedule.finish(job_id, token=token)
+                    elif state == "missing":
+                        await self._schedule.finish(
+                            job_id, state="pending", token=token
+                        )
                     return
             else:
                 token = None

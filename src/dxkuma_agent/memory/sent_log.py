@@ -57,6 +57,8 @@ class SentLog(Protocol):
 
     async def by_job(self, job_id: str) -> list[SentRecord]: ...
 
+    async def legacy_by_chat(self, chat_id: str) -> list[SentRecord]: ...
+
     async def by_message(self, message_id: str) -> SentRecord | None: ...
 
     async def by_key(self, key: str) -> SentRecord | None: ...
@@ -114,6 +116,11 @@ class InMemorySentLog:
 
     async def by_job(self, job_id: str) -> list[SentRecord]:
         return [r for r in self._rows.values() if r.job_id == job_id]
+
+    async def legacy_by_chat(self, chat_id: str) -> list[SentRecord]:
+        return [
+            r for r in self._rows.values() if r.chat_id == chat_id and r.job_id is None
+        ]
 
     async def by_message(self, message_id: str) -> SentRecord | None:
         return next(

@@ -76,6 +76,17 @@ class SqlSentLog:
             ).mappings()
             return [self._record(r) for r in rows]
 
+    async def legacy_by_chat(self, chat_id: str) -> list[SentRecord]:
+        async with self._db.session() as s:
+            rows = (
+                await s.execute(
+                    select(sent)
+                    .where(sent.c.chat_id == chat_id)
+                    .where(sent.c.job_id.is_(None))
+                )
+            ).mappings()
+            return [self._record(r) for r in rows]
+
     async def latest_message(self, chat_id: str) -> str | None:
         async with self._db.session() as s:
             row = (
