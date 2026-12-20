@@ -99,6 +99,7 @@ class _OwnerGuard:
 
 
 LEGACY_INDEX_SEARCH_CAP = 262144
+_TERMINAL_CALLBACK_STATES = frozenset({"dead", "cancelled", "done", "delivered"})
 PENDING_COMPLETION_TTL_SECONDS = 3600.0
 PENDING_COMPLETION_MAX = 256
 
@@ -168,6 +169,7 @@ class RoundService:
         self._job_outcomes = SqlJobOutcomes(db) if db is not None else None
         self._pending_completions: dict[str, JobCompletion] = {}
         self._pending_stamps: dict[str, float] = {}
+        self._pending_versions: dict[str, int] = {}
         self._remove_forget_listener = (
             db.add_forget_listener(self._drop_pending_chat) if db is not None else None
         )
@@ -518,10 +520,12 @@ class RoundService:
     def _pop_pending(self, job_id: str) -> None:
         self._pending_completions.pop(job_id, None)
         self._pending_stamps.pop(job_id, None)
+        self._pending_versions.pop(job_id, None)
 
     def _prune_pending(self) -> None:
         if not self._pending_completions:
             self._pending_stamps.clear()
+            self._pending_versions.clear()
             return
         cutoff = time.monotonic() - PENDING_COMPLETION_TTL_SECONDS
         for job_id in list(self._pending_completions):
@@ -535,10 +539,16 @@ class RoundService:
             )
             self._pop_pending(oldest)
 
-    def _remember_pending(self, completion: JobCompletion) -> None:
+    def _remember_pending(
+        self, completion: JobCompletion, *, forget_version: int | None = None
+    ) -> None:
         self._prune_pending()
         self._pending_completions[completion.job_id] = completion
         self._pending_stamps[completion.job_id] = time.monotonic()
+        if forget_version is None:
+            self._pending_versions.pop(completion.job_id, None)
+        else:
+            self._pending_versions[completion.job_id] = forget_version
         while len(self._pending_completions) > PENDING_COMPLETION_MAX:
             oldest = min(
                 self._pending_completions,
@@ -571,7 +581,7 @@ class RoundService:
                 if self._callbacks is not None
                 else None
             )
-            if callback_state not in {"dead", "cancelled", "done"}:
+            if callback_state not in _TERMINAL_CALLBACK_STATES:
                 completion = await self._job_outcomes.journaled_pending(job_id)
         if completion is not None:
             self._pop_pending(job_id)
@@ -579,6 +589,16 @@ class RoundService:
         pending = self._pending_completions.get(job_id)
         if pending is None:
             return None
+        cached_version = self._pending_versions.get(job_id)
+        if cached_version is not None and self._db is not None:
+            if await forget_version(self._db, pending.chat_id) != cached_version:
+                self._pop_pending(job_id)
+                return None
+        if self._callbacks is not None:
+            callback_state = await self._callbacks.state(job_id)
+            if callback_state in _TERMINAL_CALLBACK_STATES:
+                self._pop_pending(job_id)
+                return None
         if owner_guard is not None and not await owner_guard.check():
             return pending
         try:
@@ -619,6 +639,7 @@ class RoundService:
         senders: list[list[str]],
         profiles: list[dict],
         owner_guard: _OwnerGuard | None = None,
+        forget_version_at: int | None = None,
     ) -> bool:
         if self._job_outcomes is None or self._db is None:
             return False
@@ -634,7 +655,9 @@ class RoundService:
             profiles=profiles_to_json(profiles),
             pending_outcome=pending_outcome,
         )
-        self._remember_pending(completion)
+        if forget_version_at is None:
+            forget_version_at = await forget_version(self._db, chat_id)
+        self._remember_pending(completion, forget_version=forget_version_at)
 
         async def require_owner(session: AsyncSession) -> None:
             if owner_guard is not None and not await owner_guard.check_in(session):
@@ -1576,6 +1599,7 @@ class RoundService:
                         senders=[[e.sender_id, e.sender_name] for e in batch.events],
                         profiles=tx.profiles,
                         owner_guard=owner_guard,
+                        forget_version_at=forget_version_start,
                     )
         if written and self._presence and tx.payload is not None:
             try:
@@ -1826,4 +1850,5 @@ class RoundService:
             self._remove_job_listener = None
         self._pending_completions.clear()
         self._pending_stamps.clear()
+        self._pending_versions.clear()
         await self._dispatcher.close()
