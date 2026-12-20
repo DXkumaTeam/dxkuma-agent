@@ -9,6 +9,7 @@ from sqlalchemy import CursorResult, and_, delete, exists, or_, select, update
 
 from dxkuma_agent.memory.sent_log import idempotency_key
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND
 from dxkuma_agent.storage.tables import (
     action as action_t,
 )
@@ -217,9 +218,18 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
             ),
         )
         removed += result.rowcount or 0
+        active_job_ids_subq = select(scheduled_job_t.c.id).where(
+            scheduled_job_t.c.state.in_(("pending", "claimed"))
+        )
+        preserve_journal = and_(
+            audit_t.c.kind == JOURNAL_KIND,
+            audit_t.c.payload["job_id"].as_string().in_(active_job_ids_subq),
+        )
         result = cast(
             "CursorResult[Any]",
-            await s.execute(delete(audit_t).where(audit_t.c.ts < cutoff)),
+            await s.execute(
+                delete(audit_t).where(audit_t.c.ts < cutoff).where(~preserve_journal)
+            ),
         )
         removed += result.rowcount or 0
         result = cast(

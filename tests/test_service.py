@@ -2688,6 +2688,125 @@ async def test_cleanup_keeps_evidence_of_active_scheduled_job(monkeypatch) -> No
         await db.dispose()
 
 
+async def test_cleanup_keeps_journal_of_active_scheduled_job(monkeypatch) -> None:
+    from datetime import UTC, timedelta
+
+    from sqlalchemy import delete
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND, SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_completion as completion_t
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    original_stage = SqlJobOutcomes.stage
+    original_write = service_mod.write_commit
+    faults = [True]
+
+    async def flaky_stage(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("stage down")
+        return await original_stage(self, *args, **kwargs)
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "stage", flaky_stage)
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+
+    class CountingSilent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="silent",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    exec1 = CountingSilent()
+    svc1, _ = service(exec1, db=db, sent_log=SqlSentLog(db), schedule=sch)
+    svc2 = None
+    try:
+        await svc1.linger_tick(dict(jobs[0]))
+        assert exec1.calls == 1
+        faults[0] = False
+        old = now - timedelta(days=31)
+        async with db.session() as s:
+            journal_rows = (
+                await s.execute(
+                    select(audit_t.c.id).where(audit_t.c.kind == JOURNAL_KIND)
+                )
+            ).all()
+            assert len(journal_rows) == 1
+            await s.execute(delete(completion_t).where(completion_t.c.job_id == job_id))
+            await s.execute(
+                job_t.update().where(job_t.c.id == job_id).values(created_at=old)
+            )
+            await s.execute(
+                audit_t.update().where(audit_t.c.kind == JOURNAL_KIND).values(ts=old)
+            )
+        await cleanup(db, FakeVectors(), days=30)
+        async with db.session() as s:
+            journal_after = (
+                await s.execute(
+                    select(audit_t.c.id).where(audit_t.c.kind == JOURNAL_KIND)
+                )
+            ).all()
+            job_state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert len(journal_after) == 1
+        assert job_state == "pending"
+        due = await sch.due(now)
+        assert len(due) == 1 and due[0]["id"] == job_id
+        exec2 = CountingSilent()
+        svc2, _ = service(exec2, db=db, sent_log=SqlSentLog(db), schedule=sch)
+        await svc2.linger_tick(dict(due[0]))
+        completion = await SqlJobOutcomes(db).get(job_id)
+        async with db.session() as s:
+            job_state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert exec2.calls == 0
+        assert job_state == "done"
+        assert completion is not None and completion.outcome == "silent"
+    finally:
+        await svc1.close()
+        if svc2 is not None:
+            await svc2.close()
+        await db.dispose()
+
+
 async def test_unlock_failure_keeps_completion_fact(monkeypatch) -> None:
     from dxkuma_agent.runner.callback_scan import CallbackResult
     from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
