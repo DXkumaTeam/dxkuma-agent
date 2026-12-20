@@ -178,11 +178,13 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                 )
             )
         ).all()
-        active_job_ids = {job_id for job_id, _chat_id in active_jobs}
         active_chat_jobs: dict[str, set[str]] = {}
         for job_id, chat_id in active_jobs:
             active_chat_jobs.setdefault(chat_id, set()).add(job_id)
-        preserved_legacy_keys: set[str] = set()
+        active_job_subq = select(scheduled_job_t.c.id).where(
+            scheduled_job_t.c.state.in_(("pending", "claimed"))
+        )
+        legacy_delete_keys: list[str] = []
         if active_chat_jobs:
             legacy_rows = (
                 (
@@ -197,35 +199,60 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             )
             for row in legacy_rows:
                 jobs = active_chat_jobs.get(row["chat_id"])
-                if not jobs:
-                    continue
-                if row["round_id"] in jobs or not is_ordinary_legacy_key(
-                    row["chat_id"],
-                    row["round_id"],
-                    row["key"],
-                    max_sends=max_sends,
+                if jobs and (
+                    row["round_id"] in jobs
+                    or not is_ordinary_legacy_key(
+                        row["chat_id"],
+                        row["round_id"],
+                        row["key"],
+                        max_sends=max_sends,
+                    )
                 ):
-                    preserved_legacy_keys.add(row["key"])
+                    continue
+                legacy_delete_keys.append(row["key"])
         removed = 0
         for table in CLEAN_TABLES:
-            stmt = delete(table).where(table.c.created_at < cutoff)
             if table.name == "sent":
-                preserve = or_(
-                    and_(
-                        table.c.job_id.is_not(None),
-                        table.c.job_id.in_(active_job_ids),
-                    ),
-                    and_(
-                        table.c.job_id.is_(None),
-                        table.c.key.in_(preserved_legacy_keys),
+                result = cast(
+                    "CursorResult[Any]",
+                    await s.execute(
+                        delete(sent_t)
+                        .where(sent_t.c.created_at < cutoff)
+                        .where(sent_t.c.job_id.is_not(None))
+                        .where(~sent_t.c.job_id.in_(active_job_subq))
                     ),
                 )
-                stmt = stmt.where(~preserve)
-            elif table.name == "job_completion":
+                removed += result.rowcount or 0
+                if active_chat_jobs:
+                    for start in range(0, len(legacy_delete_keys), 500):
+                        batch = legacy_delete_keys[start : start + 500]
+                        result = cast(
+                            "CursorResult[Any]",
+                            await s.execute(
+                                delete(sent_t)
+                                .where(sent_t.c.created_at < cutoff)
+                                .where(sent_t.c.job_id.is_(None))
+                                .where(sent_t.c.key.in_(batch))
+                            ),
+                        )
+                        removed += result.rowcount or 0
+                else:
+                    result = cast(
+                        "CursorResult[Any]",
+                        await s.execute(
+                            delete(sent_t)
+                            .where(sent_t.c.created_at < cutoff)
+                            .where(sent_t.c.job_id.is_(None))
+                        ),
+                    )
+                    removed += result.rowcount or 0
+                continue
+            stmt = delete(table).where(table.c.created_at < cutoff)
+            if table.name == "job_completion":
                 stmt = stmt.where(
                     ~and_(
                         table.c.job_id.is_not(None),
-                        table.c.job_id.in_(active_job_ids),
+                        table.c.job_id.in_(active_job_subq),
                     )
                 )
             result = cast("CursorResult[Any]", await s.execute(stmt))
@@ -239,12 +266,9 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             ),
         )
         removed += result.rowcount or 0
-        active_job_ids_subq = select(scheduled_job_t.c.id).where(
-            scheduled_job_t.c.state.in_(("pending", "claimed"))
-        )
         preserve_journal = and_(
             audit_t.c.kind == JOURNAL_KIND,
-            audit_t.c.payload["job_id"].as_string().in_(active_job_ids_subq),
+            audit_t.c.payload["job_id"].as_string().in_(active_job_subq),
         )
         result = cast(
             "CursorResult[Any]",

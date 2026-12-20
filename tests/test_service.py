@@ -4438,6 +4438,76 @@ async def test_cleanup_keeps_active_job_legacy_evidence_at_high_indices() -> Non
             await db.dispose()
 
 
+async def test_cleanup_handles_many_active_jobs_without_parameter_overflow() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    jobs = [
+        {
+            "id": f"job-{i}",
+            "kind": "linger",
+            "chat_id": f"chat-{i}",
+            "fire_at": now + timedelta(hours=1),
+            "payload": {},
+            "state": "pending",
+            "attempts": 0,
+        }
+        for i in range(1000)
+    ]
+    evidence_key = idempotency_key("chat-0", "job-0", 256)
+    ordinary_key = idempotency_key("chat-0", "ordinary", 0)
+    async with db.session() as s:
+        await s.execute(job_t.insert(), jobs)
+        await s.execute(
+            sent_t.insert(),
+            [
+                {
+                    "key": evidence_key,
+                    "round_id": "old-round",
+                    "chat_id": "chat-0",
+                    "job_id": None,
+                    "message_id": "out-0",
+                    "delivered": True,
+                    "content": "作业证据",
+                    "expects_reply": False,
+                    "recalled": False,
+                    "edit_count": 0,
+                    "created_at": old,
+                },
+                {
+                    "key": ordinary_key,
+                    "round_id": "ordinary",
+                    "chat_id": "chat-0",
+                    "job_id": None,
+                    "message_id": "out-1",
+                    "delivered": True,
+                    "content": "普通旧发送",
+                    "expects_reply": False,
+                    "recalled": False,
+                    "edit_count": 0,
+                    "created_at": old,
+                },
+            ],
+        )
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+        async with db.session() as s:
+            keys = [r[0] for r in (await s.execute(select(sent_t.c.key))).all()]
+            job_count = len((await s.execute(select(job_t.c.id))).all())
+    finally:
+        await db.dispose()
+    assert keys == [evidence_key]
+    assert job_count == 1000
+
+
 async def test_cleanup_removes_unrelated_legacy_sent_in_active_job_chat() -> None:
     from datetime import UTC, timedelta
 
