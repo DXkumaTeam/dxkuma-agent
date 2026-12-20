@@ -202,6 +202,35 @@ class SqlDelegate:
             result_row = cast("CursorResult[Any]", await s.execute(values))
         return bool(result_row.rowcount)
 
+    async def pending_callbacks(self, chat_id: str | None = None) -> list[dict]:
+        query = select(t).where(t.c.state == "callback_pending")
+        if chat_id is not None:
+            query = query.where(t.c.chat_id == chat_id)
+        query = query.order_by(t.c.created_at)
+        async with self._db.session() as s:
+            rows = (await s.execute(query)).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def complete_pending_callback(
+        self, task_id: str, *, session: AsyncSession | None = None
+    ) -> bool:
+        stmt = (
+            update(t)
+            .where(t.c.id == task_id)
+            .where(t.c.state == "callback_pending")
+            .values(
+                state="done",
+                cancel_requested=False,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        if session is not None:
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
+        async with self._db.session() as s:
+            result = cast("CursorResult[Any]", await s.execute(stmt))
+        return bool(result.rowcount)
+
     async def by_id(self, task_id: str) -> dict | None:
         async with self._db.session() as s:
             row = (

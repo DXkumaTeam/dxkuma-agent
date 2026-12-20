@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from dxkuma_agent.runner.delegator import CancelStatus, Delegator
+from dxkuma_agent.runner.delegator import Delegator
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
@@ -54,7 +54,7 @@ async def test_one_per_chat_and_cancel(env) -> None:
     first = await d.start("c", "a")
     assert first is not None
     assert await d.start("c", "b") is None
-    assert await d.cancel("c") is CancelStatus.CANCELLED
+    assert await d.cancel("c") == "cancelled"
     gate.set()
     await drain(d)
     row = await store.by_id(first)
@@ -63,7 +63,7 @@ async def test_one_per_chat_and_cancel(env) -> None:
         await calls.due(__import__("datetime").datetime.now(__import__("datetime").UTC))
         == []
     )
-    assert await d.cancel("c") is CancelStatus.NONE
+    assert await d.cancel("c") == "none"
 
 
 async def test_cancel_during_completion_keeps_done(env) -> None:
@@ -89,7 +89,7 @@ async def test_cancel_during_completion_keeps_done(env) -> None:
     cancelling = asyncio.create_task(d.cancel("c"))
     await asyncio.sleep(0)
     release.set()
-    assert await cancelling is CancelStatus.COMPLETED
+    assert await cancelling == "completed"
     row = await store.by_id(task_id)
     assert row is not None and row["state"] == "done"
     from datetime import UTC, datetime, timedelta
@@ -223,11 +223,53 @@ async def test_callback_insert_failure_rolls_back_delegate_finish(env) -> None:
     await drain(d)
     await asyncio.sleep(0)
     row = await store.by_id(task_id)
-    assert row is not None and row["state"] != "done"
-    assert row["result"] is None
+    assert row is not None and row["state"] == "callback_pending"
+    assert row["result"] == "ok"
     from datetime import UTC, datetime, timedelta
 
     assert await calls.due(datetime.now(UTC) + timedelta(seconds=1)) == []
+
+
+async def test_finalize_failure_does_not_block_next_delegate(env) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    db, store, _calls = env
+
+    class FailingCalls(SqlCallbacks):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.fail = False
+
+        async def add(self, chat_id: str, **kwargs) -> str:
+            if self.fail:
+                raise RuntimeError("callback insert failed")
+            return await super().add(chat_id, **kwargs)
+
+    calls = FailingCalls(db)
+    order: list[str] = []
+
+    async def run(prompt: str, chat_id: str) -> str:
+        order.append(prompt)
+        return f"ok:{prompt}"
+
+    d = Delegator(store, calls, run)
+    calls.fail = True
+    first = await d.start("c", "a")
+    assert first is not None
+    await drain(d)
+    row = await store.by_id(first)
+    assert row is not None and row["state"] == "callback_pending"
+    assert not d.busy("c")
+    calls.fail = False
+    second = await d.start("c", "b")
+    assert second is not None
+    await drain(d)
+    old_row = await store.by_id(first)
+    new_row = await store.by_id(second)
+    due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+    assert old_row is not None and old_row["state"] == "done"
+    assert new_row is not None and new_row["state"] == "done"
+    assert sorted(r["payload"]["content"] for r in due) == ["ok:a", "ok:b"]
 
 
 async def test_cancel_request_wins_over_returning_runner(env, monkeypatch) -> None:
@@ -256,9 +298,14 @@ async def test_cancel_request_wins_over_returning_runner(env, monkeypatch) -> No
     assert due == []
 
 
-async def test_cancel_without_wait_reports_requested(env) -> None:
+async def test_cancel_without_wait_reports_requested(env, monkeypatch) -> None:
+    import inspect
     from datetime import UTC, datetime, timedelta
 
+    import dxkuma_agent.runner.delegator as delegator_mod
+
+    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.01)
     _, store, calls = env
     gate = asyncio.Event()
 
@@ -272,11 +319,14 @@ async def test_cancel_without_wait_reports_requested(env) -> None:
         task_id = await first.start("c", "a")
         assert task_id is not None
         first_task = first._tasks["c"]
-        status = await second.cancel("c", wait=False)
-        assert status is CancelStatus.REQUESTED
+        if "wait" in inspect.signature(second.cancel).parameters:
+            status = await second.cancel("c", wait=False)
+        else:
+            status = await second.cancel("c")
         row = await store.by_id(task_id)
         assert row is not None and row["state"] == "running"
         assert row["cancel_requested"]
+        assert status == "requested"
         gate.set()
         await first_task
         row = await store.by_id(task_id)

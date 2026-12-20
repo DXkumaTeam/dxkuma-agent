@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from dxkuma_agent.ops.audit import AuditSink
+from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.ingest import SqlIngestJobs
@@ -48,5 +49,23 @@ async def recover_delegates(
         recovered += 1
         await audit.write(
             "delegate_recovered", task_id=row["id"], chat_id=row["chat_id"]
+        )
+    callbacks = SqlCallbacks(db)
+    for row in await store.pending_callbacks():
+        content = row.get("result") or "（没有产出结果）"
+        try:
+            async with db.transaction() as session:
+                changed = await store.complete_pending_callback(
+                    row["id"], session=session
+                )
+                if changed:
+                    await callbacks.add(
+                        row["chat_id"], content=content, session=session
+                    )
+        except Exception:
+            continue
+        recovered += 1
+        await audit.write(
+            "delegate_callback_recovered", task_id=row["id"], chat_id=row["chat_id"]
         )
     return recovered

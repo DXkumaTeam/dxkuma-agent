@@ -146,6 +146,7 @@ class Delegator:
         async with self._lock(chat_id):
             if self.busy(chat_id):
                 return None
+            await self._flush_pending_callbacks(chat_id)
             await self._db.reclaim_stale(chat_id)
             if self._cost is not None and await self._cost.over("delegate", self._cap):
                 if self._audit is not None:
@@ -190,6 +191,31 @@ class Delegator:
             self._preemptible[chat_id] = preemptible
             task.add_done_callback(self._forget(chat_id, task))
             return task_id
+
+    async def _flush_pending_callbacks(self, chat_id: str) -> None:
+        try:
+            rows = await self._db.pending_callbacks(chat_id)
+        except Exception:
+            return
+        for row in rows:
+            content = row.get("result") or "（没有产出结果）"
+            try:
+                async with self._db.transaction() as session:
+                    changed = await self._db.complete_pending_callback(
+                        row["id"], session=session
+                    )
+                    if changed:
+                        await self._callbacks.add(
+                            chat_id, content=content, session=session
+                        )
+            except Exception:
+                if self._audit is not None:
+                    with suppress(Exception):
+                        await self._audit.write(
+                            "delegate_callback_retry_failed",
+                            chat_id=chat_id,
+                            task_id=row["id"],
+                        )
 
     async def preempt(self, chat_id: str) -> bool:
         preemptible = self._preemptible.get(chat_id)
@@ -430,6 +456,35 @@ class Delegator:
                             chat_id=chat_id,
                             task_id=task_id,
                         )
+                try:
+                    row = await self._db.by_id(task_id)
+                    if (
+                        row is not None
+                        and row.get("state") == "running"
+                        and row.get("owner_id") == self._instance_id
+                    ):
+                        if row.get("cancel_requested"):
+                            await self._db.finish(
+                                task_id,
+                                state="cancelled",
+                                result=None,
+                                owner_id=self._instance_id,
+                            )
+                        else:
+                            await self._db.finish(
+                                task_id,
+                                state="callback_pending",
+                                result=content,
+                                owner_id=self._instance_id,
+                            )
+                except Exception:
+                    if self._audit is not None:
+                        with suppress(Exception):
+                            await self._audit.write(
+                                "delegate_finalize_recovery_failed",
+                                chat_id=chat_id,
+                                task_id=task_id,
+                            )
 
     async def _work_inner(
         self,
