@@ -284,6 +284,9 @@ job_completion = Table(
     Column("chat_id", String(128), nullable=False),
     Column("outcome", String(32), nullable=False),
     Column("round_id", String(32)),
+    Column("payload", JSONType),
+    Column("senders", JSONType),
+    Column("profiles", JSONType),
     _created(),
     _updated(),
 )

@@ -25,6 +25,7 @@ from dxkuma_agent.gating.pipeline import (
     TriggerKind as GateKind,
 )
 from dxkuma_agent.memory.affect import AffectState
+from dxkuma_agent.memory.commit import payload_from_json, payload_to_json
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
 from dxkuma_agent.memory.sent_log import SentLog
@@ -474,6 +475,46 @@ class RoundService:
 
         return check
 
+    async def _recover_job_memory(self, completion) -> bool:
+        if self._db is None or self._job_outcomes is None or completion.payload is None:
+            return False
+        try:
+            payload = payload_from_json(completion.payload)
+            senders = [
+                (str(pair[0]), str(pair[1])) for pair in (completion.senders or [])
+            ]
+            profiles = completion.profiles or []
+            records = await self._sent_log.by_job(completion.job_id)
+            final = "sent" if any(r.delivered for r in records) else "silent"
+            async with self._db.transaction() as s:
+                await write_commit(
+                    self._db,
+                    payload,
+                    completion.chat_id,
+                    round_id=completion.round_id or "",
+                    senders=senders,
+                    promotion_days=self._cfg.profile_promotion_days,
+                    session=s,
+                )
+                for profile in profiles:
+                    await write_profile(self._db, session=s, **profile)
+                await self._job_outcomes.record(
+                    completion.job_id,
+                    chat_id=completion.chat_id,
+                    outcome=final,
+                    round_id=completion.round_id,
+                    session=s,
+                )
+            return True
+        except Exception as exc:
+            await self._audit.write(
+                "job_memory_recovery_failed",
+                chat_id=completion.chat_id,
+                job_id=completion.job_id,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+            )
+            return False
+
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
         records = await self._sent_log.by_job(job_id)
@@ -495,6 +536,21 @@ class RoundService:
                 if self._job_outcomes is not None:
                     completion = await self._job_outcomes.get(job_id)
                     if completion is not None:
+                        if completion.outcome == "memory_failed":
+                            ok = await self._recover_job_memory(completion)
+                            await self._audit.write(
+                                "callback_recovered",
+                                chat_id=str(chat),
+                                callback_id=job_id,
+                                send_state=(
+                                    "memory_failed" if not ok else "memory_recovered"
+                                ),
+                            )
+                            return (
+                                CallbackResult.DELIVERED
+                                if ok
+                                else CallbackResult.FAILED
+                            )
                         await self._audit.write(
                             "callback_recovered",
                             chat_id=str(chat),
@@ -686,6 +742,19 @@ class RoundService:
                 if self._job_outcomes is not None:
                     completion = await self._job_outcomes.get(job_id)
                     if completion is not None:
+                        if completion.outcome == "memory_failed":
+                            ok = await self._recover_job_memory(completion)
+                            await self._audit.write(
+                                "linger_recovered",
+                                chat_id=job["chat_id"],
+                                job_id=job_id,
+                                send_state=(
+                                    "memory_failed" if not ok else "memory_recovered"
+                                ),
+                            )
+                            if ok:
+                                await self._schedule.finish(job_id, token=token)
+                            return
                         await self._audit.write(
                             "linger_recovered",
                             chat_id=job["chat_id"],
@@ -1058,6 +1127,31 @@ class RoundService:
                     )
             except Exception as exc:
                 await tx.degrade(f"write:{type(exc).__name__}: {exc}"[:300])
+                if (
+                    completion_needed
+                    and idempotency_scope is not None
+                    and self._job_outcomes is not None
+                    and tx.payload is not None
+                ):
+                    try:
+                        await self._job_outcomes.record(
+                            idempotency_scope,
+                            chat_id=rnd.chat_id,
+                            outcome="memory_failed",
+                            round_id=rnd.id,
+                            payload=payload_to_json(tx.payload),
+                            senders=[
+                                [e.sender_id, e.sender_name] for e in batch.events
+                            ],
+                            profiles=tx.profiles,
+                        )
+                    except Exception as rec_exc:
+                        await self._audit.write(
+                            "job_recovery_failed",
+                            chat_id=rnd.chat_id,
+                            job_id=idempotency_scope,
+                            reason=f"{type(rec_exc).__name__}: {rec_exc}"[:300],
+                        )
         pipeline.enter(Phase.EMBED)
         if (
             rnd.committed

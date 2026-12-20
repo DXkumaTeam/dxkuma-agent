@@ -191,3 +191,171 @@ class CommitPayload:
         from dataclasses import asdict
 
         return asdict(self)
+
+
+def _jsonable(value: Any) -> Any:
+    from dataclasses import asdict, is_dataclass
+    from enum import Enum
+
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime | date_t):
+        return value.isoformat()
+    if is_dataclass(value):
+        return _jsonable(asdict(value))
+    if isinstance(value, tuple | list):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _jsonable(item) for key, item in value.items()}
+    return value
+
+
+def _time_value(value: Any, default: datetime | None = None) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return datetime.fromisoformat(value)
+    if default is not None:
+        return default
+    return datetime.now()
+
+
+def _date_value(value: Any) -> date_t | None:
+    if isinstance(value, date_t):
+        return value
+    if isinstance(value, str):
+        return date_t.fromisoformat(value)
+    return None
+
+
+def _sensitivity(value: Any) -> Sensitivity:
+    return Sensitivity.SENSITIVE if value == "sensitive" else Sensitivity.NORMAL
+
+
+def payload_to_json(payload: CommitPayload) -> dict[str, Any]:
+    return _jsonable(payload)
+
+
+def payload_from_json(data: dict[str, Any]) -> CommitPayload:
+    p = CommitPayload(
+        interaction_polarity=float(data.get("interaction_polarity") or 0.0),
+        resolved_subject=data.get("resolved_subject"),
+        resolved_subject_confidence=data.get("resolved_subject_confidence"),
+    )
+    for e in data.get("events", []):
+        mood = e.get("mood")
+        p.events.append(
+            EventEntry(
+                participants=list(e.get("participants", [])),
+                description=str(e.get("description", "")),
+                occurred_at=_time_value(e.get("occurred_at")),
+                id=str(e.get("id") or uuid.uuid4().hex),
+                resolved_subjects=list(e.get("resolved_subjects", [])),
+                subject_confidences=list(e.get("subject_confidences", [])),
+                event_id=e.get("event_id"),
+                quotes=list(e.get("quotes", [])),
+                importance=int(e.get("importance", 5)),
+                sensitivity=_sensitivity(e.get("sensitivity")),
+                category=e.get("category"),
+                mood=(float(mood[0]), float(mood[1]))
+                if isinstance(mood, list | tuple) and len(mood) == 2
+                else None,
+                source_chat_id=str(e.get("source_chat_id") or ""),
+            )
+        )
+    for f in data.get("facts", []):
+        p.facts.append(
+            FactEntry(
+                user_id=f.get("user_id"),
+                key=str(f.get("key", "")),
+                value=str(f.get("value", "")),
+                id=str(f.get("id") or uuid.uuid4().hex),
+                resolved_subject=f.get("resolved_subject"),
+                subject_confidence=f.get("subject_confidence"),
+                speaker_id=f.get("speaker_id"),
+                confidence=float(f.get("confidence", 1.0)),
+                sensitivity=_sensitivity(f.get("sensitivity")),
+                category=f.get("category"),
+                importance=int(f.get("importance", 5)),
+            )
+        )
+    for r in data.get("relations", []):
+        p.relations.append(
+            RelationEntry(
+                id=str(r.get("id") or uuid.uuid4().hex),
+                label=str(r.get("label", "")),
+                user_a_id=r.get("user_a_id"),
+                user_b_id=r.get("user_b_id"),
+                resolved_subject_a=r.get("resolved_subject_a"),
+                resolved_subject_b=r.get("resolved_subject_b"),
+                resolved_subject_a_confidence=r.get("resolved_subject_a_confidence"),
+                resolved_subject_b_confidence=r.get("resolved_subject_b_confidence"),
+                familiarity=r.get("familiarity"),
+                trust=r.get("trust"),
+                affinity=r.get("affinity"),
+                tension=r.get("tension"),
+                knowing=bool(r.get("knowing", True)),
+                sensitivity=_sensitivity(r.get("sensitivity")),
+                category=r.get("category"),
+                evidence=str(r.get("evidence", "")),
+            )
+        )
+    for a in data.get("aliases", []):
+        p.aliases.append(
+            AliasEntry(
+                alias=str(a.get("alias", "")),
+                user_id=str(a.get("user_id", "")),
+                id=str(a.get("id") or uuid.uuid4().hex),
+            )
+        )
+    for k in data.get("knowledge", []):
+        p.knowledge.append(
+            KnowledgeEntry(
+                chat_id=str(k.get("chat_id", "")),
+                trigger_keywords=list(k.get("trigger_keywords", [])),
+                content=str(k.get("content", "")),
+                id=str(k.get("id") or uuid.uuid4().hex),
+                importance=int(k.get("importance", 5)),
+                sensitivity=_sensitivity(k.get("sensitivity")),
+                category=k.get("category"),
+                date=_date_value(k.get("date")),
+            )
+        )
+    for s in data.get("sent", []):
+        p.sent.append(
+            SentEntry(
+                message_id=str(s.get("message_id", "")),
+                content=str(s.get("content", "")),
+                chat_id=str(s.get("chat_id", "")),
+                sent_at=_time_value(s.get("sent_at")),
+                expects_reply=bool(s.get("expects_reply", False)),
+            )
+        )
+    for a in data.get("actions", []):
+        p.actions.append(
+            ActionEntry(
+                tool_name=str(a.get("tool_name", "")),
+                args_digest=str(a.get("args_digest", "")),
+                result_digest=str(a.get("result_digest", "")),
+            )
+        )
+    for i in data.get("intents", []):
+        fire = i.get("fire_at")
+        p.intents.append(
+            IntentEntry(
+                chat_id=str(i.get("chat_id", "")),
+                content=str(i.get("content", "")),
+                id=str(i.get("id") or uuid.uuid4().hex),
+                fire_at=_time_value(fire) if fire else None,
+                context_mode=bool(i.get("context_mode", False)),
+            )
+        )
+    for sp in data.get("speaker_polarity", []):
+        p.speaker_polarity.append(
+            SpeakerPolarity(str(sp.get("user_id", "")), float(sp.get("value") or 0.0))
+        )
+    for sc in data.get("speaker_conflict", []):
+        p.speaker_conflict.append(
+            SpeakerPolarity(str(sc.get("user_id", "")), float(sc.get("value") or 0.0))
+        )
+    return p

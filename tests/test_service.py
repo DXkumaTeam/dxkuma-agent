@@ -1328,6 +1328,45 @@ async def test_callback_send_failure_then_commit_not_delivered() -> None:
     assert any(row["kind"] == "send_failed" for row in audit.rows)
 
 
+async def test_callback_write_failure_recovers_memory_without_resend(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_row_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    original_write = service_mod.write_commit
+    failed = False
+
+    async def fail_once(*args, **kwargs) -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc.callback_tick(chat, "结果", job_id="job-write")
+        assert first is CallbackResult.FAILED
+        second = await svc.callback_tick(chat, "结果", job_id="job-write")
+        assert second is CallbackResult.DELIVERED
+        async with db.session() as s:
+            events = len((await s.execute(select(event_row_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        assert events == 1
+        assert sends == 1
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_callback_write_failure_not_delivered(monkeypatch) -> None:
     from dxkuma_agent.runner.callback_scan import CallbackResult
 
