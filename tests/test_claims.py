@@ -367,3 +367,21 @@ async def test_sqlite_guard_insert_rechecks_after_other_session_cancel(
         resume.set()
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_stale_linger_guard_returns_none(db: Database) -> None:
+    schedule = SqlSchedule(db)
+    now = datetime.now(UTC)
+    chat = "onebot12:private:1"
+    job_id = await schedule.schedule_linger(chat, fire_at=now, payload={})
+    token = await schedule.claim(job_id, now=now)
+    assert token
+    await schedule.cancel(chat)
+    rejected = await schedule.schedule_linger(
+        chat,
+        fire_at=now + timedelta(seconds=5),
+        payload={},
+        guard=(job_id, token),
+    )
+    assert rejected is None
+    assert await schedule.due(now + timedelta(seconds=10)) == []

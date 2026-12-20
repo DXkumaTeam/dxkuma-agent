@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, cast, overload
 
 from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +19,28 @@ class SqlSchedule:
     def __init__(self, db: Database) -> None:
         self._db = db
 
+    @overload
+    async def schedule_linger(
+        self,
+        chat_id: str,
+        *,
+        fire_at: datetime,
+        payload: dict,
+        kind: str = "linger",
+        guard: None = None,
+    ) -> str: ...
+
+    @overload
+    async def schedule_linger(
+        self,
+        chat_id: str,
+        *,
+        fire_at: datetime,
+        payload: dict,
+        kind: str = "linger",
+        guard: tuple[str, str] | None,
+    ) -> str | None: ...
+
     async def schedule_linger(
         self,
         chat_id: str,
@@ -27,7 +49,7 @@ class SqlSchedule:
         payload: dict,
         kind: str = "linger",
         guard: tuple[str, str] | None = None,
-    ) -> str:
+    ) -> str | None:
         """同 chat 只保留一条待触发 linger，新消息会先撤销旧的。
 
         guard=(job_id, token) 要求该作业在调度事务内仍持有有效租约，
@@ -64,7 +86,7 @@ class SqlSchedule:
                             )
                         ).scalar_one_or_none()
                         if owned_id is None:
-                            return job_id
+                            return None
                         result = cast(
                             "CursorResult[Any]",
                             await s.execute(
@@ -82,7 +104,7 @@ class SqlSchedule:
                             ),
                         )
                         if not result.rowcount:
-                            return job_id
+                            return None
                     await s.execute(
                         update(job_t)
                         .where(job_t.c.chat_id == chat_id)
