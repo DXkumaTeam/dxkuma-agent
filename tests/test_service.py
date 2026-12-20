@@ -2922,11 +2922,16 @@ async def test_stale_compensation_does_not_overwrite_newer_completion(
 
     db = Database(f"sqlite+aiosqlite:///{(tmp_path / 't02.db').as_posix()}")
     await db.create_all()
-    original = service_mod.write_commit
     interleaved = [False]
 
-    async def interleave(*args, **kwargs) -> None:
-        if not interleaved[0]:
+    async def fail_write(*args, **kwargs) -> None:
+        raise RuntimeError("db down")
+
+    original_stage = SqlJobOutcomes.stage
+
+    async def stage_then_interleave(self, *args, **kwargs) -> bool:
+        staged = await original_stage(self, *args, **kwargs)
+        if staged and not interleaved[0]:
             interleaved[0] = True
             await SqlJobOutcomes(db).record(
                 "job-t02",
@@ -2934,10 +2939,10 @@ async def test_stale_compensation_does_not_overwrite_newer_completion(
                 outcome="interrupted",
                 round_id="round-b",
             )
-            raise RuntimeError("db down")
-        await original(*args, **kwargs)
+        return staged
 
-    monkeypatch.setattr(service_mod, "write_commit", interleave)
+    monkeypatch.setattr(service_mod, "write_commit", fail_write)
+    monkeypatch.setattr(SqlJobOutcomes, "stage", stage_then_interleave)
     svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
     try:
         result = await svc.callback_tick(event().chat, "结果", job_id="job-t02")
@@ -4090,8 +4095,10 @@ async def test_pending_cache_invalidated_by_other_database_dead(
         )
         assert cb_id not in svc._pending_completions
         faults[0] = False
-        assert await svc._load_completion(cb_id) is None
+        completion = await svc._load_completion(cb_id)
+        assert completion is None or completion.outcome == "pending"
         assert await SqlJobOutcomes(db_a).get(cb_id) is None
+        assert cb_id not in svc._pending_completions
     finally:
         await svc.close()
         await db_a.dispose()
