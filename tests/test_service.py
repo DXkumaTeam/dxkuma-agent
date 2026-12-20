@@ -1844,6 +1844,60 @@ async def test_callback_uncertain_reserve_is_not_resent() -> None:
         await db.dispose()
 
 
+@pytest.mark.parametrize("index", [0, 1])
+async def test_legacy_sent_row_without_job_id_is_recognized(index: int) -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-job"
+    key = idempotency_key(chat_id, job_id, index)
+    await sent_log.reserve(key, round_id="old-round", chat_id=chat_id, content="结果")
+    await sent_log.commit(key, "old-out")
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        assert result is CallbackResult.DELIVERED
+        assert sender.rounds == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_legacy_reserved_only_row_is_uncertain_and_not_resent() -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-uncertain"
+    await sent_log.reserve(
+        idempotency_key(chat_id, job_id, 1),
+        round_id="old-round",
+        chat_id=chat_id,
+        content="结果",
+    )
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        assert result is CallbackResult.FAILED
+        assert sender.rounds == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
     from datetime import UTC, timedelta
 

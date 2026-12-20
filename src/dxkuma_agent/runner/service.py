@@ -28,7 +28,7 @@ from dxkuma_agent.memory.affect import AffectState
 from dxkuma_agent.memory.commit import payload_from_json, payload_to_json
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
-from dxkuma_agent.memory.sent_log import SentLog
+from dxkuma_agent.memory.sent_log import SentLog, idempotency_key
 from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.memory.trigger import match
 from dxkuma_agent.memory.vectors import VectorStore
@@ -518,6 +518,12 @@ class RoundService:
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
         records = await self._sent_log.by_job(job_id)
+        seen = {rec.key for rec in records}
+        for index in range(self._max_sends):
+            rec = await self._sent_log.by_key(idempotency_key(chat_id, job_id, index))
+            if rec is not None and rec.job_id is None and rec.key not in seen:
+                records.append(rec)
+                seen.add(rec.key)
         if not records:
             return None
         for rec in records:
