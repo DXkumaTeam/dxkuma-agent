@@ -236,6 +236,21 @@ def payload_to_json(payload: CommitPayload) -> dict[str, Any]:
     return _jsonable(payload)
 
 
+def profiles_to_json(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return _jsonable(profiles)
+
+
+def profile_from_json(profile: dict[str, Any]) -> dict[str, Any]:
+    restored = dict(profile)
+    if restored.get("sensitivity") is not None:
+        restored["sensitivity"] = _sensitivity(restored["sensitivity"])
+    return restored
+
+
+def profiles_from_json(data: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [profile_from_json(profile) for profile in (data or [])]
+
+
 def payload_from_json(data: dict[str, Any]) -> CommitPayload:
     p = CommitPayload(
         interaction_polarity=float(data.get("interaction_polarity") or 0.0),
