@@ -66,6 +66,75 @@ async def test_one_per_chat_and_cancel(env) -> None:
     assert await d.cancel("c") == "none"
 
 
+async def test_local_cancel_rejects_stale_guard_and_keeps_task(env) -> None:
+    from dxkuma_agent.runner.transaction import JobInvalidated
+
+    _, store, calls = env
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        await gate.wait()
+        return "ok"
+
+    d = Delegator(store, calls, run)
+    task_id = await d.start("c", "a")
+    assert task_id is not None
+    await started.wait()
+    guard_calls = 0
+
+    async def stale_guard(session) -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        raise JobInvalidated(task_id)
+
+    try:
+        with pytest.raises(JobInvalidated):
+            await d.cancel("c", guard=stale_guard)
+        row = await store.by_id(task_id)
+        assert guard_calls >= 1
+        assert row is not None and row["state"] == "running"
+        assert not row["cancel_requested"]
+        gate.set()
+        await d._tasks["c"]
+        row = await store.by_id(task_id)
+        assert row is not None and row["state"] == "done"
+    finally:
+        gate.set()
+        await drain(d)
+
+
+async def test_local_cancel_runner_catching_cancel_does_not_deadlock(env) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    _, store, calls = env
+    started = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "partial"
+        return "unreachable"
+
+    d = Delegator(store, calls, run)
+    try:
+        task_id = await d.start("c", "a")
+        assert task_id is not None
+        await started.wait()
+        status = await asyncio.wait_for(d.cancel("c"), timeout=2.0)
+        row = await store.by_id(task_id)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert status == "cancelled"
+        assert row is not None and row["state"] == "cancelled"
+        assert row["result"] is None
+        assert due == []
+    finally:
+        await drain(d)
+
+
 async def test_cancel_during_completion_keeps_done(env) -> None:
     db, store, _calls = env
     entered = asyncio.Event()

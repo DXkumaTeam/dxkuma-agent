@@ -238,42 +238,55 @@ class Delegator:
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
         wait: bool = True,
     ) -> CancelStatus:
+        local_task: asyncio.Task[None] | None = None
+        task_id: str | None = None
         async with self._lock(chat_id):
             task = self._tasks.get(chat_id)
-            task_id = self._ids.get(chat_id)
-            if task is not None and not task.done() and task_id is not None:
-                self._tasks.pop(chat_id, None)
-                self._ids.pop(chat_id, None)
-                self._preemptible.pop(chat_id, None)
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                row = await self._db.by_id(task_id)
-                if row is not None and row["state"] == "running":
-                    await self._db.finish(
-                        task_id,
-                        state="cancelled",
-                        result=None,
-                        owner_id=self._instance_id,
-                        guard=guard,
-                    )
-                    row = await self._db.by_id(task_id)
-                return _status_for_state(row["state"] if row else None)
-            row = await self._db.latest_running(chat_id)
-            if row is None:
-                return CancelStatus.NONE
-            requested = await self._db.request_cancel(row["id"], guard=guard)
-            if not requested:
-                current = await self._db.by_id(row["id"])
-                if current is None:
+            local_id = self._ids.get(chat_id)
+            if task is not None and not task.done() and local_id is not None:
+                requested = await self._db.request_cancel(local_id, guard=guard)
+                if not requested:
+                    current = await self._db.by_id(local_id)
+                    if current is None:
+                        return CancelStatus.NONE
+                    if current["state"] != "running":
+                        return _status_for_state(current["state"])
+                local_task = task
+                task_id = local_id
+            else:
+                row = await self._db.latest_running(chat_id)
+                if row is None:
                     return CancelStatus.NONE
-                if current["state"] != "running":
-                    return _status_for_state(current["state"])
+                task_id = row["id"]
+                requested = await self._db.request_cancel(task_id, guard=guard)
+                if not requested:
+                    current = await self._db.by_id(task_id)
+                    if current is None:
+                        return CancelStatus.NONE
+                    if current["state"] != "running":
+                        return _status_for_state(current["state"])
+        assert task_id is not None
+        if local_task is not None:
+            local_task.cancel()
             if not wait:
                 return CancelStatus.REQUESTED
-            return await self._wait_stopped(row["id"])
+            try:
+                await local_task
+            except asyncio.CancelledError:
+                pass
+            row = await self._db.by_id(task_id)
+            if row is not None and row["state"] == "running":
+                await self._db.finish(
+                    task_id,
+                    state="cancelled",
+                    result=None,
+                    owner_id=self._instance_id,
+                )
+                row = await self._db.by_id(task_id)
+            return _status_for_state(row["state"] if row else None)
+        if not wait:
+            return CancelStatus.REQUESTED
+        return await self._wait_stopped(task_id)
 
     async def _wait_stopped(self, task_id: str) -> CancelStatus:
         loop = asyncio.get_running_loop()
