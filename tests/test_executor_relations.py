@@ -181,6 +181,70 @@ async def test_reply_drops_foreign_quote(
     assert sender.sent == [("在呢", None), ("好", "m1")]
 
 
+class GuardSender(RecordingSender):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reacted: list[tuple[str, str]] = []
+        self.poked: list[tuple[Any, str]] = []
+        self.deleted: list[str] = []
+        self.liked: list[str] = []
+
+    async def react(self, message_id: str, emoji_id: str) -> None:
+        self.reacted.append((message_id, emoji_id))
+
+    async def poke(self, chat: Any, user_id: str) -> None:
+        self.poked.append((chat, user_id))
+
+    async def delete(self, message_id: str) -> None:
+        self.deleted.append(message_id)
+
+    async def like(self, user_id: str) -> None:
+        self.liked.append(user_id)
+
+
+async def test_platform_side_effects_require_owner(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.runner.transaction import JobInvalidated
+
+    captured = capture_tools(monkeypatch)
+    sender = GuardSender()
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner() -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit(), owner_check=check_owner)
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["reply"].handler({"text": "在呢"})
+    assert not result.get("is_error")
+    rec = (await tx.sent_log.by_round(r.id))[0]
+    owner_ok[0] = False
+    calls = [
+        ("edit", {"handle": rec.key, "text": "改"}),
+        ("self_recall", {"handle": rec.key}),
+        ("react", {"message_id": "m1", "emoji_id": "66"}),
+        ("poke", {"user_id": "u1"}),
+        ("like_profile", {"user_id": "u1"}),
+    ]
+    for name, args in calls:
+        with pytest.raises(JobInvalidated):
+            await captured["tools"][name].handler(args)
+    assert sender.edited == []
+    assert sender.deleted == []
+    assert sender.reacted == []
+    assert sender.poked == []
+    assert sender.liked == []
+
+
 async def test_speech_display_strip_formats_reply(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

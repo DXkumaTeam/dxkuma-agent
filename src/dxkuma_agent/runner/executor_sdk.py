@@ -40,7 +40,7 @@ from dxkuma_agent.runner.sdk_text import RunText, collect_text, usage_split
 from dxkuma_agent.runner.self_control import RateBudget
 from dxkuma_agent.runner.speech import DISPLAY_MODES, SpeechFormatter
 from dxkuma_agent.runner.state import Round, TriggerKind
-from dxkuma_agent.runner.transaction import RoundTransaction
+from dxkuma_agent.runner.transaction import JobInvalidated, RoundTransaction
 from dxkuma_agent.runner.workspace import ensure as ensure_workspace
 from dxkuma_agent.segments import file_label
 from dxkuma_agent.storage.memory_read import SqlMemory
@@ -524,6 +524,7 @@ class SdkRoundExecutor:
                 return fail("当前平台不支持撤回")
             if not self._recall_budget.allow(round.chat_id):
                 return fail("撤回太频繁，先不发")
+            await tx.check_owner()
             try:
                 await delete_send(rec.message_id)
             except Exception as exc:
@@ -577,6 +578,7 @@ class SdkRoundExecutor:
             if edit_send is not None:
                 if not self._edit_budget.allow(round.chat_id):
                     return fail("编辑太频繁")
+                await tx.check_owner()
                 try:
                     await edit_send(rec.message_id, text)
                 except Exception as exc:
@@ -605,6 +607,7 @@ class SdkRoundExecutor:
                 return fail("本轮发送预算已满，改不了")
             if not self._recall_budget.allow(round.chat_id):
                 return fail("撤回太频繁，先不改")
+            await tx.check_owner()
             try:
                 await delete_send(rec.message_id)
             except Exception as exc:
@@ -616,6 +619,8 @@ class SdkRoundExecutor:
                     expects_reply=rec.expects_reply,
                     quote_message_id=rec.quote_message_id,
                 )
+            except JobInvalidated:
+                raise
             except Exception as exc:
                 return fail(f"旧消息已撤回，新消息未发：{type(exc).__name__}")
             try:
@@ -623,6 +628,8 @@ class SdkRoundExecutor:
                 message_id = await sender.send(
                     events[0].chat, text, reply_to=rec.quote_message_id
                 )
+            except JobInvalidated:
+                raise
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"旧消息已撤回，重发失败：{type(exc).__name__}")
@@ -664,6 +671,7 @@ class SdkRoundExecutor:
             user_id = str(args.get("user_id", "")).strip() or events[-1].sender_id
             if not user_id:
                 return fail("没有可点赞的 user_id")
+            await tx.check_owner()
             try:
                 await like_send(user_id)
             except Exception as exc:
@@ -709,6 +717,8 @@ class SdkRoundExecutor:
                         await file_send(
                             events[0].chat, content, filename=f"{filename}.md"
                         )
+                    except JobInvalidated:
+                        raise
                     except Exception as exc:
                         await tx.send_failed(
                             key, reason=f"{type(exc).__name__}: {exc}"[:300]
@@ -860,6 +870,7 @@ class SdkRoundExecutor:
                 return fail("message_id 不属于本会话上下文")
             if react_send is None:
                 return fail("当前平台不支持表情回应")
+            await tx.check_owner()
             try:
                 await react_send(message_id, emoji_id)
             except Exception as exc:
@@ -889,6 +900,7 @@ class SdkRoundExecutor:
                 return fail("没有可戳的 user_id")
             if poke_send is None:
                 return fail("当前平台不支持戳一戳")
+            await tx.check_owner()
             try:
                 await poke_send(events[-1].chat, user_id)
             except Exception as exc:
@@ -1434,6 +1446,8 @@ class SdkRoundExecutor:
             try:
                 await tx.check_owner()
                 message_id = await sticker_send(events[0].chat, ref)
+            except JobInvalidated:
+                raise
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
@@ -1514,6 +1528,8 @@ class SdkRoundExecutor:
             try:
                 await tx.check_owner()
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
+            except JobInvalidated:
+                raise
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
