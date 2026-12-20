@@ -970,6 +970,69 @@ async def test_register_callback_rolls_back_trim_when_owner_lost(
     assert sorted(states) == ["pending", "pending"]
 
 
+async def test_register_callback_trims_and_adds_with_valid_owner(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    chat_id = str(CHAT)
+    for i in range(2):
+        await calls.add(
+            chat_id,
+            content=f"old-{i}",
+            fire_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(
+            cc_bin="claude",
+            model=None,
+            wall_seconds=5,
+            max_turns=2,
+            callback_max_pending=1,
+        ),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner_in(_session) -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(
+        r,
+        InMemorySentLog(),
+        MemoryAudit(),
+        owner_check=lambda: asyncio.sleep(0, owner_ok[0]),
+        owner_check_in=check_owner_in,
+    )
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["register_callback"].handler(
+        {"delay_seconds": 1, "content": "new"}
+    )
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(cb_t.c.payload, cb_t.c.state).where(cb_t.c.chat_id == chat_id)
+            )
+        ).all()
+    assert not result.get("is_error")
+    assert any(
+        payload["content"] == "new" and state == "pending" for payload, state in rows
+    )
+    assert sum(state == "pending" for _payload, state in rows) == 2
+    assert sum(state == "cancelled" for _payload, state in rows) == 1
+
+
 async def test_cancel_delegate_request_rechecks_owner_at_update(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
