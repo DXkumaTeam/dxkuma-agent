@@ -113,6 +113,12 @@ class SqlCallbacks:
             self._db.notify_job(callback_id)
         return removed
 
+    async def state(self, callback_id: str) -> str | None:
+        async with self._db.session() as s:
+            return (
+                await s.execute(select(cb_t.c.state).where(cb_t.c.id == callback_id))
+            ).scalar_one_or_none()
+
     async def due(self, now: datetime) -> list[RowMapping]:
         cutoff = stale_cutoff(now)
         async with self._db.session() as s:

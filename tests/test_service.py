@@ -4095,8 +4095,7 @@ async def test_pending_cache_invalidated_by_other_database_dead(
         )
         assert cb_id not in svc._pending_completions
         faults[0] = False
-        completion = await svc._load_completion(cb_id)
-        assert completion is None or completion.outcome == "pending"
+        assert await svc._load_completion(cb_id) is None
         assert await SqlJobOutcomes(db_a).get(cb_id) is None
         assert cb_id not in svc._pending_completions
     finally:

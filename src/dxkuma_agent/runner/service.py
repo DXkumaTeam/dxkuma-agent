@@ -564,7 +564,13 @@ class RoundService:
         self._prune_pending()
         completion = await self._job_outcomes.get(job_id)
         if completion is None:
-            completion = await self._job_outcomes.journaled_pending(job_id)
+            callback_state = (
+                await self._callbacks.state(job_id)
+                if self._callbacks is not None
+                else None
+            )
+            if callback_state not in {"dead", "cancelled", "done"}:
+                completion = await self._job_outcomes.journaled_pending(job_id)
         if completion is not None:
             self._pop_pending(job_id)
             return completion
