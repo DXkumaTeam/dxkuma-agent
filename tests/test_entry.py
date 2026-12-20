@@ -75,6 +75,32 @@ async def test_handler_submits(monkeypatch) -> None:
     assert got[0].chat.scope.value == "group"
 
 
+async def test_gate_cache_keeps_seen_per_bot(monkeypatch) -> None:
+    import dxkuma_agent.entry_reactive as er
+    from dxkuma_agent.domain import InboundEvent
+    from dxkuma_agent.memory.sent_log import InMemorySentLog
+
+    monkeypatch.setattr(er, "_gate", None)
+    sent_log = InMemorySentLog()
+
+    def inbound(message_id: str) -> InboundEvent:
+        return InboundEvent(
+            message_id=message_id,
+            chat=ChatKey("test", Scope.PRIVATE, "c1"),
+            sender_id="u1",
+            sender_name="u1",
+            text="hi",
+        )
+
+    gate_a = er._ensure_gate("bot-a")
+    assert (await gate_a.check(inbound("m1"), sent_log)).passed
+    gate_b = er._ensure_gate("bot-b")
+    assert (await gate_b.check(inbound("m2"), sent_log)).passed
+    again_a = er._ensure_gate("bot-a")
+    decision = await again_a.check(inbound("m1"), sent_log)
+    assert not decision.passed and decision.reason == "duplicate"
+
+
 async def test_bot_loop_breaker_resets_on_human(monkeypatch) -> None:
     got = []
 

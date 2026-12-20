@@ -93,6 +93,7 @@ _db: Database | None = None
 _vectors: QdrantStore | SqliteVecStore | None = None
 _embedder: AnyLlmEmbedder | None = None
 _gate: MinimalGate | None = None
+_gates: dict[str, MinimalGate] = {}
 _cleanup_task: asyncio.Task | None = None
 _escalation_task: asyncio.Task | None = None
 _linger_task: asyncio.Task | None = None
@@ -886,9 +887,14 @@ def _note_source(chat_id: str, is_bot: bool) -> bool:
 
 def _ensure_gate(self_id: str) -> MinimalGate:
     global _gate
-    if _gate is None or _gate.self_id != self_id:
-        _gate = MinimalGate(self_id, names=SETTINGS.bot_names)
-    return _gate
+    if _gate is None:
+        _gates.clear()
+    gate = _gates.get(self_id)
+    if gate is None:
+        gate = MinimalGate(self_id, names=SETTINGS.bot_names)
+        _gates[self_id] = gate
+    _gate = gate
+    return gate
 
 
 @notice.handle()
