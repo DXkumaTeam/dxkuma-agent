@@ -37,9 +37,8 @@ class SqlDelegate:
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         task_id = uuid.uuid4().hex
-        async with self._db.session() as s:
-            if guard is not None:
-                await guard(s)
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await s.execute(
                 t.insert().values(
                     id=task_id,
@@ -87,8 +86,7 @@ class SqlDelegate:
         """向仍持有执行权的旧实例发出取消请求；状态由旧实例停止后确认。"""
         at = now or datetime.now(UTC)
         async with self._db.transaction() as s:
-            if guard is not None:
-                await guard(s)
+            await self._db.guard_write(s, guard)
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -190,13 +188,11 @@ class SqlDelegate:
             updated_at=at,
         )
         if session is not None:
-            if guard is not None:
-                await guard(session)
+            await self._db.guard_write(session, guard)
             result_row = cast("CursorResult[Any]", await session.execute(values))
             return bool(result_row.rowcount)
         async with self._db.transaction() as s:
-            if guard is not None:
-                await guard(s)
+            await self._db.guard_write(s, guard)
             result_row = cast("CursorResult[Any]", await s.execute(values))
         return bool(result_row.rowcount)
 

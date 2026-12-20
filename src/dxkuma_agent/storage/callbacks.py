@@ -46,13 +46,11 @@ class SqlCallbacks:
             fire_at=fire_at or datetime.now(UTC),
         )
         if session is not None:
-            if guard is not None:
-                await guard(session)
+            await self._db.guard_write(session, guard)
             await session.execute(stmt)
             return callback_id
-        async with self._db.session() as s:
-            if guard is not None:
-                await guard(s)
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await s.execute(stmt)
         return callback_id
 
@@ -85,13 +83,11 @@ class SqlCallbacks:
             )
 
         if session is not None:
-            if guard is not None:
-                await guard(session)
+            await self._db.guard_write(session, guard)
             await run(session)
             return
         async with self._db.transaction() as s:
-            if guard is not None:
-                await guard(s)
+            await self._db.guard_write(s, guard)
             await run(s)
 
     async def cancel(
@@ -101,9 +97,8 @@ class SqlCallbacks:
         chat_id: str | None = None,
         guard: Guard | None = None,
     ) -> bool:
-        async with self._db.session() as s:
-            if guard is not None:
-                await guard(s)
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             stmt = (
                 update(cb_t)
                 .where(cb_t.c.id == callback_id)

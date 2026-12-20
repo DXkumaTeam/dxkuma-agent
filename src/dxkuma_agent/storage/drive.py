@@ -172,9 +172,8 @@ class SqlDrive:
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         intent_id = uuid.uuid4().hex
-        async with self._db.session() as s:
-            if guard is not None:
-                await guard(s)
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await s.execute(
                 intent_t.insert().values(
                     id=intent_id,

@@ -1476,7 +1476,7 @@ class RoundService:
                             )
             try:
                 async with self._db.transaction() as s:
-                    await tx.check_owner_in(s)
+                    await self._db.guard_write(s, tx.check_owner_in)
                     await write_commit(
                         self._db,
                         tx.payload,

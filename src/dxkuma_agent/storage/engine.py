@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -219,6 +219,22 @@ class Database:
 
     def notify_job(self, job_id: str) -> None:
         _notify_listeners(_job_listeners, self._listener_key, job_id)
+
+    async def guard_write(
+        self,
+        session: AsyncSession,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None,
+    ) -> None:
+        """执行持有权校验；SQLite 在首次查询后取得写锁并复核一次。"""
+        if guard is None:
+            return
+        await guard(session)
+        if self._engine.dialect.name == "sqlite" and not session.info.get(
+            "sqlite_immediate"
+        ):
+            await session.execute(text("BEGIN IMMEDIATE"))
+            session.info["sqlite_immediate"] = True
+            await guard(session)
 
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:

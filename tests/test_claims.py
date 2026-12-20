@@ -305,3 +305,65 @@ async def test_stale_candidate_claim_respects_backoff(db: Database) -> None:
     assert attempts == 1
     assert await callbacks.due(now) == []
     assert await callbacks.claim(cb_id, now=now) is None
+
+
+async def test_sqlite_guard_insert_rechecks_after_other_session_cancel(
+    tmp_path,
+) -> None:
+    import asyncio
+
+    from dxkuma_agent.runner.transaction import JobInvalidated
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r6-t14.db').as_posix()}"
+    db_a = Database(dsn)
+    db_b = Database(dsn)
+    await db_a.create_all()
+    calls_a = SqlCallbacks(db_a)
+    calls_b = SqlCallbacks(db_b)
+    chat = "onebot12:private:1"
+    parent = await calls_a.add(chat, content="parent")
+    token = await calls_a.claim(parent, now=datetime.now(UTC))
+    assert token
+    checked = asyncio.Event()
+    resume = asyncio.Event()
+    guard_calls = 0
+
+    async def guard(session) -> None:
+        nonlocal guard_calls
+        guard_calls += 1
+        if not await calls_a.owned(parent, token, session=session):
+            raise JobInvalidated(parent)
+        if guard_calls == 1:
+            checked.set()
+            await resume.wait()
+
+    task = asyncio.create_task(
+        calls_a.add(chat, content="child", guard=lambda s: guard(s))
+    )
+    try:
+        await checked.wait()
+        assert await calls_b.cancel(parent)
+        resume.set()
+        raised = False
+        try:
+            await task
+        except JobInvalidated:
+            raised = True
+        async with db_a.session() as s:
+            children = (
+                (
+                    await s.execute(
+                        select(cb_t.c.id)
+                        .where(cb_t.c.chat_id == chat)
+                        .where(cb_t.c.id != parent)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert raised
+        assert children == []
+    finally:
+        resume.set()
+        await db_a.dispose()
+        await db_b.dispose()
