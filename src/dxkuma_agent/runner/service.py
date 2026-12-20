@@ -94,6 +94,7 @@ class _Injected:
 class _OwnerGuard:
     check: Callable[[], Awaitable[bool]]
     check_in: Callable[[AsyncSession], Awaitable[bool]]
+    token: str | None = None
 
 
 LEGACY_INDEX_SEARCH_CAP = 262144
@@ -511,7 +512,7 @@ class RoundService:
                 return False
             return await callbacks.owned(job_id, token, session=session)
 
-        return _OwnerGuard(check, check_in)
+        return _OwnerGuard(check, check_in, token=token)
 
     def _pop_pending(self, job_id: str) -> None:
         self._pending_completions.pop(job_id, None)
@@ -854,6 +855,7 @@ class RoundService:
                 idempotency_scope=job_id,
                 owner_check=owner_guard.check if owner_guard else None,
                 owner_check_in=owner_guard.check_in if owner_guard else None,
+                owner_token=owner_guard.token if owner_guard else None,
             )
             return (
                 CallbackResult.DELIVERED if outcome.completed else CallbackResult.FAILED
@@ -1029,7 +1031,9 @@ class RoundService:
 
                 owner_check = linger_owner
                 owner_check_in = linger_owner_in
-                linger_guard = _OwnerGuard(linger_owner, linger_owner_in)
+                linger_guard = _OwnerGuard(
+                    linger_owner, linger_owner_in, token=current_token
+                )
             if schedule is not None and token is not None:
                 completion = await self._load_completion(job_id, linger_guard)
                 if completion is not None:
@@ -1101,6 +1105,7 @@ class RoundService:
                         idempotency_scope=job_id,
                         owner_check=owner_check,
                         owner_check_in=owner_check_in,
+                        owner_token=token,
                         linger_claim=((job_id, token) if token is not None else None),
                     )
                 )
@@ -1224,6 +1229,7 @@ class RoundService:
         idempotency_scope: str | None = None,
         owner_check: Callable[[], Awaitable[bool]] | None = None,
         owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None,
+        owner_token: str | None = None,
         linger_claim: tuple[str, str] | None = None,
     ) -> RunOutcome:
         pipeline = Pipeline()
@@ -1478,6 +1484,12 @@ class RoundService:
                                 [e.sender_id, e.sender_name] for e in batch.events
                             ],
                             profiles=profiles_to_json(tx.profiles),
+                            owner_token=owner_token,
+                            guard=(
+                                owner_guard.check_in
+                                if owner_guard is not None
+                                else None
+                            ),
                         )
                     except Exception as journal_exc:
                         with suppress(Exception):

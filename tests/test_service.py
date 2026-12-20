@@ -3712,6 +3712,102 @@ async def test_sqlite_discard_guard_race_keeps_new_owner_pending(tmp_path) -> No
     assert completion.outcome == "pending"
 
 
+async def test_stale_owner_stage_error_does_not_journal_pending(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage import claims as claim_cfg
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+
+    class CountingSilent:
+        def __init__(self, description: str) -> None:
+            self.description = description
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description=self.description,
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t03.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    calls_a = SqlCallbacks(db_a)
+    calls_b = SqlCallbacks(db_b)
+    outcomes = SqlJobOutcomes(db_a)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    cb_id = await calls_a.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    old_token = await calls_a.claim(cb_id, now=now)
+    assert old_token is not None
+    raced = [False]
+    new_tokens: list[str] = []
+    original_stage = SqlJobOutcomes.stage
+
+    async def racing_stage(self, job_id, *args, **kwargs) -> bool:
+        if not raced[0]:
+            raced[0] = True
+            new_token = await calls_b.claim(
+                cb_id, now=now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+            )
+            assert new_token is not None and new_token != old_token
+            new_tokens.append(new_token)
+            raise RuntimeError("stage failed")
+        return await original_stage(self, job_id, *args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "stage", racing_stage)
+    exec_a = CountingSilent("from-a")
+    svc_a, _ = service(exec_a, db=db_a, sent_log=SqlSentLog(db_a))
+    old_var = claim_cfg.current_claim.set((cb_id, old_token))
+    new_var = None
+    try:
+        result_a = await svc_a.callback_tick(chat, "结果", job_id=cb_id)
+        new_var = claim_cfg.current_claim.set((cb_id, new_tokens[0]))
+        assert await outcomes.journaled_pending(cb_id) is None
+        exec_b = CountingSilent("from-b")
+        svc_b, _ = service(exec_b, db=db_a, sent_log=SqlSentLog(db_a))
+        try:
+            result_b = await svc_b.callback_tick(chat, "结果", job_id=cb_id)
+        finally:
+            await svc_b.close()
+        completion = await outcomes.get(cb_id)
+        async with db_a.session() as s:
+            descriptions = [
+                row[0] for row in (await s.execute(select(event_t.c.description))).all()
+            ]
+    finally:
+        if new_var is not None:
+            claim_cfg.current_claim.reset(new_var)
+        claim_cfg.current_claim.reset(old_var)
+        await svc_a.close()
+        await db_a.dispose()
+        await db_b.dispose()
+    assert result_a is CallbackResult.FAILED
+    assert result_b is CallbackResult.DELIVERED
+    assert exec_a.calls == 1 and exec_b.calls == 1
+    assert completion is not None and completion.outcome == "silent"
+    assert descriptions == ["from-b"]
+
+
 async def test_stage_guard_rejects_non_owner_round_advance() -> None:
     import inspect
     from datetime import UTC, datetime

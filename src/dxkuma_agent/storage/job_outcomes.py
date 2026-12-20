@@ -194,6 +194,8 @@ class SqlJobOutcomes:
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
+        owner_token: str | None = None,
+        guard: OwnerCheck | None = None,
     ) -> bool:
         """job_completion 预写失败时的持久化审计转录回退。"""
         body = {
@@ -203,8 +205,11 @@ class SqlJobOutcomes:
             "payload": payload,
             "senders": senders,
             "profiles": profiles,
+            "owner_token": owner_token,
         }
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            if not await self._guard_write(s, guard):
+                return False
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,
