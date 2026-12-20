@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -39,10 +40,13 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
+    schema = os.environ.get("DXKUMA_PG_SCHEMA")
+    connect_args = {"server_settings": {"search_path": schema}} if schema else {}
     engine = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
     async with engine.connect() as connection:
         await connection.run_sync(do_run_migrations)

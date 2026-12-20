@@ -27,8 +27,12 @@ PG_DSN = os.environ.get(
 QDRANT_URL = os.environ.get("DXKUMA_TEST_QDRANT_URL", "http://localhost:6333")
 
 
-def alembic(command: str, revision: str) -> None:
-    env = {**os.environ, "DXKUMA_PG_DSN": PG_DSN}
+def alembic(
+    command: str, revision: str, *, dsn: str = PG_DSN, schema: str | None = None
+) -> None:
+    env = {**os.environ, "DXKUMA_PG_DSN": dsn}
+    if schema is not None:
+        env["DXKUMA_PG_SCHEMA"] = schema
     subprocess.run(
         [sys.executable, "-m", "alembic", command, revision],
         check=True,
@@ -70,6 +74,110 @@ async def test_migrations_roundtrip() -> None:
     } <= await table_names()
     alembic("downgrade", "base")
     assert await table_names() == {"alembic_version"}
+
+
+async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
+    """真实 PostgreSQL 临时 schema：空 schema 完整升级 + 0034 实数据升级到 head。"""
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_mig_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        alembic("upgrade", "head", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            tables = {
+                r["tablename"]
+                for r in await conn.fetch(
+                    "select tablename from pg_tables where schemaname = $1", schema
+                )
+            }
+            cols = {
+                r["column_name"]
+                for r in await conn.fetch(
+                    "select column_name from information_schema.columns "
+                    "where table_schema = $1 and table_name = 'delegate_task'",
+                    schema,
+                )
+            }
+        finally:
+            await conn.close()
+        assert {"chat_forget", "delegate_task"} <= tables
+        assert "pending_state" in cols
+
+        alembic("downgrade", "0034", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            indexes = {
+                r["indexname"]
+                for r in await conn.fetch(
+                    "select indexname from pg_indexes "
+                    "where schemaname = $1 and tablename = 'scheduled_job'",
+                    schema,
+                )
+            }
+            assert "uq_scheduled_active_chat_kind" not in indexes
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                """
+                INSERT INTO scheduled_job
+                    (id, kind, chat_id, fire_at, payload, state, attempts,
+                     claim_token, claimed_at, created_at, updated_at)
+                VALUES
+                    ('old', 'linger', 'c', '2026-01-03T00:00:00+00:00'::timestamptz,
+                     '{}'::jsonb, 'claimed', 0, 'tok-old',
+                     '2026-01-03T00:00:00+00:00'::timestamptz,
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '2026-01-03T00:00:00+00:00'::timestamptz),
+                    ('new', 'linger', 'c', '2026-01-02T00:00:00+00:00'::timestamptz,
+                     '{}'::jsonb, 'pending', 0, NULL, NULL,
+                     '2026-01-02T00:00:00+00:00'::timestamptz,
+                     '2026-01-02T00:00:00+00:00'::timestamptz)
+                """
+            )
+            await conn.execute(
+                """
+                INSERT INTO delegate_task
+                    (id, chat_id, prompt, state, preemptible, cancel_requested,
+                     result, created_at, updated_at)
+                VALUES
+                    ('cb', 'c', 'p', 'callback_pending', FALSE, FALSE,
+                     '失败通知',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '2026-01-01T00:00:00+00:00'::timestamptz)
+                """
+            )
+        finally:
+            await conn.close()
+        alembic("upgrade", "head", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            jobs = await conn.fetch(
+                "select id, state, claim_token from scheduled_job order by id"
+            )
+            row = await conn.fetchrow(
+                "select state, result, pending_state from delegate_task where id = 'cb'"
+            )
+        finally:
+            await conn.close()
+        assert [(r["id"], r["state"], r["claim_token"]) for r in jobs] == [
+            ("new", "pending", None),
+            ("old", "cancelled", None),
+        ]
+        assert row is not None
+        assert row["state"] == "callback_pending"
+        assert row["result"] == "失败通知"
+        assert row["pending_state"] is None
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
 
 
 async def test_qdrant_collections() -> None:
