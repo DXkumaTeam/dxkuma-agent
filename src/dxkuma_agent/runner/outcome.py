@@ -47,10 +47,10 @@ class RunOutcome:
             return "failed"
         if self.memory_failed:
             return "memory_failed"
-        if self.executor_failed:
-            return "interrupted"
         if self.uncertain_sends > 0:
             return "uncertain"
+        if self.executor_failed:
+            return "interrupted"
         if self.delivered_sends > 0:
             return "sent"
         if self.failed_sends > 0:

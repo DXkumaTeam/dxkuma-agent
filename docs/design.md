@@ -49,7 +49,7 @@ flowchart TD
   文本内 `@all`/`@user:<id>`/`@face:<id>` 由 core `inline_tags` 解析、适配器注册渲染器，未注册/渲染失败整体剔除；schema 用法提示按注册表动态生成（ADR-0003）。
 - **Commit 闸**：`Stop` 钩子检查最后一条发送之后已有成功 commit；没有则阻塞补一轮；连续失败标 `ingest_degraded`，下一回合延迟开启直到恢复。模型不回复也必须 commit。
 - **Ack 与崩溃**：批次一到即 ack 入队；崩溃不重放；sent log 独立提交实现 at-most-once；崩溃由审计转录跑一次恢复 ingest；下一回合带失败注记。无 commit 的回合由恢复作业补写。
-- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。混合确认与未确认发送一律按 `uncertain` 处理，正常执行、服务重启与记忆恢复三个入口保持一致；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。
+- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。混合确认与未确认发送一律按 `uncertain` 处理（优先于执行器中断判定），正常执行、服务重启与记忆恢复三个入口保持一致；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。
 - **并发**：worker 信号量 64、目标 50、全局队列 200；排队超 60 秒真人回合回"忙，稍等"并丢弃、调度作业直接丢；跨 chat 轮转公平；单 chat 单飞。
 - **子智能体**：独立并发池，全局 8、每 chat 1；不占回合轮数，不计 worker。
 
