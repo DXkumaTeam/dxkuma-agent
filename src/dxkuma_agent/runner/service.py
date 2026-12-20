@@ -616,10 +616,8 @@ class RoundService:
                 confirmed = [r for r in records if r.confirmed]
                 if records and len(confirmed) == len(records):
                     final = "sent"
-                elif records:
-                    final = "uncertain"
                 else:
-                    final = "silent"
+                    final = "uncertain"
             async with self._db.transaction() as s:
                 if guard is not None and not await guard.check_in(s):
                     raise JobInvalidated(completion.job_id)

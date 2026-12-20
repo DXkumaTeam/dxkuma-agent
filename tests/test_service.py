@@ -3157,6 +3157,54 @@ async def test_legacy_job_record_ignores_ordinary_sent_and_delivers() -> None:
         await db.dispose()
 
 
+async def test_legacy_memory_failed_without_pending_outcome_not_silent() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-memory-failed"
+    payload = CommitPayload(
+        events=[
+            EventEntry(
+                participants=["u1"],
+                description="legacy interrupted",
+                occurred_at=datetime.now(UTC),
+            )
+        ]
+    )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="memory_failed",
+        round_id="old-round",
+        payload=payload_to_json(payload),
+        senders=[["u1", "u"]],
+        profiles=[],
+        pending_outcome=None,
+    )
+    sender = JobSender()
+    svc, _ = service(sender, db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        completion = await outcomes.get(job_id)
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        assert result is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "uncertain"
+        assert events == 1
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_legacy_sent_above_old_index_boundary_is_recognized() -> None:
     from dxkuma_agent.memory.sent_log import idempotency_key
     from dxkuma_agent.runner.callback_scan import CallbackResult
