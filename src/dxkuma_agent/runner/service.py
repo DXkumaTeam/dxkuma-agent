@@ -666,15 +666,11 @@ class RoundService:
                 (str(pair[0]), str(pair[1])) for pair in (completion.senders or [])
             ]
             profiles = profiles_from_json(completion.profiles)
-            records = await self._sent_log.by_job(completion.job_id)
             if completion.pending_outcome is not None:
                 final = completion.pending_outcome
             else:
-                confirmed = [r for r in records if r.confirmed]
-                if records and len(confirmed) == len(records):
-                    final = "sent"
-                else:
-                    final = "uncertain"
+                # 旧记录缺原始执行结果；已确认发送也不能证明执行器完整成功。
+                final = "uncertain"
             async with self._db.transaction() as s:
                 if guard is not None and not await guard.check_in(s):
                     raise JobInvalidated(completion.job_id)

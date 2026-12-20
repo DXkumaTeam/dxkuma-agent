@@ -3746,3 +3746,58 @@ async def test_legacy_send_scan_yields_to_event_loop(monkeypatch) -> None:
         await svc.close()
     assert state is None
     assert stops >= 16
+
+
+async def test_legacy_memory_failed_with_confirmed_send_is_uncertain() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-memory-failed-sent"
+    now = datetime.now(UTC)
+    key = idempotency_key(chat_id, job_id, 0)
+    sent_log = SqlSentLog(db)
+    await sent_log.reserve(
+        key, round_id="old-round", chat_id=chat_id, content="结果", job_id=job_id
+    )
+    await sent_log.commit(key, "old-out")
+    payload = CommitPayload(
+        events=[
+            EventEntry(
+                participants=["u1"],
+                description="legacy interrupted after send",
+                occurred_at=now,
+            )
+        ]
+    )
+    outcomes = SqlJobOutcomes(db)
+    await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="memory_failed",
+        round_id="old-round",
+        payload=payload_to_json(payload),
+        senders=[["u1", "u"]],
+        profiles=[],
+        pending_outcome=None,
+    )
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        completion = await outcomes.get(job_id)
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        assert result is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "uncertain"
+        assert events == 1
+    finally:
+        await svc.close()
+        await db.dispose()
