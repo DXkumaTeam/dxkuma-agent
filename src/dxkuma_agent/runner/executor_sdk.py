@@ -766,6 +766,7 @@ class SdkRoundExecutor:
                 delay = max(0, int(args.get("delay_seconds", 0)))
             except TypeError, ValueError:
                 return fail("delay_seconds 应为整数")
+            await tx.check_owner()
             if self._cfg.callback_max_pending > 0:
                 await self._callbacks.trim(
                     round.chat_id, keep=self._cfg.callback_max_pending
@@ -799,6 +800,7 @@ class SdkRoundExecutor:
             callback_id = str(args.get("callback_id", "")).strip()
             if not callback_id:
                 return fail("callback_id 为空")
+            await tx.check_owner()
             if not await self._callbacks.cancel(callback_id, chat_id=round.chat_id):
                 return fail("没有待送达的这条 callback")
             await tx.audit.write(
@@ -828,6 +830,7 @@ class SdkRoundExecutor:
             content = str(args.get("content", "")).strip()
             if not content:
                 return fail("content 为空")
+            await tx.check_owner()
             delay = args.get("delay_seconds")
             fire_at = (
                 datetime.now(UTC) + timedelta(seconds=max(0, int(delay)))
@@ -1359,6 +1362,7 @@ class SdkRoundExecutor:
             prompt = str(args.get("prompt", "")).strip()
             if not prompt:
                 return fail("prompt 为空")
+            await tx.check_owner()
             chat_id = str(events[-1].chat)
             if self._delegator.busy(chat_id):
                 return fail("之前那个还在弄，先等它跑完")
@@ -1388,6 +1392,7 @@ class SdkRoundExecutor:
         async def cancel_delegate_task(args: dict[str, Any]) -> dict[str, Any]:
             if self._delegator is None:
                 return fail("委托暂时不可用")
+            await tx.check_owner()
             cancelled = await self._delegator.cancel(str(events[-1].chat))
             return ok("已取消" if cancelled else "没有正在跑的后台任务")
 
