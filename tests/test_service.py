@@ -1584,6 +1584,45 @@ async def test_callback_reserved_only_is_uncertain_and_no_followup() -> None:
         await db.dispose()
 
 
+async def test_callback_reserved_only_write_failure_recovers_uncertain(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    original_write = service_mod.write_commit
+    failed = False
+
+    async def fail_once(*args, **kwargs) -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    class ReserveOnly:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.send("结果")
+            await tx.commit(CommitPayload(), allow_empty=True)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, _ = service(ReserveOnly(), db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc.callback_tick(event().chat, "结果", job_id="job-u-recover")
+        assert first is CallbackResult.FAILED
+        second = await svc.callback_tick(event().chat, "结果", job_id="job-u-recover")
+        completion = await SqlJobOutcomes(db).get("job-u-recover")
+        assert second is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "uncertain"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_callback_executor_error_after_commit_is_interrupted() -> None:
     from datetime import UTC, datetime
 

@@ -475,9 +475,9 @@ class RoundService:
 
         return check
 
-    async def _recover_job_memory(self, completion) -> bool:
+    async def _recover_job_memory(self, completion) -> str | None:
         if self._db is None or self._job_outcomes is None or completion.payload is None:
-            return False
+            return None
         try:
             payload = payload_from_json(completion.payload)
             senders = [
@@ -485,7 +485,12 @@ class RoundService:
             ]
             profiles = completion.profiles or []
             records = await self._sent_log.by_job(completion.job_id)
-            final = "sent" if any(r.delivered for r in records) else "silent"
+            if any(r.delivered or r.message_id is not None for r in records):
+                final = "sent"
+            elif records:
+                final = "uncertain"
+            else:
+                final = "silent"
             async with self._db.transaction() as s:
                 await write_commit(
                     self._db,
@@ -505,7 +510,7 @@ class RoundService:
                     round_id=completion.round_id,
                     session=s,
                 )
-            return True
+            return final
         except Exception as exc:
             await self._audit.write(
                 "job_memory_recovery_failed",
@@ -513,7 +518,7 @@ class RoundService:
                 job_id=completion.job_id,
                 reason=f"{type(exc).__name__}: {exc}"[:300],
             )
-            return False
+            return None
 
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
@@ -543,20 +548,20 @@ class RoundService:
                     completion = await self._job_outcomes.get(job_id)
                     if completion is not None:
                         if completion.outcome == "memory_failed":
-                            ok = await self._recover_job_memory(completion)
+                            final = await self._recover_job_memory(completion)
                             await self._audit.write(
                                 "callback_recovered",
                                 chat_id=str(chat),
                                 callback_id=job_id,
                                 send_state=(
-                                    "memory_failed" if not ok else "memory_recovered"
+                                    "memory_failed"
+                                    if final is None
+                                    else "memory_recovered"
                                 ),
                             )
-                            return (
-                                CallbackResult.DELIVERED
-                                if ok
-                                else CallbackResult.FAILED
-                            )
+                            if final in {"sent", "silent"}:
+                                return CallbackResult.DELIVERED
+                            return CallbackResult.FAILED
                         await self._audit.write(
                             "callback_recovered",
                             chat_id=str(chat),
@@ -753,16 +758,18 @@ class RoundService:
                     completion = await self._job_outcomes.get(job_id)
                     if completion is not None:
                         if completion.outcome == "memory_failed":
-                            ok = await self._recover_job_memory(completion)
+                            final = await self._recover_job_memory(completion)
                             await self._audit.write(
                                 "linger_recovered",
                                 chat_id=job["chat_id"],
                                 job_id=job_id,
                                 send_state=(
-                                    "memory_failed" if not ok else "memory_recovered"
+                                    "memory_failed"
+                                    if final is None
+                                    else "memory_recovered"
                                 ),
                             )
-                            if ok:
+                            if final is not None:
                                 await self._schedule.finish(job_id, token=token)
                             return
                         await self._audit.write(
