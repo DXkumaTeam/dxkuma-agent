@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import delegate_task as t
@@ -17,6 +20,11 @@ DELEGATE_LEASE_SECONDS = 120.0
 class SqlDelegate:
     def __init__(self, db: Database) -> None:
         self._db = db
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[AsyncSession]:
+        async with self._db.transaction() as session:
+            yield session
 
     async def create(
         self,
@@ -150,6 +158,7 @@ class SqlDelegate:
         require_lease: bool = False,
         require_stale: bool = False,
         now: datetime | None = None,
+        session: AsyncSession | None = None,
     ) -> bool:
         at = now or datetime.now(UTC)
         stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
@@ -164,18 +173,17 @@ class SqlDelegate:
                     and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
                 )
             )
+        values = stmt.values(
+            state=state,
+            result=result,
+            cancel_requested=False,
+            updated_at=at,
+        )
+        if session is not None:
+            result_row = cast("CursorResult[Any]", await session.execute(values))
+            return bool(result_row.rowcount)
         async with self._db.session() as s:
-            result_row = cast(
-                "CursorResult[Any]",
-                await s.execute(
-                    stmt.values(
-                        state=state,
-                        result=result,
-                        cancel_requested=False,
-                        updated_at=at,
-                    )
-                ),
-            )
+            result_row = cast("CursorResult[Any]", await s.execute(values))
         return bool(result_row.rowcount)
 
     async def by_id(self, task_id: str) -> dict | None:

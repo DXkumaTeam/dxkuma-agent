@@ -25,18 +25,21 @@ class SqlCallbacks:
         content: str,
         source: str = "task_completion",
         fire_at: datetime | None = None,
+        session: AsyncSession | None = None,
     ) -> str:
         callback_id = uuid.uuid4().hex
+        stmt = cb_t.insert().values(
+            id=callback_id,
+            chat_id=chat_id,
+            kind=source,
+            payload={"content": content},
+            fire_at=fire_at or datetime.now(UTC),
+        )
+        if session is not None:
+            await session.execute(stmt)
+            return callback_id
         async with self._db.session() as s:
-            await s.execute(
-                cb_t.insert().values(
-                    id=callback_id,
-                    chat_id=chat_id,
-                    kind=source,
-                    payload={"content": content},
-                    fire_at=fire_at or datetime.now(UTC),
-                )
-            )
+            await s.execute(stmt)
         return callback_id
 
     async def trim(self, chat_id: str, *, keep: int) -> None:

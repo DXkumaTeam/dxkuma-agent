@@ -169,3 +169,62 @@ async def test_second_instance_start_sees_db_running(env) -> None:
         gate.set()
         await drain(first)
         await drain(second)
+
+
+async def test_finish_with_pending_callback_not_lost_to_heartbeat(
+    env, monkeypatch
+) -> None:
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    db, store, _calls = env
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.3)
+    entered = asyncio.Event()
+
+    class DelayedCalls(SqlCallbacks):
+        async def add(self, chat_id: str, **kwargs) -> str:
+            entered.set()
+            await asyncio.sleep(0.35)
+            return await super().add(chat_id, **kwargs)
+
+    calls = DelayedCalls(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    d = Delegator(store, calls, run)
+    task_id = await d.start("c", "a")
+    assert task_id is not None
+    await entered.wait()
+    await asyncio.sleep(0.45)
+    await drain(d)
+    from datetime import UTC, datetime, timedelta
+
+    row = await store.by_id(task_id)
+    due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+    assert row is not None and row["state"] == "done"
+    assert [r["payload"]["content"] for r in due] == ["ok"]
+
+
+async def test_callback_insert_failure_rolls_back_delegate_finish(env) -> None:
+    db, store, _calls = env
+
+    class FailingCalls(SqlCallbacks):
+        async def add(self, chat_id: str, **kwargs) -> str:
+            raise RuntimeError("callback insert failed")
+
+    calls = FailingCalls(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    d = Delegator(store, calls, run)
+    task_id = await d.start("c", "a")
+    assert task_id is not None
+    await drain(d)
+    await asyncio.sleep(0)
+    row = await store.by_id(task_id)
+    assert row is not None and row["state"] != "done"
+    assert row["result"] is None
+    from datetime import UTC, datetime, timedelta
+
+    assert await calls.due(datetime.now(UTC) + timedelta(seconds=1)) == []

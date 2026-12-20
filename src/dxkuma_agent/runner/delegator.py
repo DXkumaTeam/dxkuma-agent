@@ -211,7 +211,12 @@ class Delegator:
                 return True
             await asyncio.sleep(min(DELEGATE_POLL_SECONDS, max(0.01, remaining)))
 
-    async def _keep_lease(self, task_id: str, lost: asyncio.Event) -> None:
+    async def _keep_lease(
+        self,
+        task_id: str,
+        lost: asyncio.Event,
+        finalizing: asyncio.Event,
+    ) -> None:
         renew_interval = max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3)
         poll_interval = min(
             max(0.01, DELEGATE_POLL_SECONDS),
@@ -221,10 +226,16 @@ class Delegator:
         next_renew = loop.time() + renew_interval
         while True:
             await asyncio.sleep(poll_interval)
+            if finalizing.is_set():
+                return
             try:
                 row = await self._db.by_id(task_id)
             except Exception:
+                if finalizing.is_set():
+                    return
                 lost.set()
+                return
+            if finalizing.is_set():
                 return
             if row is None:
                 lost.set()
@@ -253,7 +264,11 @@ class Delegator:
                         task_id, self._instance_id, lease_until=lease_until
                     )
             except Exception:
+                if finalizing.is_set():
+                    return
                 renewed = False
+            if finalizing.is_set():
+                return
             if not renewed:
                 try:
                     row = await self._db.by_id(task_id)
@@ -270,8 +285,11 @@ class Delegator:
 
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
         lost = asyncio.Event()
-        heartbeat = asyncio.create_task(self._keep_lease(task_id, lost))
-        inner = asyncio.create_task(self._work_inner(chat_id, task_id, prompt))
+        finalizing = asyncio.Event()
+        heartbeat = asyncio.create_task(self._keep_lease(task_id, lost, finalizing))
+        inner = asyncio.create_task(
+            self._work_inner(chat_id, task_id, prompt, finalizing)
+        )
         lost_wait = asyncio.create_task(lost.wait())
         try:
             await asyncio.wait({inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
@@ -312,7 +330,48 @@ class Delegator:
             return False
         return True
 
-    async def _work_inner(self, chat_id: str, task_id: str, prompt: str) -> None:
+    async def _finalize(
+        self,
+        chat_id: str,
+        task_id: str,
+        *,
+        state: str,
+        result: str | None,
+        content: str,
+        finalizing: asyncio.Event,
+    ) -> None:
+        finalizing.set()
+        async with self._lock(chat_id):
+            try:
+                async with self._db.transaction() as session:
+                    changed = await self._db.finish(
+                        task_id,
+                        state=state,
+                        result=result,
+                        owner_id=self._instance_id,
+                        require_lease=True,
+                        session=session,
+                    )
+                    if changed:
+                        await self._callbacks.add(
+                            chat_id, content=content, session=session
+                        )
+            except Exception:
+                if self._audit is not None:
+                    with suppress(Exception):
+                        await self._audit.write(
+                            "delegate_finalize_failed",
+                            chat_id=chat_id,
+                            task_id=task_id,
+                        )
+
+    async def _work_inner(
+        self,
+        chat_id: str,
+        task_id: str,
+        prompt: str,
+        finalizing: asyncio.Event,
+    ) -> None:
         try:
             if not await self._admit(task_id):
                 return
@@ -322,19 +381,14 @@ class Delegator:
                 try:
                     result = await self._run(prompt, chat_id)
                 except Exception as exc:
-                    async with self._lock(chat_id):
-                        changed = await self._db.finish(
-                            task_id,
-                            state="failed",
-                            result=None,
-                            owner_id=self._instance_id,
-                            require_lease=True,
-                        )
-                        if changed:
-                            await self._callbacks.add(
-                                chat_id,
-                                content=f"（深挖失败：{type(exc).__name__}）",
-                            )
+                    await self._finalize(
+                        chat_id,
+                        task_id,
+                        state="failed",
+                        result=None,
+                        content=f"（深挖失败：{type(exc).__name__}）",
+                        finalizing=finalizing,
+                    )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
                 if self._cost is not None and getattr(result, "tokens", 0):
@@ -344,16 +398,14 @@ class Delegator:
                         tokens=getattr(result, "tokens", 0),
                         chat_id=chat_id,
                     )
-                async with self._lock(chat_id):
-                    changed = await self._db.finish(
-                        task_id,
-                        state="done",
-                        result=text,
-                        owner_id=self._instance_id,
-                        require_lease=True,
-                    )
-                    if changed:
-                        await self._callbacks.add(chat_id, content=text)
+                await self._finalize(
+                    chat_id,
+                    task_id,
+                    state="done",
+                    result=text,
+                    content=text,
+                    finalizing=finalizing,
+                )
         except asyncio.CancelledError:
             await self._db.finish(
                 task_id,
