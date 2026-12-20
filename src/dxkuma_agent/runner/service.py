@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import math
 import random
 import time
@@ -37,7 +36,11 @@ from dxkuma_agent.memory.commit import (
 )
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
-from dxkuma_agent.memory.sent_log import SentLog, is_ordinary_legacy_key
+from dxkuma_agent.memory.sent_log import (
+    SentLog,
+    idempotency_key,
+    is_ordinary_legacy_key,
+)
 from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.memory.trigger import match
 from dxkuma_agent.memory.vectors import VectorStore
@@ -792,9 +795,8 @@ class RoundService:
                 await asyncio.sleep(0)
         if remaining:
             matched_rounds: set[str] = set()
-            prefix = f"{chat_id}|{job_id}|".encode()
             for index in range(LEGACY_INDEX_SEARCH_CAP + 1):
-                key = hashlib.sha256(prefix + str(index).encode()).hexdigest()[:32]
+                key = idempotency_key(chat_id, job_id, index)
                 mark = remaining.pop(key, None)
                 if mark is not None:
                     matched_marks.append(mark)
