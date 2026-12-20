@@ -585,14 +585,18 @@ class RoundService:
             senders = [
                 (str(pair[0]), str(pair[1])) for pair in (completion.senders or [])
             ]
-            profiles = completion.profiles or []
+            profiles = profiles_from_json(completion.profiles)
             records = await self._sent_log.by_job(completion.job_id)
-            if any(r.delivered or r.message_id is not None for r in records):
-                final = "sent"
-            elif records:
-                final = "uncertain"
+            if completion.pending_outcome is not None:
+                final = completion.pending_outcome
             else:
-                final = "silent"
+                confirmed = [r for r in records if r.confirmed]
+                if records and len(confirmed) == len(records):
+                    final = "sent"
+                elif records:
+                    final = "uncertain"
+                else:
+                    final = "silent"
             async with self._db.transaction() as s:
                 await write_commit(
                     self._db,
