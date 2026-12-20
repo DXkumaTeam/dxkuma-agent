@@ -216,6 +216,7 @@ class SqlSchedule:
                     .where(job_t.c.claim_token == token)
                     .where(job_t.c.claimed_at > cutoff)
                     .limit(1)
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             return row is not None

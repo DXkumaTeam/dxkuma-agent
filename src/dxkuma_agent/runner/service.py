@@ -67,7 +67,11 @@ from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.decision import SqlDecisions
 from dxkuma_agent.storage.drive import SqlDrive
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.job_outcomes import JobCompletion, SqlJobOutcomes
+from dxkuma_agent.storage.job_outcomes import (
+    RECOVERABLE_OUTCOMES,
+    JobCompletion,
+    SqlJobOutcomes,
+)
 from dxkuma_agent.storage.memory_read import SqlMemory
 from dxkuma_agent.storage.offset import SqlOffset
 from dxkuma_agent.storage.presence import SqlPresence
@@ -498,7 +502,9 @@ class RoundService:
 
         return _OwnerGuard(check, check_in)
 
-    async def _load_completion(self, job_id: str) -> JobCompletion | None:
+    async def _load_completion(
+        self, job_id: str, owner_guard: _OwnerGuard | None = None
+    ) -> JobCompletion | None:
         if self._job_outcomes is None:
             return None
         completion = await self._job_outcomes.get(job_id)
@@ -508,8 +514,10 @@ class RoundService:
         pending = self._pending_completions.get(job_id)
         if pending is None:
             return None
+        if owner_guard is not None and not await owner_guard.check():
+            return pending
         try:
-            await self._job_outcomes.record(
+            applied = await self._job_outcomes.record(
                 pending.job_id,
                 chat_id=pending.chat_id,
                 outcome=pending.outcome,
@@ -527,8 +535,11 @@ class RoundService:
                     job_id=job_id,
                     reason=f"{type(exc).__name__}: {exc}"[:300],
                 )
-            return None
+            return pending
         self._pending_completions.pop(job_id, None)
+        if applied is False:
+            latest = await self._job_outcomes.get(job_id)
+            return latest if latest is not None else pending
         return pending
 
     async def _record_memory_failure(
@@ -541,9 +552,12 @@ class RoundService:
         payload,
         senders: list[list[str]],
         profiles: list[dict],
-    ) -> None:
-        if self._job_outcomes is None:
-            return
+        owner_guard: _OwnerGuard | None = None,
+    ) -> bool:
+        if self._job_outcomes is None or self._db is None:
+            return False
+        if owner_guard is not None and not await owner_guard.check():
+            return False
         completion = JobCompletion(
             job_id=job_id,
             chat_id=chat_id,
@@ -556,16 +570,21 @@ class RoundService:
         )
         self._pending_completions[job_id] = completion
         try:
-            await self._job_outcomes.record(
-                job_id,
-                chat_id=chat_id,
-                outcome="memory_failed",
-                round_id=round_id,
-                payload=completion.payload,
-                senders=senders,
-                profiles=completion.profiles,
-                pending_outcome=pending_outcome,
-            )
+            async with self._db.transaction() as s:
+                if owner_guard is not None and not await owner_guard.check_in(s):
+                    self._pending_completions.pop(job_id, None)
+                    return False
+                applied = await self._job_outcomes.record(
+                    job_id,
+                    chat_id=chat_id,
+                    outcome="memory_failed",
+                    round_id=round_id,
+                    payload=completion.payload,
+                    senders=senders,
+                    profiles=completion.profiles,
+                    pending_outcome=pending_outcome,
+                    session=s,
+                )
         except Exception as exc:
             with suppress(Exception):
                 await self._audit.write(
@@ -574,11 +593,15 @@ class RoundService:
                     job_id=job_id,
                     reason=f"{type(exc).__name__}: {exc}"[:300],
                 )
-        else:
-            self._pending_completions.pop(job_id, None)
+            return False
+        self._pending_completions.pop(job_id, None)
+        return applied is not False
 
-    async def _recover_job_memory(self, completion) -> str | None:
+    async def _recover_job_memory(self, completion, owner_guard=None) -> str | None:
         if self._db is None or self._job_outcomes is None or completion.payload is None:
+            return None
+        guard = owner_guard or self._callback_owner_guard(completion.job_id)
+        if guard is not None and not await guard.check():
             return None
         try:
             payload = payload_from_json(completion.payload)
@@ -598,6 +621,8 @@ class RoundService:
                 else:
                     final = "silent"
             async with self._db.transaction() as s:
+                if guard is not None and not await guard.check_in(s):
+                    raise JobInvalidated(completion.job_id)
                 await write_commit(
                     self._db,
                     payload,
@@ -609,13 +634,17 @@ class RoundService:
                 )
                 for profile in profiles:
                     await write_profile(self._db, session=s, **profile)
-                await self._job_outcomes.record(
+                applied = await self._job_outcomes.record(
                     completion.job_id,
                     chat_id=completion.chat_id,
                     outcome=final,
                     round_id=completion.round_id,
                     session=s,
                 )
+                if applied is False:
+                    raise JobInvalidated(completion.job_id)
+                if guard is not None and not await guard.check_in(s):
+                    raise JobInvalidated(completion.job_id)
             return final
         except Exception as exc:
             await self._audit.write(
@@ -664,11 +693,14 @@ class RoundService:
         async with self._dispatcher.exclusive(str(chat)) as admitted:
             if not admitted:
                 return CallbackResult.DEFERRED
+            owner_guard = self._callback_owner_guard(job_id)
             if job_id is not None:
-                completion = await self._load_completion(job_id)
+                completion = await self._load_completion(job_id, owner_guard)
                 if completion is not None:
-                    if completion.outcome == "memory_failed":
-                        final = await self._recover_job_memory(completion)
+                    if completion.outcome in RECOVERABLE_OUTCOMES:
+                        if owner_guard is not None and not await owner_guard.check():
+                            return CallbackResult.FAILED
+                        final = await self._recover_job_memory(completion, owner_guard)
                         await self._audit.write(
                             "callback_recovered",
                             chat_id=str(chat),
@@ -706,7 +738,6 @@ class RoundService:
             actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
             event = self._synthetic(chat, actor, "callback", "", transport=transport)
             batch = Batch(str(chat), [event])
-            owner_guard = self._callback_owner_guard(job_id)
             outcome = await self._run(
                 batch,
                 chat,
@@ -869,64 +900,16 @@ class RoundService:
             transport, ready = self._resolve_transport(chat)
             if not ready:
                 return
-            if self._schedule:
-                token = await self._schedule.claim(job_id)
+            schedule = self._schedule
+            token: str | None = None
+            if schedule is not None:
+                token = await schedule.claim(job_id)
                 if token is None:
                     return
-                completion = await self._load_completion(job_id)
-                if completion is not None:
-                    if completion.outcome == "memory_failed":
-                        final = await self._recover_job_memory(completion)
-                        await self._audit.write(
-                            "linger_recovered",
-                            chat_id=job["chat_id"],
-                            job_id=job_id,
-                            send_state=(
-                                "memory_failed" if final is None else "memory_recovered"
-                            ),
-                        )
-                        if final is None:
-                            await self._schedule.finish(
-                                job_id, state="pending", token=token
-                            )
-                        else:
-                            await self._schedule.finish(job_id, token=token)
-                        return
-                    await self._audit.write(
-                        "linger_recovered",
-                        chat_id=job["chat_id"],
-                        job_id=job_id,
-                        send_state=completion.outcome,
-                    )
-                    await self._schedule.finish(job_id, token=token)
-                    return
-                state = await self._job_send_state(job["chat_id"], job_id)
-                if state is not None:
-                    await self._audit.write(
-                        "linger_recovered",
-                        chat_id=job["chat_id"],
-                        job_id=job_id,
-                        send_state=state,
-                    )
-                    if state == "sent":
-                        await self._schedule.finish(job_id, token=token)
-                    elif state == "missing":
-                        await self._schedule.finish(
-                            job_id, state="pending", token=token
-                        )
-                    return
-            else:
-                token = None
-            actor = payload.get("actor") or ""
-            event = self._synthetic(chat, actor, "linger", "", transport=transport)
-            batch = Batch(job["chat_id"], [event])
-            schedule = self._schedule
             lost = asyncio.Event()
             owner_check: Callable[[], Awaitable[bool]] | None = None
             owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None
-            renew_task: asyncio.Task[bool] | None = None
-            run_task: asyncio.Task[RunOutcome] | None = None
-            lost_task: asyncio.Task[bool] | None = None
+            linger_guard: _OwnerGuard | None = None
             if schedule is not None and token is not None:
                 current_token = token
 
@@ -942,9 +925,61 @@ class RoundService:
 
                 owner_check = linger_owner
                 owner_check_in = linger_owner_in
+                linger_guard = _OwnerGuard(linger_owner, linger_owner_in)
+            if schedule is not None and token is not None:
+                completion = await self._load_completion(job_id, linger_guard)
+                if completion is not None:
+                    if completion.outcome in RECOVERABLE_OUTCOMES:
+                        if not await schedule.owned(job_id, token):
+                            return
+                        final = await self._recover_job_memory(completion, linger_guard)
+                        await self._audit.write(
+                            "linger_recovered",
+                            chat_id=job["chat_id"],
+                            job_id=job_id,
+                            send_state=(
+                                "memory_failed" if final is None else "memory_recovered"
+                            ),
+                        )
+                        if final is None:
+                            await schedule.finish(job_id, state="pending", token=token)
+                        else:
+                            await schedule.finish(job_id, token=token)
+                        return
+                    await self._audit.write(
+                        "linger_recovered",
+                        chat_id=job["chat_id"],
+                        job_id=job_id,
+                        send_state=completion.outcome,
+                    )
+                    await schedule.finish(job_id, token=token)
+                    return
+                state = await self._job_send_state(job["chat_id"], job_id)
+                if state is not None:
+                    await self._audit.write(
+                        "linger_recovered",
+                        chat_id=job["chat_id"],
+                        job_id=job_id,
+                        send_state=state,
+                    )
+                    if state == "sent":
+                        await schedule.finish(job_id, token=token)
+                    elif state == "missing":
+                        await schedule.finish(job_id, state="pending", token=token)
+                    return
+            actor = payload.get("actor") or ""
+            event = self._synthetic(chat, actor, "linger", "", transport=transport)
+            batch = Batch(job["chat_id"], [event])
+            renew_task: asyncio.Task[bool] | None = None
+            run_task: asyncio.Task[RunOutcome] | None = None
+            lost_task: asyncio.Task[bool] | None = None
+            if schedule is not None and token is not None:
+                assert owner_check is not None
+                assert owner_check_in is not None
+                assert linger_guard is not None
                 renew_task = asyncio.create_task(
                     claim_cfg.renew_until_lost(
-                        lambda: schedule.renew(job_id, current_token),
+                        lambda: schedule.renew(job_id, token),
                         lost=lost,
                     )
                 )
@@ -1162,6 +1197,24 @@ class RoundService:
                     actor = arrived[-1].sender_id
         pipeline.enter(Phase.ASSEMBLE)
         rnd = Round(chat_id=batch.chat_id, trigger=round_trigger)
+
+        async def _owner_ok() -> bool:
+            if owner_check is not None:
+                return await owner_check()
+            return True
+
+        async def _owner_ok_in(session: AsyncSession) -> bool:
+            if owner_check_in is not None:
+                return await owner_check_in(session)
+            if owner_check is not None:
+                return await owner_check()
+            return True
+
+        owner_guard = (
+            _OwnerGuard(_owner_ok, _owner_ok_in)
+            if owner_check is not None or owner_check_in is not None
+            else None
+        )
         tx = RoundTransaction(
             rnd,
             self._sent_log,
@@ -1303,13 +1356,15 @@ class RoundService:
                         and idempotency_scope is not None
                         and self._job_outcomes is not None
                     ):
-                        await self._job_outcomes.record(
+                        applied = await self._job_outcomes.record(
                             idempotency_scope,
                             chat_id=rnd.chat_id,
                             outcome=pre_outcome.kind,
                             round_id=rnd.id,
                             session=s,
                         )
+                        if applied is False:
+                            raise JobInvalidated(idempotency_scope)
                         recorded_completion = True
                     await tx.check_owner_in(s)
                 written = True
@@ -1332,6 +1387,7 @@ class RoundService:
                         payload=tx.payload,
                         senders=[[e.sender_id, e.sender_name] for e in batch.events],
                         profiles=tx.profiles,
+                        owner_guard=owner_guard,
                     )
         if written and self._presence and tx.payload is not None:
             try:

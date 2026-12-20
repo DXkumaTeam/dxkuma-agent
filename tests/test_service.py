@@ -2678,3 +2678,123 @@ async def test_replaced_linger_does_not_cancel_newer_schedule() -> None:
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_owner_lost_before_memory_recovery_skips_writes() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from dxkuma_agent.memory.commit import payload_to_json
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage import claims as claim_cfg
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    cb_id = await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    old_token = await calls.claim(cb_id, now=now)
+    assert old_token is not None
+    payload = CommitPayload(
+        events=[
+            EventEntry(
+                participants=["u1"],
+                description="from-old-owner",
+                occurred_at=now,
+            )
+        ]
+    )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        cb_id,
+        chat_id=chat_id,
+        outcome="memory_failed",
+        round_id="round-old",
+        payload=payload_to_json(payload),
+        senders=[["u1", "u"]],
+        profiles=[
+            {
+                "user_id": "u1",
+                "key": "food",
+                "value": "apple",
+                "chat_id": chat_id,
+                "round_id": "round-old",
+                "sensitivity": "normal",
+                "category": None,
+            }
+        ],
+        pending_outcome="silent",
+    )
+    async with db.session() as s:
+        await s.execute(
+            cb_t.update()
+            .where(cb_t.c.id == cb_id)
+            .values(claimed_at=now - timedelta(seconds=CLAIM_LEASE_SECONDS + 1))
+        )
+    new_token = await calls.claim(cb_id, now=now)
+    assert new_token is not None and new_token != old_token
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    token_var = claim_cfg.current_claim.set((cb_id, old_token))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=cb_id)
+    finally:
+        claim_cfg.current_claim.reset(token_var)
+        await svc.close()
+    async with db.session() as s:
+        events = len((await s.execute(select(event_t))).all())
+        facts = len((await s.execute(select(fact_t))).all())
+    completion = await outcomes.get(cb_id)
+    assert result is CallbackResult.FAILED
+    assert events == 0
+    assert facts == 0
+    assert completion is not None and completion.outcome == "memory_failed"
+    await db.dispose()
+
+
+async def test_stale_compensation_does_not_overwrite_newer_completion(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database(f"sqlite+aiosqlite:///{(tmp_path / 't02.db').as_posix()}")
+    await db.create_all()
+    original = service_mod.write_commit
+    interleaved = [False]
+
+    async def interleave(*args, **kwargs) -> None:
+        if not interleaved[0]:
+            interleaved[0] = True
+            await SqlJobOutcomes(db).record(
+                "job-t02",
+                chat_id=str(event().chat),
+                outcome="interrupted",
+                round_id="round-b",
+            )
+            raise RuntimeError("db down")
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", interleave)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(event().chat, "结果", job_id="job-t02")
+        completion = await SqlJobOutcomes(db).get("job-t02")
+        assert result is CallbackResult.FAILED
+        assert completion is not None
+        assert completion.outcome == "interrupted"
+        assert completion.round_id == "round-b"
+        assert completion.pending_outcome is None
+    finally:
+        await svc.close()
+        await db.dispose()

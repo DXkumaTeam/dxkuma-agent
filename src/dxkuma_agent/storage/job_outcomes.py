@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import job_completion as jc_t
+
+RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
 
 
 @dataclass(slots=True, frozen=True)
@@ -61,9 +63,14 @@ class SqlJobOutcomes:
         profiles: list[dict[str, Any]] | None = None,
         pending_outcome: str | None = None,
         session: AsyncSession | None = None,
-    ) -> None:
+    ) -> bool:
+        """条件写入完成事实：只允许推进同一轮次，或让终态覆盖待恢复记录。
+
+        已存在的终态只能被同轮次、同结果的幂等写入更新，旧轮次不能覆盖新
+        持有者已经落库的结果。
+        """
         if session is not None:
-            await self._record(
+            return await self._record(
                 session,
                 job_id,
                 chat_id=chat_id,
@@ -74,9 +81,8 @@ class SqlJobOutcomes:
                 profiles=profiles,
                 pending_outcome=pending_outcome,
             )
-            return
         async with self._db.session() as s:
-            await self._record(
+            return await self._record(
                 s,
                 job_id,
                 chat_id=chat_id,
@@ -87,6 +93,12 @@ class SqlJobOutcomes:
                 profiles=profiles,
                 pending_outcome=pending_outcome,
             )
+
+    @staticmethod
+    def _round_matches(round_id: str | None) -> ColumnElement[bool]:
+        if round_id is None:
+            return jc_t.c.round_id.is_(None)
+        return jc_t.c.round_id == round_id
 
     async def _record(
         self,
@@ -100,10 +112,18 @@ class SqlJobOutcomes:
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
         pending_outcome: str | None = None,
-    ) -> None:
-        exists = (
-            await s.execute(select(jc_t.c.job_id).where(jc_t.c.job_id == job_id))
-        ).scalar_one_or_none()
+    ) -> bool:
+        existing = (
+            (
+                await s.execute(
+                    select(jc_t.c.outcome, jc_t.c.round_id).where(
+                        jc_t.c.job_id == job_id
+                    )
+                )
+            )
+            .mappings()
+            .first()
+        )
         values = {
             "chat_id": chat_id,
             "outcome": outcome,
@@ -113,11 +133,26 @@ class SqlJobOutcomes:
             "profiles": profiles,
             "pending_outcome": pending_outcome,
         }
-        if exists is None:
+        if existing is None:
             await s.execute(jc_t.insert().values(job_id=job_id, **values))
-        else:
+            return True
+        old_outcome = existing["outcome"]
+        old_round = existing["round_id"]
+        recoverable_old = old_outcome in RECOVERABLE_OUTCOMES
+        same_round = old_round == round_id
+        if recoverable_old:
+            if not same_round and outcome in RECOVERABLE_OUTCOMES:
+                return False
+        elif outcome != old_outcome or not same_round:
+            return False
+        result = cast(
+            "CursorResult[Any]",
             await s.execute(
                 update(jc_t)
                 .where(jc_t.c.job_id == job_id)
+                .where(jc_t.c.outcome == old_outcome)
+                .where(self._round_matches(old_round))
                 .values(**values, updated_at=datetime.now(UTC))
-            )
+            ),
+        )
+        return bool(result.rowcount)
