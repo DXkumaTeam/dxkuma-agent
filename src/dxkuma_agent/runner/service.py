@@ -94,7 +94,7 @@ class _OwnerGuard:
     check_in: Callable[[AsyncSession], Awaitable[bool]]
 
 
-LEGACY_SEND_INDEX_LIMIT = 16384
+LEGACY_INDEX_SEARCH_CAP = 262144
 
 
 class RoundExecutor(Protocol):
@@ -655,32 +655,57 @@ class RoundService:
             )
             return None
 
+    def _ordinary_legacy_mark(self, chat_id: str, job_id: str, mark) -> bool:
+        if mark.round_id == job_id:
+            return False
+        limit = max(self._max_sends, 1) + 1
+        return any(
+            mark.key == idempotency_key(chat_id, mark.round_id, index)
+            for index in range(limit)
+        )
+
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态。
 
-        新格式记录按 job_id 查询；旧格式（job_id 为空）只能按固定序号哈希
-        回查，避免受当前发送预算上限约束。旧记录未能全部匹配时保守返回
-        uncertain，防止重复发送。
+        新格式记录按 job_id 查询；旧格式（job_id 为空）的普通回合记录先按
+        自身 round_id 识别并排除，再按序号匹配当前作业。遗留记录无法可靠
+        归因时保守返回 uncertain，防止重复发送。
         """
         records = await self._sent_log.by_job(job_id)
         seen = {rec.key for rec in records}
-        legacy = {
-            rec.key: rec
-            for rec in await self._sent_log.legacy_by_chat(chat_id)
-            if rec.key not in seen
-        }
-        unmatched_legacy = bool(legacy)
-        if legacy:
-            for index in range(LEGACY_SEND_INDEX_LIMIT):
-                rec = legacy.pop(idempotency_key(chat_id, job_id, index), None)
-                if rec is not None:
-                    records.append(rec)
-                if not legacy:
-                    unmatched_legacy = False
+        marks = [
+            mark
+            for mark in await self._sent_log.legacy_marks_by_chat(chat_id)
+            if mark.key not in seen
+            and not self._ordinary_legacy_mark(chat_id, job_id, mark)
+        ]
+        matched_marks = []
+        unmatched_legacy = False
+        if marks:
+            remaining = {mark.key: mark for mark in marks}
+            matched_rounds: set[str] = set()
+            for index in range(LEGACY_INDEX_SEARCH_CAP):
+                mark = remaining.pop(idempotency_key(chat_id, job_id, index), None)
+                if mark is not None:
+                    matched_marks.append(mark)
+                    matched_rounds.add(mark.round_id)
+                if not remaining:
                     break
-        if not records:
-            return None
-        if any(not rec.confirmed for rec in records) or unmatched_legacy:
+                if matched_rounds and not any(
+                    mark.round_id in matched_rounds for mark in remaining.values()
+                ):
+                    break
+            unmatched_legacy = bool(remaining) and (
+                not matched_rounds
+                or any(mark.round_id in matched_rounds for mark in remaining.values())
+            )
+        if not records and not matched_marks:
+            return "uncertain" if unmatched_legacy else None
+        if (
+            any(not mark.confirmed for mark in matched_marks)
+            or any(not rec.confirmed for rec in records)
+            or unmatched_legacy
+        ):
             return "uncertain"
         if any(rec.job_id is not None for rec in records):
             return "missing"

@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import RowMapping, delete, select
 from sqlalchemy.exc import IntegrityError
 
-from dxkuma_agent.memory.sent_log import DuplicateSend, SentRecord
+from dxkuma_agent.memory.sent_log import DuplicateSend, SentMark, SentRecord
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import sent
 
@@ -86,6 +86,29 @@ class SqlSentLog:
                 )
             ).mappings()
             return [self._record(r) for r in rows]
+
+    async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]:
+        async with self._db.session() as s:
+            rows = (
+                await s.execute(
+                    select(
+                        sent.c.key,
+                        sent.c.round_id,
+                        sent.c.message_id,
+                        sent.c.delivered,
+                    )
+                    .where(sent.c.chat_id == chat_id)
+                    .where(sent.c.job_id.is_(None))
+                )
+            ).mappings()
+            return [
+                SentMark(
+                    key=r["key"],
+                    round_id=r["round_id"],
+                    confirmed=bool(r["delivered"]) or r["message_id"] is not None,
+                )
+                for r in rows
+            ]
 
     async def latest_message(self, chat_id: str) -> str | None:
         async with self._db.session() as s:

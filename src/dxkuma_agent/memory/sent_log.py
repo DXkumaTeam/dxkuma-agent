@@ -36,6 +36,13 @@ class SentRecord:
         return self.delivered or self.message_id is not None
 
 
+@dataclass(slots=True, frozen=True)
+class SentMark:
+    key: str
+    round_id: str
+    confirmed: bool
+
+
 class SentLog(Protocol):
     async def reserve(
         self,
@@ -58,6 +65,8 @@ class SentLog(Protocol):
     async def by_job(self, job_id: str) -> list[SentRecord]: ...
 
     async def legacy_by_chat(self, chat_id: str) -> list[SentRecord]: ...
+
+    async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]: ...
 
     async def by_message(self, message_id: str) -> SentRecord | None: ...
 
@@ -120,6 +129,13 @@ class InMemorySentLog:
     async def legacy_by_chat(self, chat_id: str) -> list[SentRecord]:
         return [
             r for r in self._rows.values() if r.chat_id == chat_id and r.job_id is None
+        ]
+
+    async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]:
+        return [
+            SentMark(key=r.key, round_id=r.round_id, confirmed=r.confirmed)
+            for r in self._rows.values()
+            if r.chat_id == chat_id and r.job_id is None
         ]
 
     async def by_message(self, message_id: str) -> SentRecord | None:

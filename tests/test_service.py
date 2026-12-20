@@ -3102,3 +3102,88 @@ async def test_silent_double_write_failure_does_not_rerun_executor(
     finally:
         await svc2.close()
         await db2.dispose()
+
+
+async def test_legacy_job_record_ignores_ordinary_sent_and_delivers() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    job_id = await calls.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    legacy_key = idempotency_key(chat_id, job_id, 4)
+    await sent_log.reserve(
+        legacy_key, round_id="old-round", chat_id=chat_id, content="结果"
+    )
+    await sent_log.commit(legacy_key, "old-out")
+    ordinary_key = idempotency_key(chat_id, "normal-round", 0)
+    await sent_log.reserve(
+        ordinary_key, round_id="normal-round", chat_id=chat_id, content="普通"
+    )
+    await sent_log.commit(ordinary_key, "normal-out")
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    audit = MemoryAudit()
+    try:
+        for i in range(3):
+            await scan(
+                calls,
+                svc.callback_tick,
+                audit,
+                now=now + timedelta(seconds=i),
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=0,
+            )
+        async with db.session() as s:
+            row = (await s.execute(select(cb_t.c.state, cb_t.c.attempts))).one()
+        assert sender.rounds == []
+        assert row[0] == "delivered" and row[1] == 0
+        assert [r["kind"] for r in audit.rows].count("callback_dead") == 0
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_legacy_sent_above_old_index_boundary_is_recognized() -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-boundary"
+    for index in (16383, 16384, 16385):
+        key = idempotency_key(chat_id, job_id, index)
+        await sent_log.reserve(
+            key, round_id="old-round", chat_id=chat_id, content="结果"
+        )
+        await sent_log.commit(key, f"old-{index}")
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        async with db.session() as s:
+            sends = len((await s.execute(select(sent_t))).all())
+        assert result is CallbackResult.DELIVERED
+        assert sender.rounds == []
+        assert sends == 3
+    finally:
+        await svc.close()
+        await db.dispose()
