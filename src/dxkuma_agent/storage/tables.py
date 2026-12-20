@@ -23,6 +23,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    false,
     func,
     text,
 )
@@ -512,6 +513,7 @@ delegate_task = Table(
     Column("preemptible", Boolean, nullable=False, server_default="false"),
     Column("owner_id", String(64)),
     Column("lease_until", DateTime(timezone=True)),
+    Column("cancel_requested", Boolean, nullable=False, server_default=false()),
     Column("result", Text),
     _created(),
     _updated(),

@@ -26,6 +26,7 @@ async def test_cancel_after_restart_uses_persisted_handle() -> None:
     first = Delegator(store, calls, run)
     task_id = await first.start("c", "a")
     assert task_id is not None
+    first_task = first._tasks["c"]
 
     restarted = Delegator(store, calls, run)
     assert await restarted.cancel("c") is True
@@ -33,7 +34,7 @@ async def test_cancel_after_restart_uses_persisted_handle() -> None:
     assert row is not None and row["state"] == "cancelled"
 
     gate.set()
-    await first._tasks["c"]
+    await first_task
     await db.dispose()
 
 
@@ -49,11 +50,12 @@ async def test_preempt_after_restart_reads_preemptible() -> None:
 
     first = Delegator(store, calls, run)
     await first.start("c", "a", preemptible=True)
+    first_task = first._tasks["c"]
     restarted = Delegator(store, calls, run)
     assert await restarted.preempt("c") is True
 
     gate.set()
-    await first._tasks["c"]
+    await first_task
     await db.dispose()
 
 
@@ -245,10 +247,10 @@ async def test_cross_instance_cancel_prevents_old_callback() -> None:
     try:
         task_a = await first.start("c", "task-a")
         assert task_a is not None
+        first_task = first._tasks["c"]
         assert await second.cancel("c") is True
         task_b = await second.start("c", "task-b")
         assert task_b is not None and task_b != task_a
-        first_task = first._tasks["c"]
         second_task = second._tasks["c"]
         gate.set()
         await asyncio.gather(first_task, second_task)
@@ -338,4 +340,56 @@ async def test_start_reclaims_expired_delegate_without_restart() -> None:
         assert new is not None and new["state"] == "done"
         assert [r["payload"]["content"] for r in due] == ["new"]
     finally:
+        await db.dispose()
+
+
+async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    started_a = asyncio.Event()
+    release_a = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def run_a(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started_a.set()
+        try:
+            await release_a.wait()
+            return "a"
+        finally:
+            active -= 1
+
+    async def run_b(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            return "b"
+        finally:
+            active -= 1
+
+    first = Delegator(store, calls, run_a)
+    second = Delegator(store, calls, run_b)
+    try:
+        task_a = await first.start("c", "a")
+        assert task_a is not None
+        first_task = first._tasks["c"]
+        await started_a.wait()
+        assert await second.cancel("c") is True
+        task_b = await second.start("c", "b")
+        assert task_b is not None
+        await asyncio.gather(*list(second._tasks.values()))
+        await asyncio.sleep(0)
+        assert max_active == 1
+        row_a = await store.by_id(task_a)
+        row_b = await store.by_id(task_b)
+        assert row_a is not None and row_a["state"] == "cancelled"
+        assert row_b is not None and row_b["state"] == "done"
+    finally:
+        release_a.set()
+        await first_task
         await db.dispose()

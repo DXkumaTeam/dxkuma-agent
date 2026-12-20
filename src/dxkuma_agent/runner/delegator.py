@@ -23,6 +23,9 @@ from dxkuma_agent.storage.delegate import SqlDelegate
 
 Runner = Callable[[str, str], Awaitable[str]]
 
+DELEGATE_POLL_SECONDS = 0.05
+DELEGATE_CANCEL_WAIT_SECONDS = 5.0
+
 SUBAGENT_PROMPT = """你是后台深挖子智能体。只钻研任务并产出蒸馏结果，
 不带人设、不对用户说话。可用工具：Bash/Read/Write/Glob/Grep。结论用简洁中文给出，重要数据附出处。"""
 
@@ -177,19 +180,68 @@ class Delegator:
                 row = await self._db.latest_running(chat_id)
                 if row is None:
                     return False
-                return await self._db.finish(row["id"], state="cancelled", result=None)
-            if task_id:
-                await self._db.finish(task_id, state="cancelled", result=None)
+                if not await self._db.request_cancel(row["id"]):
+                    return False
+                return await self._wait_stopped(row["id"])
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
+            if task_id:
+                row = await self._db.by_id(task_id)
+                if row is not None and row["state"] == "running":
+                    await self._db.finish(
+                        task_id,
+                        state="cancelled",
+                        result=None,
+                        owner_id=self._instance_id,
+                    )
             return True
 
-    async def _keep_lease(self, task_id: str, lost: asyncio.Event) -> None:
+    async def _wait_stopped(self, task_id: str) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DELEGATE_CANCEL_WAIT_SECONDS
         while True:
-            await asyncio.sleep(max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3))
+            row = await self._db.by_id(task_id)
+            if row is None or row["state"] != "running":
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(DELEGATE_POLL_SECONDS, max(0.01, remaining)))
+
+    async def _keep_lease(self, task_id: str, lost: asyncio.Event) -> None:
+        renew_interval = max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3)
+        poll_interval = min(
+            max(0.01, DELEGATE_POLL_SECONDS),
+            renew_interval,
+        )
+        loop = asyncio.get_running_loop()
+        next_renew = loop.time() + renew_interval
+        while True:
+            await asyncio.sleep(poll_interval)
+            try:
+                row = await self._db.by_id(task_id)
+            except Exception:
+                lost.set()
+                return
+            if row is None:
+                lost.set()
+                return
+            owned = row.get("owner_id") == self._instance_id
+            if row.get("state") == "running":
+                if not owned or row.get("cancel_requested"):
+                    lost.set()
+                    return
+            else:
+                if row.get("state") == "interrupted" or not owned:
+                    lost.set()
+                return
+            now = loop.time()
+            if now < next_renew:
+                continue
+            next_renew = now + renew_interval
             lease_until = datetime.now(UTC) + timedelta(
                 seconds=delegate_store.DELEGATE_LEASE_SECONDS
             )
@@ -203,6 +255,16 @@ class Delegator:
             except Exception:
                 renewed = False
             if not renewed:
+                try:
+                    row = await self._db.by_id(task_id)
+                except Exception:
+                    row = None
+                if (
+                    row is not None
+                    and row.get("owner_id") == self._instance_id
+                    and row.get("state") in {"done", "failed", "cancelled"}
+                ):
+                    return
                 lost.set()
                 return
 
@@ -232,9 +294,31 @@ class Delegator:
                 with suppress(BaseException):
                     await inner
 
+    async def _admit(self, task_id: str) -> bool:
+        row = await self._db.by_id(task_id)
+        if (
+            row is None
+            or row.get("owner_id") != self._instance_id
+            or row.get("state") != "running"
+        ):
+            return False
+        if row.get("cancel_requested"):
+            await self._db.finish(
+                task_id,
+                state="cancelled",
+                result=None,
+                owner_id=self._instance_id,
+            )
+            return False
+        return True
+
     async def _work_inner(self, chat_id: str, task_id: str, prompt: str) -> None:
         try:
+            if not await self._admit(task_id):
+                return
             async with self._sem:
+                if not await self._admit(task_id):
+                    return
                 try:
                     result = await self._run(prompt, chat_id)
                 except Exception as exc:

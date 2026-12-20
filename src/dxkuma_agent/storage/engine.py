@@ -32,8 +32,13 @@ def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
 def _default_sql(col: Any) -> str | None:
     if col.server_default is not None:
         arg = getattr(col.server_default, "arg", col.server_default)
+        if isinstance(arg, bool):
+            return "1" if arg else "0"
         if isinstance(arg, str):
             return arg
+        value = getattr(arg, "value", None)
+        if isinstance(value, bool):
+            return "1" if value else "0"
         return str(arg)
     default = col.default
     if default is not None and getattr(default, "is_scalar", False):

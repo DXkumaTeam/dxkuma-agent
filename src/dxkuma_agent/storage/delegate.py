@@ -35,6 +35,7 @@ class SqlDelegate:
                     chat_id=chat_id,
                     prompt=prompt,
                     preemptible=preemptible,
+                    cancel_requested=False,
                     owner_id=owner_id,
                     lease_until=lease_until,
                 )
@@ -61,6 +62,23 @@ class SqlDelegate:
                     .where(t.c.lease_until.is_not(None))
                     .where(t.c.lease_until > at)
                     .values(lease_until=lease_until, updated_at=at)
+                ),
+            )
+        return bool(result.rowcount)
+
+    async def request_cancel(
+        self, task_id: str, *, now: datetime | None = None
+    ) -> bool:
+        """向仍持有执行权的旧实例发出取消请求；状态由旧实例停止后确认。"""
+        at = now or datetime.now(UTC)
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(t)
+                    .where(t.c.id == task_id)
+                    .where(t.c.state == "running")
+                    .values(cancel_requested=True, updated_at=at)
                 ),
             )
         return bool(result.rowcount)
@@ -110,7 +128,12 @@ class SqlDelegate:
                         .where(t.c.id == row["id"])
                         .where(t.c.state == "running")
                         .where(stale)
-                        .values(state="interrupted", result=None, updated_at=at)
+                        .values(
+                            state="interrupted",
+                            result=None,
+                            cancel_requested=False,
+                            updated_at=at,
+                        )
                     ),
                 )
                 if result.rowcount:
@@ -144,7 +167,14 @@ class SqlDelegate:
         async with self._db.session() as s:
             result_row = cast(
                 "CursorResult[Any]",
-                await s.execute(stmt.values(state=state, result=result, updated_at=at)),
+                await s.execute(
+                    stmt.values(
+                        state=state,
+                        result=result,
+                        cancel_requested=False,
+                        updated_at=at,
+                    )
+                ),
             )
         return bool(result_row.rowcount)
 
