@@ -563,6 +563,8 @@ class RoundService:
             return None
         self._prune_pending()
         completion = await self._job_outcomes.get(job_id)
+        if completion is None:
+            completion = await self._job_outcomes.journaled_pending(job_id)
         if completion is not None:
             self._pop_pending(job_id)
             return completion
@@ -1449,6 +1451,29 @@ class RoundService:
                             job_id=idempotency_scope,
                             reason=f"{type(exc).__name__}: {exc}"[:300],
                         )
+                    try:
+                        await self._job_outcomes.journal_pending(
+                            idempotency_scope,
+                            chat_id=rnd.chat_id,
+                            round_id=rnd.id,
+                            pending_outcome=pre_outcome.kind,
+                            payload=payload_to_json(tx.payload),
+                            senders=[
+                                [e.sender_id, e.sender_name] for e in batch.events
+                            ],
+                            profiles=profiles_to_json(tx.profiles),
+                        )
+                    except Exception as journal_exc:
+                        with suppress(Exception):
+                            await self._audit.write(
+                                "job_recovery_failed",
+                                chat_id=rnd.chat_id,
+                                job_id=idempotency_scope,
+                                reason=(
+                                    f"journal:{type(journal_exc).__name__}: "
+                                    f"{journal_exc}"
+                                )[:300],
+                            )
             try:
                 async with self._db.transaction() as s:
                     await tx.check_owner_in(s)

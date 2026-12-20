@@ -11,9 +11,11 @@ from sqlalchemy import ColumnElement, CursorResult, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.tables import audit as audit_t
 from dxkuma_agent.storage.tables import job_completion as jc_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
+JOURNAL_KIND = "job_pending_recovery"
 OwnerCheck = Callable[[AsyncSession], Awaitable[bool]]
 
 
@@ -173,6 +175,66 @@ class SqlJobOutcomes:
                 ),
             )
             return bool(result.rowcount)
+
+    async def journal_pending(
+        self,
+        job_id: str,
+        *,
+        chat_id: str,
+        round_id: str,
+        pending_outcome: str,
+        payload: dict[str, Any] | None = None,
+        senders: list[list[str]] | None = None,
+        profiles: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """job_completion 预写失败时的持久化审计转录回退。"""
+        body = {
+            "job_id": job_id,
+            "round_id": round_id,
+            "pending_outcome": pending_outcome,
+            "payload": payload,
+            "senders": senders,
+            "profiles": profiles,
+        }
+        async with self._db.session() as s:
+            await s.execute(
+                audit_t.insert().values(
+                    kind=JOURNAL_KIND,
+                    chat_id=chat_id,
+                    ts=datetime.now(UTC),
+                    payload=body,
+                )
+            )
+        return True
+
+    async def journaled_pending(self, job_id: str) -> JobCompletion | None:
+        async with self._db.session() as s:
+            row = (
+                (
+                    await s.execute(
+                        select(audit_t.c.chat_id, audit_t.c.payload)
+                        .where(audit_t.c.kind == JOURNAL_KIND)
+                        .where(audit_t.c.payload["job_id"].as_string() == job_id)
+                        .order_by(audit_t.c.id.desc())
+                        .limit(1)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        body = row["payload"] or {}
+        return JobCompletion(
+            job_id=job_id,
+            chat_id=row["chat_id"],
+            outcome="pending",
+            round_id=body.get("round_id"),
+            payload=body.get("payload"),
+            senders=body.get("senders"),
+            profiles=body.get("profiles"),
+            pending_outcome=body.get("pending_outcome"),
+        )
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:
