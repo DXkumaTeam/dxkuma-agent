@@ -1875,7 +1875,7 @@ async def test_callback_uncertain_reserve_is_not_resent() -> None:
             backoff_seconds=0,
         )
         assert sender.rounds == []
-        rows = await calls.due(now + timedelta(seconds=1))
+        rows = await calls.due(max(now, datetime.now(UTC)) + timedelta(seconds=1))
         assert len(rows) == 1
         assert rows[0]["attempts"] == 1
     finally:

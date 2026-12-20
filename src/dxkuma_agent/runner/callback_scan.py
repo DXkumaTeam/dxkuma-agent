@@ -85,7 +85,7 @@ async def scan(
             token=token,
             max_attempts=max_attempts,
             backoff_seconds=backoff_seconds,
-            now=now,
+            now=max(now, claim_cfg.utcnow()),
         )
         if max_attempts > 0 and attempts >= max_attempts:
             await audit.write(
