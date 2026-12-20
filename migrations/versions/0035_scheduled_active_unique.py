@@ -17,8 +17,20 @@ down_revision: str | None = "0034"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+INDEX_NAME = "uq_scheduled_active_chat_kind"
+
+
+def _index_exists() -> bool:
+    inspector = sa.inspect(op.get_bind())
+    return any(
+        index["name"] == INDEX_NAME for index in inspector.get_indexes("scheduled_job")
+    )
+
 
 def upgrade() -> None:
+    # 新库在 0001 用当前 metadata 建表时已带该索引；老库才需要补。
+    if _index_exists():
+        return
     bind = op.get_bind()
     rows = bind.execute(
         sa.text(
@@ -42,7 +54,7 @@ def upgrade() -> None:
         else:
             seen.add(key)
     op.create_index(
-        "uq_scheduled_active_chat_kind",
+        INDEX_NAME,
         "scheduled_job",
         ["kind", "chat_id"],
         unique=True,
@@ -52,4 +64,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("uq_scheduled_active_chat_kind", table_name="scheduled_job")
+    if _index_exists():
+        op.drop_index(INDEX_NAME, table_name="scheduled_job")
