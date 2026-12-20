@@ -666,6 +666,74 @@ async def test_callback_not_admitted_returns_deferred() -> None:
         await svc.close()
 
 
+async def test_cancelled_linger_old_executor_cannot_send() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    now = datetime.now(UTC)
+    sch = SqlSchedule(db)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+
+    class CancelThenSend:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            assert await sch.cancel(str(events[0].chat)) == 1
+            key = await tx.send("旧追问")
+            await tx.sent(key, "m1")
+            await tx.commit(
+                CommitPayload(
+                    sent=[
+                        SentEntry(
+                            message_id="m1",
+                            content="旧追问",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    svc, audit = service(
+        CancelThenSend(),
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 1.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            sends = (await s.execute(select(sent_t))).all()
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert sends == []
+        assert state == "cancelled"
+        assert any(
+            row["kind"] == "ingest_degraded" and "JobInvalidated" in str(row["reason"])
+            for row in audit.rows
+        )
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
 async def test_linger_tick_runs_periodic_round() -> None:
     from datetime import UTC, datetime, timedelta
 
