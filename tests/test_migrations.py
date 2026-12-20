@@ -101,6 +101,7 @@ def test_0035_resolves_duplicates_and_clears_old_claim_before_index() -> None:
         migration = _load("0035_scheduled_active_unique")
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
+            migration.upgrade()
 
         rows = conn.execute(
             sa.text(

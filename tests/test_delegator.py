@@ -279,15 +279,18 @@ async def test_cancel_request_wins_over_returning_runner(env, monkeypatch) -> No
 
     _, store, calls = env
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 10.0)
+    started = asyncio.Event()
     gate = asyncio.Event()
 
     async def run(prompt: str, chat_id: str) -> str:
+        started.set()
         await gate.wait()
         return "ok"
 
     d = Delegator(store, calls, run)
     task_id = await d.start("c", "a")
     assert task_id is not None
+    await started.wait()
     assert await store.request_cancel(task_id)
     gate.set()
     await drain(d)
