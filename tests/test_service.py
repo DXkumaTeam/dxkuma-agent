@@ -4508,6 +4508,37 @@ async def test_cleanup_handles_many_active_jobs_without_parameter_overflow() -> 
     assert job_count == 1000
 
 
+async def test_legacy_send_mixed_rounds_for_same_job_is_uncertain() -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-mixed-rounds"
+    first = idempotency_key(chat_id, job_id, 0)
+    second = idempotency_key(chat_id, job_id, 1)
+    await sent_log.reserve(first, round_id="round-1", chat_id=chat_id, content="已确认")
+    await sent_log.commit(first, "out-1")
+    await sent_log.reserve(
+        second, round_id="round-2", chat_id=chat_id, content="未确认"
+    )
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    try:
+        state = await svc._job_send_state(chat_id, job_id)
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "uncertain"
+    assert result is CallbackResult.FAILED
+    assert sender.rounds == []
+
+
 async def test_cleanup_removes_unrelated_legacy_sent_in_active_job_chat() -> None:
     from datetime import UTC, timedelta
 

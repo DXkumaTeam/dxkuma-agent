@@ -767,10 +767,6 @@ class RoundService:
                     round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) - 1
                 if not remaining:
                     break
-                if matched_rounds and not any(
-                    round_counts.get(round_id, 0) > 0 for round_id in matched_rounds
-                ):
-                    break
                 if index % chunk == chunk - 1:
                     # 历史兼容扫描可能很长，定期让出事件循环给心跳与其他作业。
                     await asyncio.sleep(0)
