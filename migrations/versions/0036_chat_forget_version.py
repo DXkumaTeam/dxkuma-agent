@@ -18,7 +18,14 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+def _table_exists() -> bool:
+    return "chat_forget" in sa.inspect(op.get_bind()).get_table_names()
+
+
 def upgrade() -> None:
+    # 新库在 0001 用当前 metadata 建表时已带该表；老库才需要补。
+    if _table_exists():
+        return
     op.create_table(
         "chat_forget",
         sa.Column("chat_id", sa.String(128), primary_key=True),
@@ -33,4 +40,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("chat_forget")
+    if _table_exists():
+        op.drop_table("chat_forget")
