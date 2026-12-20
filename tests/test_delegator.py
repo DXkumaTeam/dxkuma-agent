@@ -120,11 +120,15 @@ async def test_local_cancel_runner_catching_cancel_does_not_deadlock(env) -> Non
         return "unreachable"
 
     d = Delegator(store, calls, run)
+    cancelling = None
     try:
         task_id = await d.start("c", "a")
         assert task_id is not None
         await started.wait()
-        status = await asyncio.wait_for(d.cancel("c"), timeout=2.0)
+        cancelling = asyncio.create_task(d.cancel("c"))
+        done, _ = await asyncio.wait({cancelling}, timeout=0.5)
+        assert cancelling in done, "cancel deadlocked while holding chat lock"
+        status = cancelling.result()
         row = await store.by_id(task_id)
         due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
         assert status == "cancelled"
@@ -132,6 +136,9 @@ async def test_local_cancel_runner_catching_cancel_does_not_deadlock(env) -> Non
         assert row["result"] is None
         assert due == []
     finally:
+        if cancelling is not None and not cancelling.done():
+            cancelling.cancel()
+            await asyncio.gather(cancelling, return_exceptions=True)
         await drain(d)
 
 

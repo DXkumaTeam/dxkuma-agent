@@ -4256,7 +4256,7 @@ async def test_legacy_preprocessing_yields_across_concurrent_jobs(
     monkeypatch.setattr(service_mod, "LEGACY_INDEX_SEARCH_CAP", 1)
     sent_log = InMemorySentLog()
     chat_id = str(event().chat)
-    for i in range(3000):
+    for i in range(10000):
         key = idempotency_key(chat_id, f"other-{i}", 0)
         await sent_log.reserve(
             key, round_id=f"other-round-{i}", chat_id=chat_id, content="旧作业"
@@ -4282,7 +4282,7 @@ async def test_legacy_preprocessing_yields_across_concurrent_jobs(
         await task
         await svc.close()
     assert states == [None, None, None]
-    assert beats >= 3
+    assert beats >= 10
 
 
 async def test_legacy_memory_failed_with_confirmed_send_is_uncertain() -> None:
@@ -4608,13 +4608,14 @@ async def test_started_marker_prevents_replay_when_all_writes_fail(
 
     import dxkuma_agent.runner.service as service_mod
     from dxkuma_agent.runner.callback_scan import CallbackResult
-    from dxkuma_agent.storage.job_outcomes import (
-        JOB_STARTED_KIND,
-        JOURNAL_KIND,
-        SqlJobOutcomes,
-    )
+    from dxkuma_agent.storage import job_outcomes as outcomes_mod
+    from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND, SqlJobOutcomes
     from dxkuma_agent.storage.sent_log import SqlSentLog
     from dxkuma_agent.storage.tables import audit as audit_t
+
+    JOB_STARTED_KIND = getattr(
+        outcomes_mod, "JOB_STARTED_KIND", "job_execution_started"
+    )
 
     original_stage = SqlJobOutcomes.stage
     original_journal = SqlJobOutcomes.journal_pending
