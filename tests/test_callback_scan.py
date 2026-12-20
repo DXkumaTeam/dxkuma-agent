@@ -181,3 +181,107 @@ async def test_trim_keeps_at_most_keep_pending(db: Database) -> None:
             )
         ).scalar_one()
     assert cancelled == 2
+
+
+async def test_scan_renew_failure_stops_worker_and_continues(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from dxkuma_agent.storage import claims as claim_cfg
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    callbacks = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    await callbacks.add(
+        "onebot12:private:1", content="a", fire_at=now - timedelta(seconds=1)
+    )
+    await callbacks.add(
+        "onebot12:private:2", content="b", fire_at=now - timedelta(seconds=1)
+    )
+    monkeypatch.setattr(claim_cfg, "CLAIM_LEASE_SECONDS", 0.06)
+    cancelled: list[str] = []
+
+    async def broken_renew(*args, **kwargs) -> bool:
+        raise RuntimeError("renew failed")
+
+    callbacks.renew = broken_renew  # type: ignore[method-assign]
+
+    async def tick(_chat_key: object, content: str, _job_id: str) -> bool:
+        try:
+            await asyncio.sleep(0.09)
+        except asyncio.CancelledError:
+            cancelled.append(content)
+            raise
+        return True
+
+    try:
+        try:
+            await asyncio.wait_for(
+                scan(
+                    callbacks,
+                    tick,
+                    Audit(),
+                    now=now,
+                    is_busy=lambda _c: False,
+                    max_attempts=3,
+                    backoff_seconds=0,
+                ),
+                timeout=1.0,
+            )
+        except RuntimeError:
+            pass
+        assert sorted(cancelled) == ["a", "b"]
+        async with db.session() as s:
+            rows = (
+                await s.execute(
+                    select(cb_t.c.state, cb_t.c.attempts).order_by(cb_t.c.created_at)
+                )
+            ).all()
+        assert sorted((state, attempts) for state, attempts in rows) == [
+            ("pending", 1),
+            ("pending", 1),
+        ]
+    finally:
+        await db.dispose()
+
+
+async def test_scan_retry_backoff_uses_actual_failure_time() -> None:
+    from dxkuma_agent.storage import claims as claim_cfg
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    callbacks = SqlCallbacks(db)
+    actual = claim_cfg.utcnow()
+    stale_now = actual - timedelta(seconds=180)
+    await callbacks.add(
+        "onebot12:private:1",
+        content="x",
+        fire_at=stale_now - timedelta(seconds=1),
+    )
+
+    async def fail(_chat_key: object, _content: str, _job_id: str) -> bool:
+        return False
+
+    try:
+        await scan(
+            callbacks,
+            fail,
+            Audit(),
+            now=stale_now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=60,
+        )
+        assert await callbacks.due(actual) == []
+        async with db.session() as s:
+            row = (await s.execute(select(cb_t.c.attempts, cb_t.c.fire_at))).one()
+        assert row.attempts == 1
+        assert row.fire_at is not None
+        fire_at = row.fire_at
+        if fire_at.tzinfo is None:
+            fire_at = fire_at.replace(tzinfo=UTC)
+        assert fire_at > actual + timedelta(seconds=59)
+    finally:
+        await db.dispose()

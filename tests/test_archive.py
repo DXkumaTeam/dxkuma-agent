@@ -200,6 +200,65 @@ async def test_cleanup_removes_old_job_completion(db: Database) -> None:
     assert [r[0] for r in left] == ["new"]
 
 
+async def test_forget_removes_pending_scheduled_job() -> None:
+    from dxkuma_agent.storage.schedule import SqlSchedule
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    now = datetime.now(UTC)
+    await sch.schedule_linger(
+        "p:1", fire_at=now - timedelta(seconds=1), payload={"n": 1}
+    )
+    await sch.schedule_linger(
+        "p:2", fire_at=now - timedelta(seconds=1), payload={"n": 2}
+    )
+    try:
+        counts = await forget_chat(db, Vecs(), "p:1")
+        due = await sch.due(now)
+        assert counts.get("scheduled_job") == 1
+        assert [row["chat_id"] for row in due] == ["p:2"]
+    finally:
+        await db.dispose()
+
+
+async def test_cleanup_removes_terminal_scheduled_jobs() -> None:
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    async with db.session() as s:
+        for job_id, state, created in (
+            ("old-done", "done", old),
+            ("old-cancel", "cancelled", old),
+            ("old-pending", "pending", old),
+            ("new-done", "done", now),
+        ):
+            await s.execute(
+                job_t.insert().values(
+                    id=job_id,
+                    kind="linger",
+                    chat_id="p:1",
+                    fire_at=created,
+                    payload={},
+                    state=state,
+                    attempts=0,
+                    created_at=created,
+                    updated_at=created,
+                )
+            )
+    try:
+        removed = await cleanup(db, Vecs(), days=30)
+        async with db.session() as s:
+            left = (await s.execute(select(job_t.c.id))).all()
+        assert removed == 2
+        assert sorted(r[0] for r in left) == ["new-done", "old-pending"]
+    finally:
+        await db.dispose()
+
+
 async def test_cleanup_keeps_held_rows(db: Database) -> None:
     old = datetime.now(UTC) - timedelta(days=40)
     async with db.session() as s:

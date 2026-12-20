@@ -69,3 +69,91 @@ async def test_old_sqlite_file_upgrades_columns_and_delivered(tmp_path: Path) ->
         assert row["job_id"] is None
     finally:
         await db.dispose()
+
+
+async def test_sqlite_upgrade_repairs_unbackfilled_delivered(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "middle.db"
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    await db.create_all()
+    async with db.session() as s:
+        await s.execute(
+            sent_t.insert().values(
+                key="k1",
+                round_id="r1",
+                chat_id="c",
+                message_id="m1",
+                content="hi",
+                expects_reply=False,
+                recalled=False,
+                edit_count=0,
+                delivered=False,
+            )
+        )
+    await db.dispose()
+
+    for _ in range(2):
+        db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+        try:
+            await db.create_all()
+            async with db.session() as s:
+                row = (
+                    (await s.execute(sent_t.select().where(sent_t.c.key == "k1")))
+                    .mappings()
+                    .one()
+                )
+            assert row["delivered"] == 1
+        finally:
+            await db.dispose()
+
+
+async def test_sqlite_upgrade_clears_result_on_delegate_duplicates(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.tables import delegate_task as delegate_t
+
+    path = tmp_path / "delegate-dup.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE delegate_task (
+            id VARCHAR(32) PRIMARY KEY,
+            chat_id VARCHAR(128) NOT NULL,
+            prompt TEXT NOT NULL,
+            state VARCHAR(16) NOT NULL DEFAULT 'running',
+            preemptible BOOLEAN NOT NULL DEFAULT 0,
+            result TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO delegate_task(
+            id, chat_id, prompt, state, result, created_at, updated_at
+        )
+        VALUES ('old', 'c', 'a', 'running', 'stale', '2026-01-01 00:00:00',
+                '2026-01-01 00:00:00');
+        INSERT INTO delegate_task(
+            id, chat_id, prompt, state, result, created_at, updated_at
+        )
+        VALUES ('new', 'c', 'b', 'running', NULL, '2026-01-02 00:00:00',
+                '2026-01-02 00:00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            row = (
+                (await s.execute(select(delegate_t).where(delegate_t.c.id == "old")))
+                .mappings()
+                .one()
+            )
+        assert row["state"] == "interrupted"
+        assert row["result"] is None
+    finally:
+        await db.dispose()

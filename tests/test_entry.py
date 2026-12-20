@@ -565,6 +565,34 @@ async def test_unaddressed_group_message_offers_slow_interrupt(monkeypatch) -> N
     assert got and got[0].text == "今天好热"
 
 
+async def test_unaddressed_group_message_cancels_linger(monkeypatch) -> None:
+    got = []
+    cancelled: list[str] = []
+
+    class Sched:
+        async def cancel(self, chat_id: str) -> int:
+            cancelled.append(chat_id)
+            return 1
+
+    class Service:
+        sent_log = None
+        presence = None
+
+        async def slow_interrupt(self, inbound) -> bool:
+            got.append(inbound)
+            return True
+
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._service", Service())
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._schedule", Sched())
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._ambient", None)
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._learner", None)
+    raw = event()
+    raw["message_id"] = "m-unaddressed-linger"
+    raw["message"] = [{"type": "text", "data": {"text": "今天好热"}}]
+    await _on_message(FakeBot(), FakeEvent(raw))
+    assert got and cancelled == [str(got[0].chat)]
+
+
 async def test_revoke_latest_message(monkeypatch) -> None:
     from datetime import UTC, datetime
 

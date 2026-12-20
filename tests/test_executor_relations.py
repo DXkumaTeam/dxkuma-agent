@@ -245,6 +245,134 @@ async def test_platform_side_effects_require_owner(
     assert sender.liked == []
 
 
+async def test_registration_tools_require_owner(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.transaction import JobInvalidated
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    store = SqlDelegate(db)
+    gate = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        await gate.wait()
+        return "ok"
+
+    delegator = Delegator(store, calls, run)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+        delegator=delegator,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner() -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit(), owner_check=check_owner)
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    owner_ok[0] = False
+
+    async def invoke(name: str, args: dict[str, Any]) -> None:
+        try:
+            await captured["tools"][name].handler(args)
+        except JobInvalidated:
+            pass
+
+    try:
+        await invoke("register_callback", {"delay_seconds": 1, "content": "new"})
+        await invoke("delegate_task", {"prompt": "new"})
+        async with db.session() as s:
+            callbacks = (await s.execute(select(cb_t))).all()
+        running = await store.running()
+        busy = delegator.busy(str(CHAT))
+        assert callbacks == []
+        assert running == []
+        assert not busy
+    finally:
+        gate.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+
+
+async def test_cancel_tools_require_owner(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.transaction import JobInvalidated
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    store = SqlDelegate(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    delegator = Delegator(store, calls, run)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+        delegator=delegator,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner() -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit(), owner_check=check_owner)
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    cb_id = await calls.add(
+        str(CHAT), content="keep", fire_at=datetime.now(UTC) + timedelta(hours=1)
+    )
+    task_id = await store.create(
+        str(CHAT),
+        "old",
+        owner_id="other",
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    owner_ok[0] = False
+
+    async def invoke(name: str, args: dict[str, Any]) -> None:
+        try:
+            await captured["tools"][name].handler(args)
+        except JobInvalidated:
+            pass
+
+    await invoke("cancel_callback", {"callback_id": cb_id})
+    await invoke("cancel_delegate_task", {})
+    async with db.session() as s:
+        state = (
+            await s.execute(select(cb_t.c.state).where(cb_t.c.id == cb_id))
+        ).scalar_one()
+    row = await store.by_id(task_id)
+    assert state == "pending"
+    assert row is not None and row["state"] == "running"
+
+
 async def test_speech_display_strip_formats_reply(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2184,3 +2184,497 @@ async def test_slow_interrupt_file_send_without_message_id_counts() -> None:
         assert len(archive_rows) == 1
     finally:
         await db.dispose()
+
+
+async def test_callback_owner_lost_before_commit_skips_memory() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    cb_id = await calls.add(
+        str(chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+
+    async def keep_renewing(*args, **kwargs) -> bool:
+        return True
+
+    calls.renew = keep_renewing  # type: ignore[method-assign]
+
+    class SilentAfterTakeover:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            async with db.session() as s:
+                await s.execute(
+                    cb_t.update()
+                    .where(cb_t.c.id == cb_id)
+                    .values(claimed_at=now - timedelta(seconds=1000))
+                )
+            takeover = await calls.claim(cb_id, now=now + timedelta(seconds=1))
+            assert takeover is not None
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=now,
+                        )
+                    ]
+                )
+            )
+
+    svc, audit = service(SilentAfterTakeover(), db=db)
+    try:
+        await scan(
+            calls,
+            svc.callback_tick,
+            audit,
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=0,
+        )
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        completion = await SqlJobOutcomes(db).get(cb_id)
+        assert events == 0
+        assert completion is None
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_sent_without_completion_does_not_confirm_internal_recovery(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    original_write = service_mod.write_commit
+    fail_write = [True]
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if fail_write[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    original_record = SqlJobOutcomes.record
+    fail_record = [True]
+
+    async def flaky_record(self, *args, **kwargs) -> None:
+        if fail_record[0]:
+            raise RuntimeError("db down")
+        await original_record(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc.callback_tick(chat, "结果", job_id="job-both-fail")
+        second = await svc.callback_tick(chat, "结果", job_id="job-both-fail")
+        assert first is CallbackResult.FAILED
+        assert second is CallbackResult.FAILED
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        assert events == 0
+        assert sends == 1
+        fail_write[0] = False
+        fail_record[0] = False
+        third = await svc.callback_tick(chat, "结果", job_id="job-both-fail")
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        completion = await SqlJobOutcomes(db).get("job-both-fail")
+        assert third is CallbackResult.DELIVERED
+        assert events == 1
+        assert sends == 1
+        assert completion is not None and completion.outcome == "sent"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_memory_recovery_restores_profile_enum(monkeypatch) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.memory.commit import Sensitivity
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+
+    class ProfileThenCommit:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            tx.queue_profile(
+                user_id="u1",
+                key="food",
+                value="apple",
+                chat_id=round.chat_id,
+                round_id=round.id,
+                sensitivity=Sensitivity.NORMAL,
+                category=None,
+            )
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    svc, _ = service(ProfileThenCommit(), db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc.callback_tick(chat, "结果", job_id="job-profile")
+        second = await svc.callback_tick(chat, "结果", job_id="job-profile")
+        assert first is CallbackResult.FAILED
+        assert second is CallbackResult.DELIVERED
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            rows = (
+                await s.execute(
+                    select(fact_t.c.key, fact_t.c.value, fact_t.c.sensitivity).where(
+                        fact_t.c.key == "food"
+                    )
+                )
+            ).all()
+        assert events == 1
+        assert [tuple(row) for row in rows] == [("food", "apple", "normal")]
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_memory_recovery_keeps_interrupted_outcome(monkeypatch) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+
+    class CommitThenRaise:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+            raise RuntimeError("sdk died")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    svc, _ = service(CommitThenRaise(), db=db, sent_log=SqlSentLog(db))
+    restarted = None
+    try:
+        first = await svc.callback_tick(chat, "结果", job_id="job-interrupted-mem")
+        restarted, _ = service(CommitThenRaise(), db=db, sent_log=SqlSentLog(db))
+        second = await restarted.callback_tick(
+            chat, "结果", job_id="job-interrupted-mem"
+        )
+        completion = await SqlJobOutcomes(db).get("job-interrupted-mem")
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        assert first is CallbackResult.FAILED
+        assert second is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "interrupted"
+        assert events == 1
+    finally:
+        if restarted is not None:
+            await restarted.close()
+        await svc.close()
+        await db.dispose()
+
+
+async def test_sdk_wall_clock_degrade_is_not_silent() -> None:
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class CommitThenDegrade:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+            await tx.degrade("wall_clock")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, _ = service(CommitThenDegrade(), db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(event().chat, "结果", job_id="job-wall")
+        completion = await SqlJobOutcomes(db).get("job-wall")
+        assert result is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "interrupted"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_linger_memory_failure_stays_due_for_recovery(monkeypatch) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    sender = JobSender()
+    svc, _ = service(
+        sender,
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 1.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert state == "pending"
+        assert len(sender.rounds) == 1
+        due = await sch.due(now)
+        assert len(due) == 1
+        await svc.linger_tick(dict(due[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+            events = len((await s.execute(select(event_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        completion = await SqlJobOutcomes(db).get(job_id)
+        assert state == "done"
+        assert len(sender.rounds) == 1
+        assert events == 1
+        assert sends == 1
+        assert completion is not None and completion.outcome == "sent"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_unlock_failure_keeps_completion_fact(monkeypatch) -> None:
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    presence = SqlPresence(db)
+
+    async def boom(*args, **kwargs) -> None:
+        raise RuntimeError("presence down")
+
+    monkeypatch.setattr(presence, "bump_unlock", boom)
+    chat = event().chat
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db), presence=presence)
+    try:
+        first = await svc.callback_tick(chat, "结果", job_id="job-unlock")
+        completion = await SqlJobOutcomes(db).get("job-unlock")
+        second = await svc.callback_tick(chat, "结果", job_id="job-unlock")
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        assert first is CallbackResult.DELIVERED
+        assert completion is not None and completion.outcome != "memory_failed"
+        assert second is CallbackResult.DELIVERED
+        assert events == 1
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_legacy_sent_above_send_budget_is_not_resent() -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-high-index"
+    key = idempotency_key(chat_id, job_id, 4)
+    await sent_log.reserve(key, round_id="old-round", chat_id=chat_id, content="结果")
+    await sent_log.commit(key, "old-out")
+    svc, _ = service(sender, db=db, sent_log=sent_log, max_sends=4)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        async with db.session() as s:
+            sends = len((await s.execute(select(sent_t))).all())
+        assert result is CallbackResult.DELIVERED
+        assert sender.rounds == []
+        assert sends == 1
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_replaced_linger_does_not_cancel_newer_schedule() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    newer: list[str] = []
+
+    class ReplaceDuringRun:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            key = await tx.send("hey")
+            await tx.sent(key, "m1")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=now,
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="m1",
+                            content="hey",
+                            chat_id=round.chat_id,
+                            sent_at=now,
+                        )
+                    ],
+                )
+            )
+            newer.append(
+                await sch.schedule_linger(
+                    str(chat),
+                    fire_at=now + timedelta(hours=1),
+                    payload={
+                        "platform": chat.platform,
+                        "scope": chat.scope.value,
+                        "native_id": chat.native_id,
+                        "actor": "u1",
+                    },
+                )
+            )
+
+    svc, _ = service(
+        ReplaceDuringRun(),
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 0.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == newer[0]))
+            ).scalar_one()
+            old_state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+        assert old_state == "cancelled"
+        assert state == "pending"
+    finally:
+        await svc.close()
+        await db.dispose()

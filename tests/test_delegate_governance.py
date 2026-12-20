@@ -228,3 +228,114 @@ async def test_scan_retries_then_marks_dead() -> None:
     assert [r["kind"] for r in audit.rows] == ["callback_dead"]
     assert audit.rows[0]["attempts"] == 2
     await db.dispose()
+
+
+async def test_cross_instance_cancel_prevents_old_callback() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    gate = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        await gate.wait()
+        return f"done:{prompt}"
+
+    first = Delegator(store, calls, run)
+    second = Delegator(store, calls, run)
+    try:
+        task_a = await first.start("c", "task-a")
+        assert task_a is not None
+        assert await second.cancel("c") is True
+        task_b = await second.start("c", "task-b")
+        assert task_b is not None and task_b != task_a
+        first_task = first._tasks["c"]
+        second_task = second._tasks["c"]
+        gate.set()
+        await asyncio.gather(first_task, second_task)
+        await asyncio.sleep(0)
+        row_a = await store.by_id(task_a)
+        row_b = await store.by_id(task_b)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert row_a is not None and row_a["state"] == "cancelled"
+        assert row_b is not None and row_b["state"] == "done"
+        assert [r["payload"]["content"] for r in due] == ["done:task-b"]
+    finally:
+        gate.set()
+        await db.dispose()
+
+
+async def test_expired_delegate_does_not_callback_after_recovery() -> None:
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.tables import delegate_task as t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    gate = asyncio.Event()
+
+    async def run_old(prompt: str, chat_id: str) -> str:
+        await gate.wait()
+        return "old"
+
+    async def run_new(prompt: str, chat_id: str) -> str:
+        return "new"
+
+    first = Delegator(store, calls, run_old)
+    try:
+        task_a = await first.start("c", "old")
+        assert task_a is not None
+        first_task = first._tasks["c"]
+        async with db.session() as s:
+            await s.execute(
+                update(t)
+                .where(t.c.id == task_a)
+                .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
+            )
+        assert await recover_delegates(db, MemoryAudit()) == 1
+        second = Delegator(store, calls, run_new)
+        task_b = await second.start("c", "new")
+        assert task_b is not None
+        second_task = second._tasks["c"]
+        gate.set()
+        await asyncio.gather(first_task, second_task)
+        await asyncio.sleep(0)
+        row_a = await store.by_id(task_a)
+        row_b = await store.by_id(task_b)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert row_a is not None and row_a["state"] == "interrupted"
+        assert row_b is not None and row_b["state"] == "done"
+        assert [r["payload"]["content"] for r in due] == ["new"]
+    finally:
+        gate.set()
+        await db.dispose()
+
+
+async def test_start_reclaims_expired_delegate_without_restart() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    old_id = await store.create(
+        "c",
+        "old",
+        owner_id="dead",
+        lease_until=datetime.now(UTC) - timedelta(seconds=1),
+    )
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "new"
+
+    delegator = Delegator(store, calls, run)
+    try:
+        new_id = await delegator.start("c", "new")
+        assert new_id is not None and new_id != old_id
+        await asyncio.gather(*list(delegator._tasks.values()))
+        await asyncio.sleep(0)
+        old = await store.by_id(old_id)
+        new = await store.by_id(new_id)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert old is not None and old["state"] == "interrupted"
+        assert new is not None and new["state"] == "done"
+        assert [r["payload"]["content"] for r in due] == ["new"]
+    finally:
+        await db.dispose()
