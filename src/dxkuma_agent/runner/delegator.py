@@ -115,6 +115,7 @@ class Delegator:
         async with self._lock(chat_id):
             if self.busy(chat_id):
                 return None
+            await self._db.reclaim_stale(chat_id)
             if self._cost is not None and await self._cost.over("delegate", self._cap):
                 if self._audit is not None:
                     await self._audit.write("delegate_over_budget", chat_id=chat_id)
@@ -145,7 +146,12 @@ class Delegator:
                 state = (
                     "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
                 )
-                await self._db.finish(task_id, state=state, result=None)
+                await self._db.finish(
+                    task_id,
+                    state=state,
+                    result=None,
+                    owner_id=self._instance_id,
+                )
                 raise
             self._tasks[chat_id] = task
             self._ids[chat_id] = task_id
@@ -171,37 +177,60 @@ class Delegator:
                 row = await self._db.latest_running(chat_id)
                 if row is None:
                     return False
-                await self._db.finish(row["id"], state="cancelled", result=None)
-                return True
+                return await self._db.finish(row["id"], state="cancelled", result=None)
+            if task_id:
+                await self._db.finish(task_id, state="cancelled", result=None)
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-            # 完成临界段先拿到锁时回调已写入；未被调度就取消的任务由这里补写。
-            if task.cancelled() and task_id:
-                await self._db.finish(task_id, state="cancelled", result=None)
             return True
 
-    async def _keep_lease(self, task_id: str) -> None:
+    async def _keep_lease(self, task_id: str, lost: asyncio.Event) -> None:
         while True:
             await asyncio.sleep(max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3))
             lease_until = datetime.now(UTC) + timedelta(
                 seconds=delegate_store.DELEGATE_LEASE_SECONDS
             )
-            if not await self._db.renew(
-                task_id, self._instance_id, lease_until=lease_until
-            ):
+            try:
+                async with asyncio.timeout(
+                    max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 2)
+                ):
+                    renewed = await self._db.renew(
+                        task_id, self._instance_id, lease_until=lease_until
+                    )
+            except Exception:
+                renewed = False
+            if not renewed:
+                lost.set()
                 return
 
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
-        heartbeat = asyncio.create_task(self._keep_lease(task_id))
+        lost = asyncio.Event()
+        heartbeat = asyncio.create_task(self._keep_lease(task_id, lost))
+        inner = asyncio.create_task(self._work_inner(chat_id, task_id, prompt))
+        lost_wait = asyncio.create_task(lost.wait())
         try:
-            await self._work_inner(chat_id, task_id, prompt)
+            await asyncio.wait({inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
+            if lost.is_set():
+                if not inner.done():
+                    inner.cancel()
+                with suppress(BaseException):
+                    await inner
+            else:
+                await inner
         finally:
+            lost_wait.cancel()
+            with suppress(asyncio.CancelledError):
+                await lost_wait
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat
+            if not inner.done():
+                inner.cancel()
+                with suppress(BaseException):
+                    await inner
 
     async def _work_inner(self, chat_id: str, task_id: str, prompt: str) -> None:
         try:
@@ -210,10 +239,18 @@ class Delegator:
                     result = await self._run(prompt, chat_id)
                 except Exception as exc:
                     async with self._lock(chat_id):
-                        await self._db.finish(task_id, state="failed", result=None)
-                        await self._callbacks.add(
-                            chat_id, content=f"（深挖失败：{type(exc).__name__}）"
+                        changed = await self._db.finish(
+                            task_id,
+                            state="failed",
+                            result=None,
+                            owner_id=self._instance_id,
+                            require_lease=True,
                         )
+                        if changed:
+                            await self._callbacks.add(
+                                chat_id,
+                                content=f"（深挖失败：{type(exc).__name__}）",
+                            )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
                 if self._cost is not None and getattr(result, "tokens", 0):
@@ -224,8 +261,20 @@ class Delegator:
                         chat_id=chat_id,
                     )
                 async with self._lock(chat_id):
-                    await self._db.finish(task_id, state="done", result=text)
-                    await self._callbacks.add(chat_id, content=text)
+                    changed = await self._db.finish(
+                        task_id,
+                        state="done",
+                        result=text,
+                        owner_id=self._instance_id,
+                        require_lease=True,
+                    )
+                    if changed:
+                        await self._callbacks.add(chat_id, content=text)
         except asyncio.CancelledError:
-            await self._db.finish(task_id, state="cancelled", result=None)
+            await self._db.finish(
+                task_id,
+                state="cancelled",
+                result=None,
+                owner_id=self._instance_id,
+            )
             raise

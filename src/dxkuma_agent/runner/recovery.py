@@ -33,10 +33,20 @@ async def recover_delegates(
 ) -> int:
     """只接管租约已失效的 running 委托，不打断其他实例上的有效执行。"""
     store = SqlDelegate(db)
-    rows = await store.stale_running(now or datetime.now(UTC))
+    at = now or datetime.now(UTC)
+    rows = await store.stale_running(at)
+    recovered = 0
     for row in rows:
-        await store.finish(row["id"], state="interrupted", result=None)
+        if not await store.finish(
+            row["id"],
+            state="interrupted",
+            result=None,
+            require_stale=True,
+            now=at,
+        ):
+            continue
+        recovered += 1
         await audit.write(
             "delegate_recovered", task_id=row["id"], chat_id=row["chat_id"]
         )
-    return len(rows)
+    return recovered

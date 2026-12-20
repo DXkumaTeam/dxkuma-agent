@@ -42,8 +42,14 @@ class SqlDelegate:
         return task_id
 
     async def renew(
-        self, task_id: str, owner_id: str, *, lease_until: datetime
+        self,
+        task_id: str,
+        owner_id: str,
+        *,
+        lease_until: datetime,
+        now: datetime | None = None,
     ) -> bool:
+        at = now or datetime.now(UTC)
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
@@ -52,7 +58,9 @@ class SqlDelegate:
                     .where(t.c.id == task_id)
                     .where(t.c.state == "running")
                     .where(t.c.owner_id == owner_id)
-                    .values(lease_until=lease_until, updated_at=datetime.now(UTC))
+                    .where(t.c.lease_until.is_not(None))
+                    .where(t.c.lease_until > at)
+                    .values(lease_until=lease_until, updated_at=at)
                 ),
             )
         return bool(result.rowcount)
@@ -79,13 +87,66 @@ class SqlDelegate:
             )
         return [dict(row) for row in rows]
 
-    async def finish(self, task_id: str, *, state: str, result: str | None) -> None:
+    async def reclaim_stale(
+        self, chat_id: str | None = None, *, now: datetime | None = None
+    ) -> list[dict]:
+        """把租约已失效的 running 行原子收敛为 interrupted。"""
+        at = now or datetime.now(UTC)
+        stale = or_(
+            t.c.lease_until.is_(None),
+            and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
+        )
+        query = select(t).where(t.c.state == "running").where(stale)
+        if chat_id is not None:
+            query = query.where(t.c.chat_id == chat_id)
+        reclaimed: list[dict] = []
         async with self._db.session() as s:
-            await s.execute(
-                t.update()
-                .where(t.c.id == task_id)
-                .values(state=state, result=result, updated_at=datetime.now(UTC))
+            rows = (await s.execute(query)).mappings().all()
+            for row in rows:
+                result = cast(
+                    "CursorResult[Any]",
+                    await s.execute(
+                        update(t)
+                        .where(t.c.id == row["id"])
+                        .where(t.c.state == "running")
+                        .where(stale)
+                        .values(state="interrupted", result=None, updated_at=at)
+                    ),
+                )
+                if result.rowcount:
+                    reclaimed.append(dict(row))
+        return reclaimed
+
+    async def finish(
+        self,
+        task_id: str,
+        *,
+        state: str,
+        result: str | None,
+        owner_id: str | None = None,
+        require_lease: bool = False,
+        require_stale: bool = False,
+        now: datetime | None = None,
+    ) -> bool:
+        at = now or datetime.now(UTC)
+        stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
+        if owner_id is not None:
+            stmt = stmt.where(t.c.owner_id == owner_id)
+        if require_lease:
+            stmt = stmt.where(t.c.lease_until.is_not(None)).where(t.c.lease_until > at)
+        if require_stale:
+            stmt = stmt.where(
+                or_(
+                    t.c.lease_until.is_(None),
+                    and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
+                )
             )
+        async with self._db.session() as s:
+            result_row = cast(
+                "CursorResult[Any]",
+                await s.execute(stmt.values(state=state, result=result, updated_at=at)),
+            )
+        return bool(result_row.rowcount)
 
     async def by_id(self, task_id: str) -> dict | None:
         async with self._db.session() as s:
