@@ -1337,6 +1337,31 @@ class RoundService:
         recorded_completion = False
         ownership_lost = False
         if persist_required and tx.payload:
+            staged_pending = False
+            if (
+                completion_needed
+                and idempotency_scope is not None
+                and self._job_outcomes is not None
+                and (owner_guard is None or await owner_guard.check())
+            ):
+                try:
+                    staged_pending = await self._job_outcomes.stage(
+                        idempotency_scope,
+                        chat_id=rnd.chat_id,
+                        round_id=rnd.id,
+                        pending_outcome=pre_outcome.kind,
+                        payload=payload_to_json(tx.payload),
+                        senders=[[e.sender_id, e.sender_name] for e in batch.events],
+                        profiles=profiles_to_json(tx.profiles),
+                    )
+                except Exception as exc:
+                    with suppress(Exception):
+                        await self._audit.write(
+                            "job_recovery_failed",
+                            chat_id=rnd.chat_id,
+                            job_id=idempotency_scope,
+                            reason=f"{type(exc).__name__}: {exc}"[:300],
+                        )
             try:
                 async with self._db.transaction() as s:
                     await tx.check_owner_in(s)
@@ -1370,6 +1395,15 @@ class RoundService:
                 written = True
             except JobInvalidated:
                 ownership_lost = True
+                if (
+                    staged_pending
+                    and idempotency_scope is not None
+                    and self._job_outcomes is not None
+                ):
+                    with suppress(Exception):
+                        await self._job_outcomes.discard_pending(
+                            idempotency_scope, round_id=rnd.id
+                        )
                 with suppress(Exception):
                     await tx.degrade("owner_lost")
             except Exception as exc:

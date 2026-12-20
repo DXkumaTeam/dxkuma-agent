@@ -2798,3 +2798,155 @@ async def test_stale_compensation_does_not_overwrite_newer_completion(
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_rebuilt_service_recovers_double_write_failure(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    faults = [True]
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+
+    class CountingCommitter(Committer):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, *args, **kwargs) -> None:
+            self.calls += 1
+            await super().execute(*args, **kwargs)
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 't09.db').as_posix()}"
+    db1 = Database(dsn)
+    await db1.create_all()
+    first_exec = CountingCommitter()
+    svc1, _ = service(first_exec, db=db1, sent_log=SqlSentLog(db1))
+    chat = event().chat
+    try:
+        first = await svc1.callback_tick(chat, "结果", job_id="job-t09")
+        assert first is CallbackResult.FAILED
+    finally:
+        await svc1.close()
+        await db1.dispose()
+
+    db2 = Database(dsn)
+    await db2.create_all()
+    second_exec = CountingCommitter()
+    svc2, _ = service(second_exec, db=db2, sent_log=SqlSentLog(db2))
+    try:
+        still_failing = await svc2.callback_tick(chat, "结果", job_id="job-t09")
+        assert still_failing is CallbackResult.FAILED
+        assert second_exec.calls == 0
+        faults[0] = False
+        recovered = await svc2.callback_tick(chat, "结果", job_id="job-t09")
+        async with db2.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        completion = await SqlJobOutcomes(db2).get("job-t09")
+        assert recovered is CallbackResult.DELIVERED
+        assert second_exec.calls == 0
+        assert events == 1
+        assert sends == 1
+        assert completion is not None and completion.outcome == "sent"
+    finally:
+        await svc2.close()
+        await db2.dispose()
+
+
+async def test_silent_double_write_failure_does_not_rerun_executor(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    faults = [True]
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+
+    class CountingSilent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="silent",
+                            occurred_at=datetime.now(),
+                        )
+                    ]
+                )
+            )
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 't10.db').as_posix()}"
+    db1 = Database(dsn)
+    await db1.create_all()
+    exec1 = CountingSilent()
+    svc1, _ = service(exec1, db=db1, sent_log=SqlSentLog(db1))
+    chat = event().chat
+    try:
+        first = await svc1.callback_tick(chat, "结果", job_id="job-t10")
+        second = await svc1.callback_tick(chat, "结果", job_id="job-t10")
+        assert first is CallbackResult.FAILED
+        assert second is CallbackResult.FAILED
+        assert exec1.calls == 1
+    finally:
+        await svc1.close()
+        await db1.dispose()
+
+    db2 = Database(dsn)
+    await db2.create_all()
+    exec2 = CountingSilent()
+    svc2, _ = service(exec2, db=db2, sent_log=SqlSentLog(db2))
+    try:
+        third = await svc2.callback_tick(chat, "结果", job_id="job-t10")
+        assert third is CallbackResult.FAILED
+        assert exec2.calls == 0
+        faults[0] = False
+        recovered = await svc2.callback_tick(chat, "结果", job_id="job-t10")
+        async with db2.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+        completion = await SqlJobOutcomes(db2).get("job-t10")
+        assert recovered is CallbackResult.DELIVERED
+        assert exec1.calls == 1 and exec2.calls == 0
+        assert events == 1
+        assert completion is not None and completion.outcome == "silent"
+    finally:
+        await svc2.close()
+        await db2.dispose()

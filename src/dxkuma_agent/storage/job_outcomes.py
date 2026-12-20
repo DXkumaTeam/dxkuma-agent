@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
@@ -93,6 +93,70 @@ class SqlJobOutcomes:
                 profiles=profiles,
                 pending_outcome=pending_outcome,
             )
+
+    async def stage(
+        self,
+        job_id: str,
+        *,
+        chat_id: str,
+        round_id: str,
+        pending_outcome: str,
+        payload: dict[str, Any] | None = None,
+        senders: list[list[str]] | None = None,
+        profiles: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """在主事务之前持久化待恢复来源，供跨实例恢复载荷与最终结果。"""
+        async with self._db.session() as s:
+            existing = (
+                (
+                    await s.execute(
+                        select(jc_t.c.outcome, jc_t.c.round_id).where(
+                            jc_t.c.job_id == job_id
+                        )
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            values = {
+                "chat_id": chat_id,
+                "outcome": "pending",
+                "round_id": round_id,
+                "payload": payload,
+                "senders": senders,
+                "profiles": profiles,
+                "pending_outcome": pending_outcome,
+            }
+            if existing is None:
+                await s.execute(jc_t.insert().values(job_id=job_id, **values))
+                return True
+            old_outcome = existing["outcome"]
+            if old_outcome not in RECOVERABLE_OUTCOMES:
+                return False
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(jc_t)
+                    .where(jc_t.c.job_id == job_id)
+                    .where(jc_t.c.outcome == old_outcome)
+                    .where(self._round_matches(existing["round_id"]))
+                    .values(**values, updated_at=datetime.now(UTC))
+                ),
+            )
+            return bool(result.rowcount)
+
+    async def discard_pending(self, job_id: str, *, round_id: str) -> bool:
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(jc_t)
+                    .where(jc_t.c.job_id == job_id)
+                    .where(jc_t.c.outcome == "pending")
+                    .where(self._round_matches(round_id))
+                ),
+            )
+            return bool(result.rowcount)
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:
