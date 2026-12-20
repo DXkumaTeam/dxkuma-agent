@@ -28,10 +28,12 @@ async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) ->
     return len(rows)
 
 
-async def recover_delegates(db: Database, audit: AuditSink) -> int:
-    """重启后已无 asyncio 句柄的委托一律标 interrupted。"""
+async def recover_delegates(
+    db: Database, audit: AuditSink, *, now: datetime | None = None
+) -> int:
+    """只接管租约已失效的 running 委托，不打断其他实例上的有效执行。"""
     store = SqlDelegate(db)
-    rows = await store.running()
+    rows = await store.stale_running(now or datetime.now(UTC))
     for row in rows:
         await store.finish(row["id"], state="interrupted", result=None)
         await audit.write(

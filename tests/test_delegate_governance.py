@@ -67,6 +67,35 @@ async def test_recover_delegates_marks_interrupted() -> None:
     await db.dispose()
 
 
+async def test_recover_delegates_keeps_active_lease() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        await release.wait()
+        return "ok"
+
+    first = Delegator(store, calls, run)
+    second = Delegator(store, calls, run)
+    task_id = await first.start("c", "a")
+    assert task_id is not None
+    try:
+        await started.wait()
+        assert await recover_delegates(db, MemoryAudit()) == 0
+        row = await store.by_id(task_id)
+        assert row is not None and row["state"] == "running"
+        assert await second.start("c", "b") is None
+        assert first.busy("c")
+        assert not second.busy("c")
+    finally:
+        release.set()
+        await first._tasks["c"]
+        await db.dispose()
+
+
 async def test_callback_retry_backs_off_then_dies() -> None:
     db = Database("sqlite+aiosqlite://")
     await db.create_all()

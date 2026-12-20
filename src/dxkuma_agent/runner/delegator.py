@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
@@ -14,6 +17,7 @@ from dxkuma_agent.ops.audit import AuditSink
 from dxkuma_agent.runner.sdk_opts import BASE_EXTRA_ARGS
 from dxkuma_agent.runner.sdk_text import collect_text
 from dxkuma_agent.runner.workspace import ensure as ensure_workspace
+from dxkuma_agent.storage import delegate as delegate_store
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
 
@@ -84,6 +88,7 @@ class Delegator:
         self._cap = cap
         self._audit = audit
         self._locks: dict[str, asyncio.Lock] = {}
+        self._instance_id = uuid.uuid4().hex
 
     def _lock(self, chat_id: str) -> asyncio.Lock:
         return self._locks.setdefault(chat_id, asyncio.Lock())
@@ -116,7 +121,12 @@ class Delegator:
                 return "over_budget"
             try:
                 task_id = await self._db.create(
-                    chat_id, prompt, preemptible=preemptible
+                    chat_id,
+                    prompt,
+                    preemptible=preemptible,
+                    owner_id=self._instance_id,
+                    lease_until=datetime.now(UTC)
+                    + timedelta(seconds=delegate_store.DELEGATE_LEASE_SECONDS),
                 )
             except IntegrityError:
                 return None
@@ -159,7 +169,27 @@ class Delegator:
                 await self._db.finish(task_id, state="cancelled", result=None)
             return True
 
+    async def _keep_lease(self, task_id: str) -> None:
+        while True:
+            await asyncio.sleep(max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3))
+            lease_until = datetime.now(UTC) + timedelta(
+                seconds=delegate_store.DELEGATE_LEASE_SECONDS
+            )
+            if not await self._db.renew(
+                task_id, self._instance_id, lease_until=lease_until
+            ):
+                return
+
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
+        heartbeat = asyncio.create_task(self._keep_lease(task_id))
+        try:
+            await self._work_inner(chat_id, task_id, prompt)
+        finally:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+
+    async def _work_inner(self, chat_id: str, task_id: str, prompt: str) -> None:
         try:
             async with self._sem:
                 try:
