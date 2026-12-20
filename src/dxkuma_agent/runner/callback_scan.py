@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import datetime
 from enum import StrEnum
 
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.ops.audit import AuditSink
+from dxkuma_agent.storage import claims as claim_cfg
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 
 logger = logging.getLogger(__name__)
@@ -45,9 +48,16 @@ async def scan(
             continue
         if is_busy(chat_id):
             continue
-        token = await callbacks.claim(row["id"], now=now)
+        claim_now = max(now, claim_cfg.utcnow())
+        token = await callbacks.claim(row["id"], now=claim_now)
         if token is None:
             continue
+        renew_task = asyncio.create_task(
+            claim_cfg.renew_until_lost(
+                lambda rid=row["id"], tok=token: callbacks.renew(rid, tok)
+            )
+        )
+        claim_token = claim_cfg.current_claim.set((row["id"], token))
         try:
             raw = await tick(
                 ChatKey.parse(chat_id), row["payload"]["content"], row["id"]
@@ -55,6 +65,11 @@ async def scan(
         except Exception:
             logger.warning("callback delivery failed", exc_info=True)
             raw = CallbackResult.FAILED
+        finally:
+            claim_cfg.current_claim.reset(claim_token)
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await renew_task
         if isinstance(raw, bool):
             result = CallbackResult.DELIVERED if raw else CallbackResult.FAILED
         else:

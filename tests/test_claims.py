@@ -90,3 +90,33 @@ async def test_claimed_linger_is_invalidated_by_cancel_or_new_schedule(
     )
     assert [row["id"] for row in await schedule.due(later)] == [new_id]
     assert await schedule.finish(old_id, token=old_token) is False
+    assert not await schedule.owned(old_id, old_token)
+
+
+async def test_startup_recovery_keeps_valid_leases(db: Database) -> None:
+    callbacks = SqlCallbacks(db)
+    schedule = SqlSchedule(db)
+    now = datetime.now(UTC)
+    cb_id = await callbacks.add(
+        "onebot12:private:1", content="x", fire_at=now - timedelta(seconds=1)
+    )
+    cb_token = await callbacks.claim(cb_id, now=now)
+    assert cb_token
+    job_id = await schedule.schedule_linger(
+        "onebot12:private:1", fire_at=now - timedelta(seconds=1), payload={}
+    )
+    job_token = await schedule.claim(job_id, now=now)
+    assert job_token
+
+    assert await callbacks.recover_claimed(now=now + timedelta(seconds=10)) == 0
+    assert await schedule.recover_claimed(now=now + timedelta(seconds=10)) == 0
+    assert await callbacks.claim(cb_id, now=now + timedelta(seconds=10)) is None
+    assert await schedule.claim(job_id, now=now + timedelta(seconds=10)) is None
+    assert await callbacks.owned(cb_id, cb_token)
+    assert await schedule.owned(job_id, job_token)
+
+    later = now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+    assert await callbacks.recover_claimed(now=later) == 1
+    assert await schedule.recover_claimed(now=later) == 1
+    assert not await callbacks.owned(cb_id, cb_token)
+    assert not await schedule.owned(job_id, job_token)

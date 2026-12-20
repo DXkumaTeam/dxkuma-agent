@@ -7,6 +7,7 @@ import math
 import random
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -51,8 +52,10 @@ from dxkuma_agent.runner.round_config import RoundConfig
 from dxkuma_agent.runner.self_control import RateBudget
 from dxkuma_agent.runner.state import Round, TriggerKind
 from dxkuma_agent.runner.transaction import RoundTransaction
+from dxkuma_agent.storage import claims as claim_cfg
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.decision import SqlDecisions
 from dxkuma_agent.storage.drive import SqlDrive
 from dxkuma_agent.storage.engine import Database
@@ -136,6 +139,7 @@ class RoundService:
         self._vectors = vectors
         self._db = db
         self._job_outcomes = SqlJobOutcomes(db) if db is not None else None
+        self._callbacks = SqlCallbacks(db) if db is not None else None
         self._memory = memory
         self._presence = presence
         self._affect = affect
@@ -451,6 +455,25 @@ class RoundService:
             transport=transport,
         )
 
+    def _callback_owner_check(
+        self, job_id: str | None
+    ) -> Callable[[], Awaitable[bool]] | None:
+        claim = claim_cfg.current_claim.get()
+        if (
+            job_id is None
+            or claim is None
+            or claim[0] != job_id
+            or self._callbacks is None
+        ):
+            return None
+        callbacks = self._callbacks
+        token = claim[1]
+
+        async def check() -> bool:
+            return await callbacks.owned(job_id, token)
+
+        return check
+
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态：已发送 / 发送结果不确定 / 无。"""
         records = await self._sent_log.by_job(job_id)
@@ -494,6 +517,7 @@ class RoundService:
             actor = chat.native_id if chat.scope is Scope.PRIVATE else ""
             event = self._synthetic(chat, actor, "callback", "", transport=transport)
             batch = Batch(str(chat), [event])
+            owner_check = self._callback_owner_check(job_id)
             outcome = await self._run(
                 batch,
                 chat,
@@ -504,6 +528,7 @@ class RoundService:
                 skip_delay=True,
                 extra="后台任务结果：\n" + content,
                 idempotency_scope=job_id,
+                owner_check=owner_check,
             )
             return (
                 CallbackResult.DELIVERED if outcome.completed else CallbackResult.FAILED
@@ -684,6 +709,21 @@ class RoundService:
             actor = payload.get("actor") or ""
             event = self._synthetic(chat, actor, "linger", "", transport=transport)
             batch = Batch(job["chat_id"], [event])
+            schedule = self._schedule
+            owner_check: Callable[[], Awaitable[bool]] | None = None
+            renew_task: asyncio.Task[None] | None = None
+            if schedule is not None and token is not None:
+                current_token = token
+
+                async def linger_owner() -> bool:
+                    return await schedule.owned(job_id, current_token)
+
+                owner_check = linger_owner
+                renew_task = asyncio.create_task(
+                    claim_cfg.renew_until_lost(
+                        lambda: schedule.renew(job_id, current_token)
+                    )
+                )
             try:
                 await self._run(
                     batch,
@@ -694,8 +734,13 @@ class RoundService:
                     round_trigger=TriggerKind.FOLLOWUP,
                     skip_delay=True,
                     idempotency_scope=job_id,
+                    owner_check=owner_check,
                 )
             finally:
+                if renew_task is not None:
+                    renew_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await renew_task
                 if self._schedule:
                     await self._schedule.finish(job_id, token=token)
 
@@ -783,6 +828,7 @@ class RoundService:
         extra: str | None = None,
         energy_boost: float = 0.0,
         idempotency_scope: str | None = None,
+        owner_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> RunOutcome:
         pipeline = Pipeline()
         pipeline.enter(Phase.GATE)
@@ -865,6 +911,7 @@ class RoundService:
             self._audit,
             max_sends=self._max_sends,
             idempotency_scope=idempotency_scope,
+            owner_check=owner_check,
         )
         if self._round_store:
             await self._round_store.create(rnd)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from dxkuma_agent.memory.commit import CommitPayload
@@ -15,6 +16,10 @@ class TransactionError(RuntimeError):
     pass
 
 
+class JobInvalidated(RuntimeError):
+    """作业所有权已失效，禁止继续产生平台副作用。"""
+
+
 class RoundTransaction:
     def __init__(
         self,
@@ -24,12 +29,14 @@ class RoundTransaction:
         *,
         max_sends: int = 4,
         idempotency_scope: str | None = None,
+        owner_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.round = round
         self.sent_log = sent_log
         self.audit = audit
         self.max_sends = max_sends
         self._idempotency_scope = idempotency_scope
+        self._owner_check = owner_check
         self._index = 0
         self._degraded = False
         self._lock = asyncio.Lock()
@@ -43,6 +50,11 @@ class RoundTransaction:
             "round_ack", round_id=self.round.id, chat_id=self.round.chat_id
         )
 
+    async def check_owner(self) -> None:
+        """关键外部副作用前的持有权校验。"""
+        if self._owner_check is not None and not await self._owner_check():
+            raise JobInvalidated(self._idempotency_scope or self.round.id)
+
     async def send(
         self,
         content: str,
@@ -50,6 +62,7 @@ class RoundTransaction:
         expects_reply: bool = False,
         quote_message_id: str | None = None,
     ) -> str:
+        await self.check_owner()
         async with self._lock:
             if self.round.sends >= self.max_sends:
                 raise TransactionError("MAX_SENDS_PER_TURN")

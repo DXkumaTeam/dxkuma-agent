@@ -1452,7 +1452,11 @@ async def test_callback_silent_crash_before_confirm_does_not_rerun() -> None:
             )
         assert len(executions) == 1
         restarted, audit = service(Silent(), db=db)
-        await calls.recover_claimed()
+        from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+
+        await calls.recover_claimed(
+            now=datetime.now(UTC) + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+        )
         await scan(
             calls,
             restarted.callback_tick,
@@ -1546,7 +1550,11 @@ async def test_callback_crash_after_send_before_confirm_does_not_resend() -> Non
             )
         assert len(sender.rounds) == 1
         restarted, audit = service(sender, db=db, sent_log=SqlSentLog(db))
-        await calls.recover_claimed()
+        from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+
+        await calls.recover_claimed(
+            now=datetime.now(UTC) + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+        )
         await scan(
             calls,
             restarted.callback_tick,
@@ -1667,7 +1675,14 @@ async def test_linger_crash_after_send_before_finish_does_not_resend() -> None:
             schedule=restarted_sch,
             rng=lambda: 1.0,
         )
-        await restarted_sch.recover_claimed()
+        from datetime import UTC as _UTC
+        from datetime import datetime as _datetime
+
+        from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
+
+        await restarted_sch.recover_claimed(
+            now=_datetime.now(_UTC) + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+        )
         recovered = await restarted_sch.due(now)
         assert len(recovered) == 1
         await restarted.linger_tick(dict(recovered[0]))

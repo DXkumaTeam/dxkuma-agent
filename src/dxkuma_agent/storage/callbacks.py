@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
 
-from dxkuma_agent.storage.claims import stale_cutoff
+from dxkuma_agent.storage.claims import stale_cutoff, utcnow
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import callback as cb_t
 
@@ -103,7 +103,7 @@ class SqlCallbacks:
         self, callback_id: str, *, now: datetime | None = None
     ) -> str | None:
         """原子认领并返回所有者令牌；租约过期的 claimed 才允许被重新认领。"""
-        claimed_at = now or datetime.now(UTC)
+        claimed_at = now or utcnow()
         cutoff = stale_cutoff(claimed_at)
         token = uuid.uuid4().hex
         async with self._db.session() as s:
@@ -129,18 +129,55 @@ class SqlCallbacks:
             )
         return token if result.rowcount else None
 
-    async def recover_claimed(self) -> int:
-        """启动恢复：把本进程崩溃遗留的 claimed 作业放回可认领队列。"""
+    async def recover_claimed(self, now: datetime | None = None) -> int:
+        """只接管租约已失效的 claimed 作业，不夺走其他实例的有效认领。"""
+        cutoff = stale_cutoff(now or utcnow())
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
                     update(cb_t)
                     .where(cb_t.c.state == "claimed")
+                    .where(
+                        or_(
+                            cb_t.c.claimed_at.is_(None),
+                            cb_t.c.claimed_at <= cutoff,
+                        )
+                    )
                     .values(state="pending", claim_token=None, claimed_at=None)
                 ),
             )
         return int(result.rowcount or 0)
+
+    async def renew(
+        self, callback_id: str, token: str, *, now: datetime | None = None
+    ) -> bool:
+        """续租；令牌不匹配说明所有权已转移。"""
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(cb_t)
+                    .where(cb_t.c.id == callback_id)
+                    .where(cb_t.c.state == "claimed")
+                    .where(cb_t.c.claim_token == token)
+                    .values(claimed_at=now or utcnow())
+                ),
+            )
+        return bool(result.rowcount)
+
+    async def owned(self, callback_id: str, token: str) -> bool:
+        async with self._db.session() as s:
+            row = (
+                await s.execute(
+                    select(cb_t.c.id)
+                    .where(cb_t.c.id == callback_id)
+                    .where(cb_t.c.state == "claimed")
+                    .where(cb_t.c.claim_token == token)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        return row is not None
 
     async def done(self, callback_id: str, *, token: str | None = None) -> bool:
         async with self._db.session() as s:
@@ -182,7 +219,7 @@ class SqlCallbacks:
         now: datetime | None = None,
     ) -> int:
         """记一次失败；未到上限则退避重排，到上限置 dead。返回累计次数。"""
-        fired = now or datetime.now(UTC)
+        fired = now or utcnow()
         async with self._db.session() as s:
             query = select(cb_t.c.attempts).where(cb_t.c.id == callback_id)
             if token is not None:

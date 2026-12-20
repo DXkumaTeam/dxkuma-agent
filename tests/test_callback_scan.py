@@ -76,6 +76,79 @@ async def test_scan_allowed_delivers(db: Database) -> None:
     assert await callbacks.due(now) == []
 
 
+async def test_scan_claims_with_fresh_clock() -> None:
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    callbacks = SqlCallbacks(db)
+    old = datetime.now(UTC) - timedelta(seconds=601)
+    await callbacks.add(
+        "onebot12:private:1", content="x", fire_at=old - timedelta(seconds=1)
+    )
+    seen_now: list[datetime | None] = []
+    original_claim = callbacks.claim
+
+    async def capture_claim(
+        callback_id: str, *, now: datetime | None = None
+    ) -> str | None:
+        seen_now.append(now)
+        return await original_claim(callback_id, now=now)
+
+    callbacks.claim = capture_claim  # type: ignore[method-assign]
+
+    async def tick(_chat_key: object, _content: str, _job_id: str) -> bool:
+        return True
+
+    try:
+        await scan(
+            callbacks,
+            tick,
+            Audit(),
+            now=old,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=60,
+        )
+        assert seen_now and seen_now[0] is not None
+        assert seen_now[0] > old + timedelta(seconds=300)
+    finally:
+        await db.dispose()
+
+
+async def test_scan_renews_lease_during_long_tick(monkeypatch) -> None:
+    from dxkuma_agent.storage import claims as claim_cfg
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    callbacks = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    cb_id = await callbacks.add(
+        "onebot12:private:1", content="x", fire_at=now - timedelta(seconds=1)
+    )
+    monkeypatch.setattr(claim_cfg, "CLAIM_LEASE_SECONDS", 0.2)
+    second_claim: list[str | None] = []
+
+    async def tick(_chat_key: object, _content: str, _job_id: str) -> bool:
+        import asyncio
+
+        await asyncio.sleep(0.35)
+        second_claim.append(await callbacks.claim(cb_id))
+        return True
+
+    try:
+        await scan(
+            callbacks,
+            tick,
+            Audit(),
+            now=now,
+            is_busy=lambda _c: False,
+            max_attempts=3,
+            backoff_seconds=60,
+        )
+        assert second_claim == [None]
+    finally:
+        await db.dispose()
+
+
 async def test_trim_keeps_at_most_keep_pending(db: Database) -> None:
     # SQLite 的 created_at 只到秒，同一秒内先后顺序不稳定，只断言数量与状态。
     callbacks = SqlCallbacks(db)

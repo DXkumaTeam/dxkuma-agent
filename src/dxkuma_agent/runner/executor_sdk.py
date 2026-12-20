@@ -466,6 +466,7 @@ class SdkRoundExecutor:
                     except Exception:
                         pass
                 await asyncio.sleep(delay_ms / 1000)
+            await tx.check_owner()
             try:
                 message_id = await sender.send(
                     events[0].chat,
@@ -618,6 +619,7 @@ class SdkRoundExecutor:
             except Exception as exc:
                 return fail(f"旧消息已撤回，新消息未发：{type(exc).__name__}")
             try:
+                await tx.check_owner()
                 message_id = await sender.send(
                     events[0].chat, text, reply_to=rec.quote_message_id
                 )
@@ -703,6 +705,7 @@ class SdkRoundExecutor:
                         c if c.isalnum() or c in "-_." else "_" for c in name
                     )[:60]
                     try:
+                        await tx.check_owner()
                         await file_send(
                             events[0].chat, content, filename=f"{filename}.md"
                         )
@@ -1429,6 +1432,7 @@ class SdkRoundExecutor:
                 return fail("当前平台不支持贴纸")
             key = await tx.send(f"[贴纸] {ref}")
             try:
+                await tx.check_owner()
                 message_id = await sticker_send(events[0].chat, ref)
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
@@ -1508,6 +1512,7 @@ class SdkRoundExecutor:
             label = f"[语音] {text[:80]}"
             key = await tx.send(label)
             try:
+                await tx.check_owner()
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
