@@ -18,7 +18,18 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+def _index_exists() -> bool:
+    inspector = sa.inspect(op.get_bind())
+    return any(
+        index["name"] == "uq_delegate_running_chat"
+        for index in inspector.get_indexes("delegate_task")
+    )
+
+
 def upgrade() -> None:
+    # 新库在 0001 用当前 metadata 建表时已带该索引；老库才需要补。
+    if _index_exists():
+        return
     op.create_index(
         "uq_delegate_running_chat",
         "delegate_task",
@@ -30,4 +41,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("uq_delegate_running_chat", table_name="delegate_task")
+    if _index_exists():
+        op.drop_index("uq_delegate_running_chat", table_name="delegate_task")
