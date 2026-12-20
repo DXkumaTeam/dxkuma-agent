@@ -294,9 +294,12 @@ class Delegator:
                 return
             owned = row.get("owner_id") == self._instance_id
             if row.get("state") == "running":
-                if not owned or row.get("cancel_requested"):
+                if not owned:
                     lost.set()
                     return
+                if row.get("cancel_requested"):
+                    # 取消收尾可能跨过租约：继续续租直到执行器真正停止。
+                    lost.set()
             else:
                 if row.get("state") == "interrupted" or not owned:
                     lost.set()
@@ -356,13 +359,13 @@ class Delegator:
             lost_wait.cancel()
             with suppress(asyncio.CancelledError):
                 await lost_wait
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
             if not inner.done():
                 inner.cancel()
                 with suppress(BaseException):
                     await inner
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
 
     async def _admit(self, task_id: str) -> bool:
         row = await self._db.by_id(task_id)

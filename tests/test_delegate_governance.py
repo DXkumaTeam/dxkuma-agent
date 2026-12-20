@@ -393,3 +393,81 @@ async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
         release_a.set()
         await first_task
         await db.dispose()
+
+
+async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.25)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.08)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    started_a = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def run_a(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started_a.set()
+        try:
+            await asyncio.Event().wait()
+            return "a"
+        except asyncio.CancelledError:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            raise
+        finally:
+            active -= 1
+
+    async def run_b(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            return "b"
+        finally:
+            active -= 1
+
+    first = Delegator(store, calls, run_a)
+    second = Delegator(store, calls, run_b)
+    try:
+        task_a = await first.start("c", "a")
+        assert task_a is not None
+        first_task = first._tasks["c"]
+        await started_a.wait()
+        status = await second.cancel("c")
+        row = await store.by_id(task_a)
+        cancel_saw_running = row is not None and row["state"] == "running"
+        await cleanup_entered.wait()
+        await asyncio.sleep(0.2)
+        second_id = await second.start("c", "b")
+        if second_id is not None:
+            await asyncio.sleep(0.05)
+        overlapped = active > 1
+        release_cleanup.set()
+        await first_task
+        if second._tasks:
+            await asyncio.gather(*list(second._tasks.values()))
+        after_id = await second.start("c", "c")
+        assert after_id is not None
+        await asyncio.gather(*list(second._tasks.values()))
+        row_a = await store.by_id(task_a)
+        assert status is CancelStatus.TIMEOUT
+        assert cancel_saw_running
+        assert not overlapped
+        assert max_active == 1
+        assert row_a is not None and row_a["state"] == "cancelled"
+    finally:
+        release_cleanup.set()
+        if first._tasks:
+            await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
+        await db.dispose()
