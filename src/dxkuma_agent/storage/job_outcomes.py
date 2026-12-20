@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import audit as audit_t
+from dxkuma_agent.storage.tables import chat_forget as cf_t
 from dxkuma_agent.storage.tables import job_completion as jc_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
@@ -196,6 +197,7 @@ class SqlJobOutcomes:
         profiles: list[dict[str, Any]] | None = None,
         owner_token: str | None = None,
         guard: OwnerCheck | None = None,
+        forget_version: int | None = None,
     ) -> bool:
         """job_completion 预写失败时的持久化审计转录回退。"""
         body = {
@@ -206,10 +208,19 @@ class SqlJobOutcomes:
             "senders": senders,
             "profiles": profiles,
             "owner_token": owner_token,
+            "forget_version": forget_version,
         }
         async with self._db.transaction() as s:
             if not await self._guard_write(s, guard):
                 return False
+            if forget_version is not None:
+                current = (
+                    await s.execute(
+                        select(cf_t.c.version).where(cf_t.c.chat_id == chat_id)
+                    )
+                ).scalar_one_or_none()
+                if int(current or 0) != forget_version:
+                    return False
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,

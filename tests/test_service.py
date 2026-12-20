@@ -3808,6 +3808,53 @@ async def test_stale_owner_stage_error_does_not_journal_pending(
     assert descriptions == ["from-b"]
 
 
+async def test_forget_during_stage_failure_does_not_write_journal(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage import claims as claim_cfg
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND, SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import audit as audit_t
+
+    original_stage = SqlJobOutcomes.stage
+    chat = event().chat
+
+    async def stage_then_forget(self, job_id, *args, **kwargs) -> bool:
+        await forget_chat(self._db, FakeVectors(), str(chat))
+        raise RuntimeError("stage failed")
+
+    monkeypatch.setattr(SqlJobOutcomes, "stage", stage_then_forget)
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t04.db').as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    now = datetime.now(UTC)
+    cb_id = await calls.add(
+        str(chat), content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    old_token = await calls.claim(cb_id, now=now)
+    assert old_token is not None
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    token_var = claim_cfg.current_claim.set((cb_id, old_token))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=cb_id)
+        async with db.session() as s:
+            kinds = list((await s.execute(select(audit_t.c.kind))).scalars().all())
+    finally:
+        claim_cfg.current_claim.reset(token_var)
+        await svc.close()
+        monkeypatch.setattr(SqlJobOutcomes, "stage", original_stage)
+        await db.dispose()
+    assert result is CallbackResult.FAILED
+    assert JOURNAL_KIND not in kinds
+    assert kinds == []
+
+
 async def test_stage_guard_rejects_non_owner_round_advance() -> None:
     import inspect
     from datetime import UTC, datetime

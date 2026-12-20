@@ -66,6 +66,7 @@ from dxkuma_agent.storage import claims as claim_cfg
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
 from dxkuma_agent.storage.callbacks import SqlCallbacks
+from dxkuma_agent.storage.cleanup import forget_version
 from dxkuma_agent.storage.decision import SqlDecisions
 from dxkuma_agent.storage.drive import SqlDrive
 from dxkuma_agent.storage.engine import Database
@@ -1337,6 +1338,11 @@ class RoundService:
         if self._round_store:
             await self._round_store.create(rnd)
         await tx.ack()
+        forget_version_start = (
+            await forget_version(self._db, rnd.chat_id)
+            if self._db is not None and idempotency_scope is not None
+            else None
+        )
         rnd.start(self._wall_seconds)
         note = await self._note_for(batch.chat_id) if self._note_for else None
         if light:
@@ -1490,6 +1496,7 @@ class RoundService:
                                 if owner_guard is not None
                                 else None
                             ),
+                            forget_version=forget_version_start,
                         )
                     except Exception as journal_exc:
                         with suppress(Exception):

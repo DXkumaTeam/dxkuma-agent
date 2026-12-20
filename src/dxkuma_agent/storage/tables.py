@@ -63,6 +63,14 @@ chat = Table(
     _created(),
 )
 
+chat_forget = Table(
+    "chat_forget",
+    metadata,
+    Column("chat_id", String(128), primary_key=True),
+    Column("version", Integer, nullable=False, default=0, server_default="0"),
+    _updated(),
+)
+
 event = Table(
     "event",
     metadata,
