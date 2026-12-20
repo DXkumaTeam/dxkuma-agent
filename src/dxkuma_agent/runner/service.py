@@ -557,7 +557,9 @@ class RoundService:
                             callback_id=job_id,
                             send_state=completion.outcome,
                         )
-                        return CallbackResult.DELIVERED
+                        if completion.outcome in {"sent", "silent"}:
+                            return CallbackResult.DELIVERED
+                        return CallbackResult.FAILED
                 state = await self._job_send_state(str(chat), job_id)
                 if state is not None:
                     await self._audit.write(
@@ -566,7 +568,9 @@ class RoundService:
                         callback_id=job_id,
                         send_state=state,
                     )
-                    return CallbackResult.DELIVERED
+                    if state == "sent":
+                        return CallbackResult.DELIVERED
+                    return CallbackResult.FAILED
             transport, ready = self._resolve_transport(chat)
             if not ready:
                 return CallbackResult.DEFERRED
@@ -771,7 +775,8 @@ class RoundService:
                         job_id=job_id,
                         send_state=state,
                     )
-                    await self._schedule.finish(job_id, token=token)
+                    if state == "sent":
+                        await self._schedule.finish(job_id, token=token)
                     return
             else:
                 token = None
@@ -1009,14 +1014,17 @@ class RoundService:
         if extra:
             preamble = preamble + "\n\n" + extra if preamble else extra
         pipeline.enter(Phase.SDK)
+        executor_failed = False
         try:
             async with asyncio.timeout(self._wall_seconds):
                 await self._executor.execute(
                     rnd, batch.events, tx, note, preamble, affect.energy, unlock
                 )
         except TimeoutError:
+            executor_failed = True
             await tx.degrade("wall_clock")
         except Exception as exc:
+            executor_failed = True
             await tx.degrade(f"executor:{type(exc).__name__}: {exc}"[:300])
         if rnd.tokens or rnd.cache_read or rnd.cache_creation:
             if self._cost is not None:
@@ -1042,13 +1050,16 @@ class RoundService:
                 ),
             )
         records = await self._sent_log.by_round(rnd.id)
+        delivered_records = [
+            r for r in records if r.delivered or r.message_id is not None
+        ]
         batch_ids = {e.message_id for e in batch.events}
         quoted = {
             r.quote_message_id
-            for r in records
+            for r in delivered_records
             if r.message_id and r.quote_message_id in batch_ids
         }
-        if records and not quoted:
+        if delivered_records and not quoted:
             addressed, skipped = batch_ids, set()
         else:
             addressed, skipped = quoted, batch_ids - quoted
@@ -1059,14 +1070,11 @@ class RoundService:
             skipped=sorted(skipped),
         )
         if self._presence:
-            for r in records:
+            for r in delivered_records:
                 if r.expects_reply and r.message_id:
                     await self._presence.add_unanswered(rnd.chat_id, r.message_id)
         pipeline.enter(Phase.COMMIT)
         written = False
-        delivered_records = [
-            r for r in records if r.delivered or r.message_id is not None
-        ]
         # 未接话的插句嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
         ephemeral = (
             round_trigger in {TriggerKind.SLOW_INTERRUPT, TriggerKind.ENVIRONMENT}
@@ -1082,12 +1090,13 @@ class RoundService:
             delivered_sends=len(delivered_records),
             failed_sends=len(tx.failed_keys),
             uncertain_sends=len(records) - len(delivered_records),
+            executor_failed=executor_failed,
             degraded=rnd.degraded,
         )
         completion_needed = (
             idempotency_scope is not None
             and self._job_outcomes is not None
-            and pre_outcome.completed
+            and pre_outcome.records_completion
         )
         recorded_completion = False
         if persist_required and tx.payload:
@@ -1264,9 +1273,9 @@ class RoundService:
                     )
             except Exception as exc:
                 await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
-        if self._drive and kind is GateKind.PERIODIC and records:
+        if self._drive and kind is GateKind.PERIODIC and delivered_records:
             await self._drive.add_attempt(str(chat), rnd.id)
-            if any(r.expects_reply for r in records):
+            if any(r.expects_reply for r in delivered_records):
                 await self._drive.arm_override(
                     str(chat),
                     now=datetime.now(UTC),
@@ -1288,7 +1297,7 @@ class RoundService:
                 payload={
                     "addressed": sorted(addressed),
                     "skipped": sorted(skipped),
-                    "sends": len(records),
+                    "sends": len(delivered_records),
                     "send_failed": len(tx.failed_keys),
                     "intents": injected.intents,
                     "recalled_ids": injected.recalled,
@@ -1296,8 +1305,8 @@ class RoundService:
                     "budget_remaining": budget_remaining,
                 },
             )
-        await self._maybe_schedule_linger(chat, actor, affect, records)
-        await self._maybe_touch_slow(chat, records)
+        await self._maybe_schedule_linger(chat, actor, affect, delivered_records)
+        await self._maybe_touch_slow(chat, delivered_records)
         outcome = RunOutcome(
             committed=rnd.committed,
             persist_required=persist_required,
@@ -1305,12 +1314,13 @@ class RoundService:
             delivered_sends=len(delivered_records),
             failed_sends=len(tx.failed_keys),
             uncertain_sends=len(records) - len(delivered_records),
+            executor_failed=executor_failed,
             degraded=rnd.degraded,
         )
         if (
             idempotency_scope is not None
             and self._job_outcomes is not None
-            and outcome.completed
+            and outcome.records_completion
             and not recorded_completion
         ):
             await self._job_outcomes.record(

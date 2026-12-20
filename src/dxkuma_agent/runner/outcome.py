@@ -1,4 +1,4 @@
-"""回合执行结果：区分提交、持久化与实际发送，不再用单个布尔值推断。"""
+"""回合执行结果：区分提交、持久化、实际发送、不确定发送与执行中断。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ class RunOutcome:
     delivered_sends: int = 0
     failed_sends: int = 0
     uncertain_sends: int = 0
+    executor_failed: bool = False
     degraded: bool = False
 
     @property
@@ -21,10 +22,12 @@ class RunOutcome:
 
     @property
     def completed(self) -> bool:
-        """作业可视为已完成：提交且持久化成功，且不是全部发送均失败。"""
-        if not self.committed or self.memory_failed:
+        """作业可视为已完成：提交且持久化成功，无中断、无不确定发送、非全败。"""
+        if not self.committed or self.memory_failed or self.executor_failed:
             return False
-        return self.delivered_sends > 0 or self.failed_sends == 0
+        if self.delivered_sends > 0:
+            return True
+        return self.failed_sends == 0 and self.uncertain_sends == 0
 
     @property
     def silent(self) -> bool:
@@ -41,6 +44,8 @@ class RunOutcome:
             return "failed"
         if self.memory_failed:
             return "memory_failed"
+        if self.executor_failed:
+            return "interrupted"
         if self.delivered_sends > 0:
             return "sent"
         if self.failed_sends > 0:
@@ -48,6 +53,16 @@ class RunOutcome:
         if self.uncertain_sends > 0:
             return "uncertain"
         return "silent"
+
+    @property
+    def records_completion(self) -> bool:
+        """已产生不可随意重放的核心状态，需持久化完成事实。"""
+        return self.committed and self.kind in {
+            "sent",
+            "silent",
+            "uncertain",
+            "interrupted",
+        }
 
     def __bool__(self) -> bool:
         return self.completed

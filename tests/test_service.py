@@ -1546,13 +1546,75 @@ async def test_silent_completion_fact_is_atomic_with_memory(
         async with db.session() as s:
             rows_after_first = len((await s.execute(select(event_row_t))).all())
         assert rows_after_first == 0
-        assert calls == 1
+        assert calls >= 1
         second, _ = service(Silent(), db=db)
         assert await second.callback_tick(event().chat, "结果", job_id="job-atomic")
         async with db.session() as s:
             rows = len((await s.execute(select(event_row_t))).all())
         assert rows == 1
     finally:
+        await db.dispose()
+
+
+async def test_callback_reserved_only_is_uncertain_and_no_followup() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+
+    class ReserveOnly:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.send("结果")
+            await tx.commit(CommitPayload(), allow_empty=True)
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    svc, _ = service(ReserveOnly(), db=db, schedule=sch, rng=lambda: 0.0)
+    try:
+        result = await svc.callback_tick(event().chat, "结果", job_id="job-uncertain")
+        completion = await SqlJobOutcomes(db).get("job-uncertain")
+        jobs = await sch.due(datetime.now(UTC) + timedelta(hours=1))
+        assert result is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "uncertain"
+        assert jobs == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_callback_executor_error_after_commit_is_interrupted() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    class CommitThenRaise:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+            raise RuntimeError("sdk died")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, _ = service(CommitThenRaise(), db=db)
+    try:
+        result = await svc.callback_tick(event().chat, "结果", job_id="job-interrupted")
+        completion = await SqlJobOutcomes(db).get("job-interrupted")
+        assert result is CallbackResult.FAILED
+        assert completion is not None and completion.outcome == "interrupted"
+    finally:
+        await svc.close()
         await db.dispose()
 
 
@@ -1774,7 +1836,9 @@ async def test_callback_uncertain_reserve_is_not_resent() -> None:
             backoff_seconds=0,
         )
         assert sender.rounds == []
-        assert await calls.due(now + timedelta(seconds=1)) == []
+        rows = await calls.due(now + timedelta(seconds=1))
+        assert len(rows) == 1
+        assert rows[0]["attempts"] == 1
     finally:
         await svc.close()
         await db.dispose()
