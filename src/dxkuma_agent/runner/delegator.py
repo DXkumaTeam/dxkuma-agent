@@ -178,7 +178,12 @@ class Delegator:
             return False
         return await self.cancel(chat_id)
 
-    async def cancel(self, chat_id: str) -> bool:
+    async def cancel(
+        self,
+        chat_id: str,
+        *,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    ) -> bool:
         async with self._lock(chat_id):
             task = self._tasks.pop(chat_id, None)
             task_id = self._ids.pop(chat_id, None)
@@ -187,7 +192,7 @@ class Delegator:
                 row = await self._db.latest_running(chat_id)
                 if row is None:
                     return False
-                if not await self._db.request_cancel(row["id"]):
+                if not await self._db.request_cancel(row["id"], guard=guard):
                     return False
                 return await self._wait_stopped(row["id"])
             task.cancel()
@@ -203,6 +208,7 @@ class Delegator:
                         state="cancelled",
                         result=None,
                         owner_id=self._instance_id,
+                        guard=guard,
                     )
             return True
 

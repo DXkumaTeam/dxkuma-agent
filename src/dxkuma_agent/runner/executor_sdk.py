@@ -767,17 +767,24 @@ class SdkRoundExecutor:
             except TypeError, ValueError:
                 return fail("delay_seconds 应为整数")
             await tx.check_owner()
-            if self._cfg.callback_max_pending > 0:
-                await self._callbacks.trim(
-                    round.chat_id, keep=self._cfg.callback_max_pending
+            guard = tx.check_owner_in if tx.has_owner else None
+            async with self._callbacks.transaction() as s:
+                if guard is not None:
+                    await guard(s)
+                if self._cfg.callback_max_pending > 0:
+                    await self._callbacks.trim(
+                        round.chat_id,
+                        keep=self._cfg.callback_max_pending,
+                        session=s,
+                    )
+                callback_id = await self._callbacks.add(
+                    round.chat_id,
+                    content=content,
+                    source="reminder",
+                    fire_at=datetime.now(UTC) + timedelta(seconds=delay),
+                    session=s,
+                    guard=guard,
                 )
-            callback_id = await self._callbacks.add(
-                round.chat_id,
-                content=content,
-                source="reminder",
-                fire_at=datetime.now(UTC) + timedelta(seconds=delay),
-                guard=tx.check_owner_in if tx.has_owner else None,
-            )
             await tx.audit.write(
                 "callback_registered",
                 round_id=round.id,
@@ -1406,7 +1413,10 @@ class SdkRoundExecutor:
             if self._delegator is None:
                 return fail("委托暂时不可用")
             await tx.check_owner()
-            cancelled = await self._delegator.cancel(str(events[-1].chat))
+            cancelled = await self._delegator.cancel(
+                str(events[-1].chat),
+                guard=tx.check_owner_in if tx.has_owner else None,
+            )
             return ok("已取消" if cancelled else "没有正在跑的后台任务")
 
         @tool(

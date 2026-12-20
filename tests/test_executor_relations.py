@@ -336,8 +336,8 @@ async def test_register_callback_rechecks_owner_at_insert(
     await executor.execute(r, [e], tx, unlock=0.0)
     original_trim = calls.trim
 
-    async def cancelling_trim(chat_id: str, *, keep: int) -> None:
-        await original_trim(chat_id, keep=keep)
+    async def cancelling_trim(chat_id: str, *, keep: int, **kwargs) -> None:
+        await original_trim(chat_id, keep=keep, **kwargs)
         owner_ok[0] = False
 
     monkeypatch.setattr(calls, "trim", cancelling_trim)
@@ -895,3 +895,139 @@ async def test_delegate_preemptible_can_be_disabled(
         monkeypatch, trigger=TriggerKind.DRIVE, pending=False, preemptible=False
     )
     assert delegator.started == [False]
+
+
+async def test_register_callback_rolls_back_trim_when_owner_lost(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.transaction import JobInvalidated
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    chat_id = str(CHAT)
+    for i in range(2):
+        await calls.add(
+            chat_id,
+            content=f"old-{i}",
+            fire_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(
+            cc_bin="claude",
+            model=None,
+            wall_seconds=5,
+            max_turns=2,
+            callback_max_pending=1,
+        ),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+
+    async def check_owner() -> bool:
+        return owner_ok[0]
+
+    async def check_owner_in(_session) -> bool:
+        return owner_ok[0]
+
+    tx = RoundTransaction(
+        r,
+        InMemorySentLog(),
+        MemoryAudit(),
+        owner_check=check_owner,
+        owner_check_in=check_owner_in,
+    )
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    original_trim = calls.trim
+
+    async def cancelling_trim(chat_id: str, *, keep: int, **kwargs) -> None:
+        await original_trim(chat_id, keep=keep, **kwargs)
+        owner_ok[0] = False
+
+    monkeypatch.setattr(calls, "trim", cancelling_trim)
+    raised = False
+    try:
+        await captured["tools"]["register_callback"].handler(
+            {"delay_seconds": 1, "content": "new"}
+        )
+    except JobInvalidated:
+        raised = True
+    async with db.session() as s:
+        states = (
+            (await s.execute(select(cb_t.c.state).where(cb_t.c.chat_id == chat_id)))
+            .scalars()
+            .all()
+        )
+    assert raised
+    assert sorted(states) == ["pending", "pending"]
+
+
+async def test_cancel_delegate_request_rechecks_owner_at_update(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.transaction import JobInvalidated
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.delegate import SqlDelegate
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    store = SqlDelegate(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    delegator = Delegator(store, calls, run)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+        delegator=delegator,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    owner_ok = [True]
+    tx = RoundTransaction(
+        r,
+        InMemorySentLog(),
+        MemoryAudit(),
+        owner_check=lambda: asyncio.sleep(0, owner_ok[0]),
+        owner_check_in=lambda _s: asyncio.sleep(0, owner_ok[0]),
+    )
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    task_id = await store.create(
+        str(CHAT),
+        "old",
+        owner_id="other",
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+    )
+    original_latest = store.latest_running
+
+    async def racing_latest(chat_id: str):
+        row = await original_latest(chat_id)
+        owner_ok[0] = False
+        return row
+
+    monkeypatch.setattr(store, "latest_running", racing_latest)
+    raised = False
+    try:
+        await captured["tools"]["cancel_delegate_task"].handler({})
+    except JobInvalidated:
+        raised = True
+    row = await store.by_id(task_id)
+    assert raised
+    assert row is not None and row["state"] == "running"
+    assert not row["cancel_requested"]

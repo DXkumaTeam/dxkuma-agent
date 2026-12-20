@@ -78,11 +78,17 @@ class SqlDelegate:
         return bool(result.rowcount)
 
     async def request_cancel(
-        self, task_id: str, *, now: datetime | None = None
+        self,
+        task_id: str,
+        *,
+        now: datetime | None = None,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> bool:
         """向仍持有执行权的旧实例发出取消请求；状态由旧实例停止后确认。"""
         at = now or datetime.now(UTC)
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            if guard is not None:
+                await guard(s)
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -162,6 +168,7 @@ class SqlDelegate:
         require_stale: bool = False,
         now: datetime | None = None,
         session: AsyncSession | None = None,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> bool:
         at = now or datetime.now(UTC)
         stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
@@ -183,9 +190,13 @@ class SqlDelegate:
             updated_at=at,
         )
         if session is not None:
+            if guard is not None:
+                await guard(session)
             result_row = cast("CursorResult[Any]", await session.execute(values))
             return bool(result_row.rowcount)
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            if guard is not None:
+                await guard(s)
             result_row = cast("CursorResult[Any]", await s.execute(values))
         return bool(result_row.rowcount)
 

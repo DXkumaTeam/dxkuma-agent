@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -20,6 +21,11 @@ Guard = Callable[[AsyncSession], Awaitable[None]]
 class SqlCallbacks:
     def __init__(self, db: Database) -> None:
         self._db = db
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[AsyncSession]:
+        async with self._db.transaction() as session:
+            yield session
 
     async def add(
         self,
@@ -50,18 +56,26 @@ class SqlCallbacks:
             await s.execute(stmt)
         return callback_id
 
-    async def trim(self, chat_id: str, *, keep: int) -> None:
+    async def trim(
+        self,
+        chat_id: str,
+        *,
+        keep: int,
+        session: AsyncSession | None = None,
+        guard: Guard | None = None,
+    ) -> None:
         """只保留本会话最新的 keep 条待发，其余置 cancelled。"""
         if keep <= 0:
             return
-        kept = (
-            select(cb_t.c.id)
-            .where(cb_t.c.chat_id == chat_id)
-            .where(cb_t.c.state == "pending")
-            .order_by(cb_t.c.created_at.desc())
-            .limit(keep)
-        )
-        async with self._db.session() as s:
+
+        async def run(s: AsyncSession) -> None:
+            kept = (
+                select(cb_t.c.id)
+                .where(cb_t.c.chat_id == chat_id)
+                .where(cb_t.c.state == "pending")
+                .order_by(cb_t.c.created_at.desc())
+                .limit(keep)
+            )
             await s.execute(
                 update(cb_t)
                 .where(cb_t.c.chat_id == chat_id)
@@ -69,6 +83,16 @@ class SqlCallbacks:
                 .where(cb_t.c.id.not_in(kept))
                 .values(state="cancelled")
             )
+
+        if session is not None:
+            if guard is not None:
+                await guard(session)
+            await run(session)
+            return
+        async with self._db.transaction() as s:
+            if guard is not None:
+                await guard(s)
+            await run(s)
 
     async def cancel(
         self,
