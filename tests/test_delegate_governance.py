@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 
 from dxkuma_agent.ops.audit import MemoryAudit
 from dxkuma_agent.runner.callback_scan import scan
-from dxkuma_agent.runner.delegator import Delegator
+from dxkuma_agent.runner.delegator import CancelStatus, Delegator
 from dxkuma_agent.runner.recovery import recover_delegates
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
@@ -29,7 +29,7 @@ async def test_cancel_after_restart_uses_persisted_handle() -> None:
     first_task = first._tasks["c"]
 
     restarted = Delegator(store, calls, run)
-    assert await restarted.cancel("c") is True
+    assert await restarted.cancel("c") is CancelStatus.CANCELLED
     row = await store.by_id(task_id)
     assert row is not None and row["state"] == "cancelled"
 
@@ -248,7 +248,7 @@ async def test_cross_instance_cancel_prevents_old_callback() -> None:
         task_a = await first.start("c", "task-a")
         assert task_a is not None
         first_task = first._tasks["c"]
-        assert await second.cancel("c") is True
+        assert await second.cancel("c") is CancelStatus.CANCELLED
         task_b = await second.start("c", "task-b")
         assert task_b is not None and task_b != task_a
         second_task = second._tasks["c"]
@@ -379,7 +379,7 @@ async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
         assert task_a is not None
         first_task = first._tasks["c"]
         await started_a.wait()
-        assert await second.cancel("c") is True
+        assert await second.cancel("c") is CancelStatus.CANCELLED
         task_b = await second.start("c", "b")
         assert task_b is not None
         await asyncio.gather(*list(second._tasks.values()))

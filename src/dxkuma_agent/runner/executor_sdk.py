@@ -1412,12 +1412,22 @@ class SdkRoundExecutor:
         async def cancel_delegate_task(args: dict[str, Any]) -> dict[str, Any]:
             if self._delegator is None:
                 return fail("委托暂时不可用")
+            from dxkuma_agent.runner.delegator import CancelStatus
+
             await tx.check_owner()
-            cancelled = await self._delegator.cancel(
+            status = await self._delegator.cancel(
                 str(events[-1].chat),
                 guard=tx.check_owner_in if tx.has_owner else None,
             )
-            return ok("已取消" if cancelled else "没有正在跑的后台任务")
+            if status is CancelStatus.CANCELLED:
+                return ok("已取消")
+            if status is CancelStatus.COMPLETED:
+                return ok("已经完成了")
+            if status is CancelStatus.REQUESTED:
+                return ok("已请求取消，等待后台停止")
+            if status is CancelStatus.TIMEOUT:
+                return ok("取消请求已发出，但后台还没确认停止")
+            return ok("没有正在跑的后台任务")
 
         @tool(
             "search_stickers",

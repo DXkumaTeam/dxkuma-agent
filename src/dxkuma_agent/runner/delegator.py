@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
@@ -26,6 +27,27 @@ Runner = Callable[[str, str], Awaitable[str]]
 
 DELEGATE_POLL_SECONDS = 0.05
 DELEGATE_CANCEL_WAIT_SECONDS = 5.0
+
+
+class CancelStatus(StrEnum):
+    """取消接口的明确结果：区分未运行、已停止、已完成与未确认停止。"""
+
+    NONE = "none"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    REQUESTED = "requested"
+    TIMEOUT = "timeout"
+
+
+def _status_for_state(state: str | None) -> CancelStatus:
+    if state is None:
+        return CancelStatus.NONE
+    if state == "cancelled":
+        return CancelStatus.CANCELLED
+    if state == "running":
+        return CancelStatus.TIMEOUT
+    return CancelStatus.COMPLETED
+
 
 SUBAGENT_PROMPT = """你是后台深挖子智能体。只钻研任务并产出蒸馏结果，
 不带人设、不对用户说话。可用工具：Bash/Read/Write/Glob/Grep。结论用简洁中文给出，重要数据附出处。"""
@@ -176,31 +198,32 @@ class Delegator:
             preemptible = bool(row and row["preemptible"])
         if not preemptible:
             return False
-        return await self.cancel(chat_id)
+        status = await self.cancel(chat_id)
+        return status in {
+            CancelStatus.CANCELLED,
+            CancelStatus.REQUESTED,
+            CancelStatus.TIMEOUT,
+        }
 
     async def cancel(
         self,
         chat_id: str,
         *,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
-    ) -> bool:
+        wait: bool = True,
+    ) -> CancelStatus:
         async with self._lock(chat_id):
-            task = self._tasks.pop(chat_id, None)
-            task_id = self._ids.pop(chat_id, None)
-            self._preemptible.pop(chat_id, None)
-            if task is None:
-                row = await self._db.latest_running(chat_id)
-                if row is None:
-                    return False
-                if not await self._db.request_cancel(row["id"], guard=guard):
-                    return False
-                return await self._wait_stopped(row["id"])
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            if task_id:
+            task = self._tasks.get(chat_id)
+            task_id = self._ids.get(chat_id)
+            if task is not None and not task.done() and task_id is not None:
+                self._tasks.pop(chat_id, None)
+                self._ids.pop(chat_id, None)
+                self._preemptible.pop(chat_id, None)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
                 row = await self._db.by_id(task_id)
                 if row is not None and row["state"] == "running":
                     await self._db.finish(
@@ -210,18 +233,34 @@ class Delegator:
                         owner_id=self._instance_id,
                         guard=guard,
                     )
-            return True
+                    row = await self._db.by_id(task_id)
+                return _status_for_state(row["state"] if row else None)
+            row = await self._db.latest_running(chat_id)
+            if row is None:
+                return CancelStatus.NONE
+            requested = await self._db.request_cancel(row["id"], guard=guard)
+            if not requested:
+                current = await self._db.by_id(row["id"])
+                if current is None:
+                    return CancelStatus.NONE
+                if current["state"] != "running":
+                    return _status_for_state(current["state"])
+            if not wait:
+                return CancelStatus.REQUESTED
+            return await self._wait_stopped(row["id"])
 
-    async def _wait_stopped(self, task_id: str) -> bool:
+    async def _wait_stopped(self, task_id: str) -> CancelStatus:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + DELEGATE_CANCEL_WAIT_SECONDS
         while True:
             row = await self._db.by_id(task_id)
-            if row is None or row["state"] != "running":
-                return True
+            if row is None:
+                return CancelStatus.NONE
+            if row["state"] != "running":
+                return _status_for_state(row["state"])
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return True
+                return CancelStatus.TIMEOUT
             await asyncio.sleep(min(DELEGATE_POLL_SECONDS, max(0.01, remaining)))
 
     async def _keep_lease(
@@ -363,11 +402,22 @@ class Delegator:
                         result=result,
                         owner_id=self._instance_id,
                         require_lease=True,
+                        require_no_cancel=True,
                         session=session,
                     )
                     if changed:
                         await self._callbacks.add(
                             chat_id, content=content, session=session
+                        )
+                    else:
+                        await self._db.finish(
+                            task_id,
+                            state="cancelled",
+                            result=None,
+                            owner_id=self._instance_id,
+                            require_lease=True,
+                            require_cancel=True,
+                            session=session,
                         )
             except Exception:
                 if self._audit is not None:

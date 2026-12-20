@@ -164,6 +164,8 @@ class SqlDelegate:
         owner_id: str | None = None,
         require_lease: bool = False,
         require_stale: bool = False,
+        require_no_cancel: bool = False,
+        require_cancel: bool = False,
         now: datetime | None = None,
         session: AsyncSession | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
@@ -181,6 +183,10 @@ class SqlDelegate:
                     and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
                 )
             )
+        if require_no_cancel:
+            stmt = stmt.where(t.c.cancel_requested.is_(False))
+        if require_cancel:
+            stmt = stmt.where(t.c.cancel_requested.is_(True))
         values = stmt.values(
             state=state,
             result=result,
