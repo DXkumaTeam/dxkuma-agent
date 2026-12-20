@@ -742,22 +742,24 @@ class RoundService:
         """
         records = await self._sent_log.by_job(job_id)
         seen = {rec.key for rec in records}
-        marks = [
-            mark
-            for mark in await self._sent_log.legacy_marks_by_chat(chat_id)
-            if mark.key not in seen
-            and not self._ordinary_legacy_mark(chat_id, job_id, mark)
-        ]
+        legacy_marks = await self._sent_log.legacy_marks_by_chat(chat_id)
+        remaining: dict = {}
+        round_counts: dict[str, int] = {}
         matched_marks = []
         unmatched_legacy = False
-        if marks:
-            remaining = {mark.key: mark for mark in marks}
-            round_counts: dict[str, int] = {}
-            for mark in remaining.values():
+        chunk = 512
+        for position, mark in enumerate(legacy_marks):
+            if mark.key not in seen and not self._ordinary_legacy_mark(
+                chat_id, job_id, mark
+            ):
+                remaining[mark.key] = mark
                 round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) + 1
+            if position % chunk == chunk - 1:
+                # 历史记录预处理也可能很长，与候选扫描一样定期让出事件循环。
+                await asyncio.sleep(0)
+        if remaining:
             matched_rounds: set[str] = set()
             prefix = f"{chat_id}|{job_id}|".encode()
-            chunk = 512
             for index in range(LEGACY_INDEX_SEARCH_CAP + 1):
                 key = hashlib.sha256(prefix + str(index).encode()).hexdigest()[:32]
                 mark = remaining.pop(key, None)

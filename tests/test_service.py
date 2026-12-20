@@ -4209,6 +4209,82 @@ async def test_legacy_send_scan_yields_to_event_loop(monkeypatch) -> None:
     assert stops >= 16
 
 
+async def test_legacy_send_preprocessing_yields_to_event_loop(monkeypatch) -> None:
+    import asyncio
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+
+    monkeypatch.setattr(service_mod, "LEGACY_INDEX_SEARCH_CAP", 1)
+    sent_log = InMemorySentLog()
+    chat_id = str(event().chat)
+    for i in range(5000):
+        key = idempotency_key(chat_id, f"other-{i}", 0)
+        await sent_log.reserve(
+            key, round_id=f"other-round-{i}", chat_id=chat_id, content="旧作业"
+        )
+        await sent_log.commit(key, f"out-{i}")
+    svc, _ = service(JobSender(), sent_log=sent_log)
+    done = asyncio.Event()
+    stops = 0
+
+    async def watcher() -> None:
+        nonlocal stops
+        while not done.is_set():
+            stops += 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(watcher())
+    try:
+        state = await svc._job_send_state(chat_id, "fresh-job")
+    finally:
+        done.set()
+        await task
+        await svc.close()
+    assert state is None
+    assert stops >= 4
+
+
+async def test_legacy_preprocessing_yields_across_concurrent_jobs(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+
+    monkeypatch.setattr(service_mod, "LEGACY_INDEX_SEARCH_CAP", 1)
+    sent_log = InMemorySentLog()
+    chat_id = str(event().chat)
+    for i in range(3000):
+        key = idempotency_key(chat_id, f"other-{i}", 0)
+        await sent_log.reserve(
+            key, round_id=f"other-round-{i}", chat_id=chat_id, content="旧作业"
+        )
+        await sent_log.commit(key, f"out-{i}")
+    svc, _ = service(JobSender(), sent_log=sent_log)
+    done = asyncio.Event()
+    beats = 0
+
+    async def heartbeat() -> None:
+        nonlocal beats
+        while not done.is_set():
+            beats += 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(heartbeat())
+    try:
+        states = await asyncio.gather(
+            *(svc._job_send_state(chat_id, f"fresh-{i}") for i in range(3))
+        )
+    finally:
+        done.set()
+        await task
+        await svc.close()
+    assert states == [None, None, None]
+    assert beats >= 3
+
+
 async def test_legacy_memory_failed_with_confirmed_send_is_uncertain() -> None:
     from datetime import UTC
 
