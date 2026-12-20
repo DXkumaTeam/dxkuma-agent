@@ -587,46 +587,56 @@ class RoundService:
             self._pop_pending(job_id)
             return completion
         pending = self._pending_completions.get(job_id)
-        if pending is None:
-            return None
-        cached_version = self._pending_versions.get(job_id)
-        if cached_version is not None and self._db is not None:
-            if await forget_version(self._db, pending.chat_id) != cached_version:
+        if pending is not None:
+            cached_version = self._pending_versions.get(job_id)
+            if cached_version is not None and self._db is not None:
+                if await forget_version(self._db, pending.chat_id) != cached_version:
+                    self._pop_pending(job_id)
+                    return None
+            terminal = False
+            if self._callbacks is not None:
+                callback_state = await self._callbacks.state(job_id)
+                terminal = callback_state in _TERMINAL_CALLBACK_STATES
+            if terminal:
                 self._pop_pending(job_id)
                 return None
+            if owner_guard is not None and not await owner_guard.check():
+                return pending
+            try:
+                applied = await self._job_outcomes.record(
+                    pending.job_id,
+                    chat_id=pending.chat_id,
+                    outcome=pending.outcome,
+                    round_id=pending.round_id,
+                    payload=pending.payload,
+                    senders=pending.senders,
+                    profiles=pending.profiles,
+                    pending_outcome=pending.pending_outcome,
+                    guard=owner_guard.check_in if owner_guard is not None else None,
+                )
+            except Exception as exc:
+                with suppress(Exception):
+                    await self._audit.write(
+                        "job_recovery_failed",
+                        chat_id=pending.chat_id,
+                        job_id=job_id,
+                        reason=f"{type(exc).__name__}: {exc}"[:300],
+                    )
+                return pending
+            self._pop_pending(job_id)
+            if applied is False:
+                latest = await self._job_outcomes.get(job_id)
+                return latest if latest is not None else pending
+            return pending
         if self._callbacks is not None:
             callback_state = await self._callbacks.state(job_id)
             if callback_state in _TERMINAL_CALLBACK_STATES:
-                self._pop_pending(job_id)
                 return None
-        if owner_guard is not None and not await owner_guard.check():
-            return pending
-        try:
-            applied = await self._job_outcomes.record(
-                pending.job_id,
-                chat_id=pending.chat_id,
-                outcome=pending.outcome,
-                round_id=pending.round_id,
-                payload=pending.payload,
-                senders=pending.senders,
-                profiles=pending.profiles,
-                pending_outcome=pending.pending_outcome,
-                guard=owner_guard.check_in if owner_guard is not None else None,
-            )
-        except Exception as exc:
-            with suppress(Exception):
-                await self._audit.write(
-                    "job_recovery_failed",
-                    chat_id=pending.chat_id,
-                    job_id=job_id,
-                    reason=f"{type(exc).__name__}: {exc}"[:300],
-                )
-            return pending
-        self._pop_pending(job_id)
-        if applied is False:
-            latest = await self._job_outcomes.get(job_id)
-            return latest if latest is not None else pending
-        return pending
+        started = await self._job_outcomes.started(job_id)
+        if started is not None:
+            self._pop_pending(job_id)
+            return started
+        return None
 
     async def _record_memory_failure(
         self,
@@ -1386,6 +1396,36 @@ class RoundService:
         if extra:
             preamble = preamble + "\n\n" + extra if preamble else extra
         pipeline.enter(Phase.SDK)
+        if idempotency_scope is not None and self._job_outcomes is not None:
+            try:
+                started_ok = await self._job_outcomes.mark_started(
+                    idempotency_scope,
+                    chat_id=rnd.chat_id,
+                    round_id=rnd.id,
+                    owner_token=owner_token,
+                    guard=owner_guard.check_in if owner_guard is not None else None,
+                    forget_version=forget_version_start,
+                )
+            except Exception as exc:
+                started_ok = False
+                with suppress(Exception):
+                    await self._audit.write(
+                        "job_start_failed",
+                        chat_id=rnd.chat_id,
+                        job_id=idempotency_scope,
+                        reason=f"{type(exc).__name__}: {exc}"[:300],
+                    )
+            if not started_ok:
+                with suppress(Exception):
+                    await tx.close(braked=False)
+                if self._round_store:
+                    with suppress(Exception):
+                        await self._round_store.close(rnd)
+                return RunOutcome(
+                    committed=False,
+                    persist_required=True,
+                    persisted=False,
+                )
         executor_failed = False
         try:
             async with asyncio.timeout(self._wall_seconds):
@@ -1580,6 +1620,11 @@ class RoundService:
                                 if owner_guard is not None
                                 else None
                             ),
+                        )
+                if idempotency_scope is not None and self._job_outcomes is not None:
+                    with suppress(Exception):
+                        await self._job_outcomes.discard_started(
+                            idempotency_scope, round_id=rnd.id
                         )
                 with suppress(Exception):
                     await tx.degrade("owner_lost")

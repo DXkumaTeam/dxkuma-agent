@@ -4601,6 +4601,139 @@ async def test_uncommitted_mixed_sends_with_sdk_interrupt_is_uncertain(
         await mdb2.dispose()
 
 
+async def test_started_marker_prevents_replay_when_all_writes_fail(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import (
+        JOB_STARTED_KIND,
+        JOURNAL_KIND,
+        SqlJobOutcomes,
+    )
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import audit as audit_t
+
+    original_stage = SqlJobOutcomes.stage
+    original_journal = SqlJobOutcomes.journal_pending
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    faults = [True]
+
+    async def failing_stage(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("stage down")
+        return await original_stage(self, *args, **kwargs)
+
+    async def failing_journal(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("journal down")
+        return await original_journal(self, *args, **kwargs)
+
+    async def failing_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("write down")
+        await original_write(*args, **kwargs)
+
+    async def failing_record(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("record down")
+        return await original_record(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "stage", failing_stage)
+    monkeypatch.setattr(SqlJobOutcomes, "journal_pending", failing_journal)
+    monkeypatch.setattr(service_mod, "write_commit", failing_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", failing_record)
+
+    class CountingSilent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="silent",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    chat = event().chat
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t18.db').as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    exec1 = CountingSilent()
+    svc1, _ = service(exec1, db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc1.callback_tick(chat, "结果", job_id="job-all-down")
+        async with db.session() as s:
+            kinds = [
+                row[0]
+                for row in (
+                    await s.execute(
+                        select(audit_t.c.kind).where(
+                            audit_t.c.kind.in_((JOB_STARTED_KIND, JOURNAL_KIND))
+                        )
+                    )
+                ).all()
+            ]
+        assert first is CallbackResult.FAILED
+        assert exec1.calls == 1
+        assert kinds == [JOB_STARTED_KIND]
+        assert await SqlJobOutcomes(db).get("job-all-down") is None
+    finally:
+        await svc1.close()
+        await db.dispose()
+
+    faults[0] = False
+    db2 = Database(dsn)
+    await db2.create_all()
+    exec2 = CountingSilent()
+    svc2, _ = service(exec2, db=db2, sent_log=SqlSentLog(db2))
+    try:
+        second = await svc2.callback_tick(chat, "结果", job_id="job-all-down")
+        assert second is CallbackResult.FAILED
+        assert exec2.calls == 0
+        assert await SqlJobOutcomes(db2).get("job-all-down") is None
+    finally:
+        await svc2.close()
+        await db2.dispose()
+
+    marker_fail = [True]
+    original_mark = SqlJobOutcomes.mark_started
+
+    async def failing_mark(self, *args, **kwargs) -> bool:
+        if marker_fail[0]:
+            raise RuntimeError("marker down")
+        return await original_mark(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "mark_started", failing_mark)
+    db3 = Database("sqlite+aiosqlite://")
+    await db3.create_all()
+    exec3 = CountingSilent()
+    svc3, _ = service(exec3, db=db3, sent_log=SqlSentLog(db3))
+    try:
+        controlled = await svc3.callback_tick(chat, "结果", job_id="job-controlled")
+        assert controlled is CallbackResult.FAILED
+        assert exec3.calls == 0
+        marker_fail[0] = False
+        retried = await svc3.callback_tick(chat, "结果", job_id="job-controlled")
+        completion = await SqlJobOutcomes(db3).get("job-controlled")
+        assert retried is CallbackResult.DELIVERED
+        assert exec3.calls == 1
+        assert completion is not None and completion.outcome == "silent"
+    finally:
+        await svc3.close()
+        await db3.dispose()
+
+
 async def test_cleanup_keeps_active_job_legacy_evidence_at_high_indices() -> None:
     from datetime import UTC, timedelta
 

@@ -17,6 +17,7 @@ from dxkuma_agent.storage.tables import job_completion as jc_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
 JOURNAL_KIND = "job_pending_recovery"
+JOB_STARTED_KIND = "job_execution_started"
 OwnerCheck = Callable[[AsyncSession], Awaitable[bool]]
 
 
@@ -184,6 +185,93 @@ class SqlJobOutcomes:
                 ),
             )
             return bool(result.rowcount)
+
+    async def mark_started(
+        self,
+        job_id: str,
+        *,
+        chat_id: str,
+        round_id: str,
+        owner_token: str | None = None,
+        guard: OwnerCheck | None = None,
+        forget_version: int | None = None,
+    ) -> bool:
+        """执行器开始前的耐久标记，用于所有后续写入失败时仍证明已执行过。"""
+        body = {
+            "job_id": job_id,
+            "round_id": round_id,
+            "owner_token": owner_token,
+            "forget_version": forget_version,
+        }
+        async with self._db.transaction() as s:
+            if not await self._guard_write(s, guard):
+                return False
+            if forget_version is not None:
+                current = (
+                    await s.execute(
+                        select(cf_t.c.version).where(cf_t.c.chat_id == chat_id)
+                    )
+                ).scalar_one_or_none()
+                if int(current or 0) != forget_version:
+                    return False
+            await s.execute(
+                audit_t.insert().values(
+                    kind=JOB_STARTED_KIND,
+                    chat_id=chat_id,
+                    ts=datetime.now(UTC),
+                    payload=body,
+                )
+            )
+        return True
+
+    async def discard_started(self, job_id: str, *, round_id: str) -> bool:
+        """失主后撤销尚未完成的开始标记，交给新持有者重新执行。"""
+        async with self._db.transaction() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(audit_t)
+                    .where(audit_t.c.kind == JOB_STARTED_KIND)
+                    .where(audit_t.c.payload["job_id"].as_string() == job_id)
+                    .where(audit_t.c.payload["round_id"].as_string() == round_id)
+                ),
+            )
+        return bool(result.rowcount)
+
+    async def started(self, job_id: str) -> JobCompletion | None:
+        """读取执行开始标记；遗忘版本已变化时视为已清除。"""
+        async with self._db.session() as s:
+            row = (
+                (
+                    await s.execute(
+                        select(audit_t.c.chat_id, audit_t.c.payload)
+                        .where(audit_t.c.kind == JOB_STARTED_KIND)
+                        .where(audit_t.c.payload["job_id"].as_string() == job_id)
+                        .order_by(audit_t.c.id.desc())
+                        .limit(1)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                return None
+            body = row["payload"] or {}
+            stored_version = body.get("forget_version")
+            if stored_version is not None:
+                current = (
+                    await s.execute(
+                        select(cf_t.c.version).where(cf_t.c.chat_id == row["chat_id"])
+                    )
+                ).scalar_one_or_none()
+                if int(current or 0) != stored_version:
+                    return None
+        return JobCompletion(
+            job_id=job_id,
+            chat_id=row["chat_id"],
+            outcome="uncertain",
+            round_id=body.get("round_id"),
+        )
 
     async def journal_pending(
         self,
