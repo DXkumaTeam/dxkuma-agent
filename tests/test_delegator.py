@@ -9,8 +9,8 @@ from dxkuma_agent.storage.engine import Database
 
 
 @pytest.fixture
-async def env():
-    db = Database("sqlite+aiosqlite://")
+async def env(tmp_path):
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     calls = SqlCallbacks(db)
     yield db, SqlDelegate(db), calls

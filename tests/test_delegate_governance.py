@@ -13,8 +13,8 @@ from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
 
 
-async def test_cancel_after_restart_uses_persisted_handle() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_cancel_after_restart_uses_persisted_handle(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     gate = asyncio.Event()
@@ -38,8 +38,8 @@ async def test_cancel_after_restart_uses_persisted_handle() -> None:
     await db.dispose()
 
 
-async def test_preempt_after_restart_reads_preemptible() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_preempt_after_restart_reads_preemptible(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     gate = asyncio.Event()
@@ -72,8 +72,8 @@ async def test_recover_delegates_marks_interrupted() -> None:
     await db.dispose()
 
 
-async def test_recover_delegates_keeps_active_lease() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_recover_delegates_keeps_active_lease(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     started, release = asyncio.Event(), asyncio.Event()
@@ -232,8 +232,8 @@ async def test_scan_retries_then_marks_dead() -> None:
     await db.dispose()
 
 
-async def test_cross_instance_cancel_prevents_old_callback() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_cross_instance_cancel_prevents_old_callback(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     gate = asyncio.Event()
@@ -266,12 +266,12 @@ async def test_cross_instance_cancel_prevents_old_callback() -> None:
         await db.dispose()
 
 
-async def test_expired_delegate_does_not_callback_after_recovery() -> None:
+async def test_expired_delegate_does_not_callback_after_recovery(tmp_path) -> None:
     from sqlalchemy import update
 
     from dxkuma_agent.storage.tables import delegate_task as t
 
-    db = Database("sqlite+aiosqlite://")
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     gate = asyncio.Event()
@@ -313,8 +313,8 @@ async def test_expired_delegate_does_not_callback_after_recovery() -> None:
         await db.dispose()
 
 
-async def test_start_reclaims_expired_delegate_without_restart() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_start_reclaims_expired_delegate_without_restart(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     old_id = await store.create(
@@ -343,8 +343,8 @@ async def test_start_reclaims_expired_delegate_without_restart() -> None:
         await db.dispose()
 
 
-async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
-    db = Database("sqlite+aiosqlite://")
+async def test_cross_instance_cancel_waits_for_actual_runner_stop(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     started_a = asyncio.Event()
@@ -401,8 +401,8 @@ async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
     import dxkuma_agent.runner.delegator as delegator_mod
     from dxkuma_agent.storage import delegate as delegate_mod
 
-    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.25)
-    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.08)
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 1.0)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.1)
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
     db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
@@ -448,7 +448,7 @@ async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
         row = await store.by_id(task_a)
         cancel_saw_running = row is not None and row["state"] == "running"
         await cleanup_entered.wait()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.15)
         second_id = await second.start("c", "b")
         if second_id is not None:
             await asyncio.sleep(0.05)
