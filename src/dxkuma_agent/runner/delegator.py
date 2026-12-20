@@ -457,7 +457,6 @@ class Delegator:
                             state="cancelled",
                             result=None,
                             owner_id=self._instance_id,
-                            require_lease=True,
                             require_cancel=True,
                             session=session,
                         )

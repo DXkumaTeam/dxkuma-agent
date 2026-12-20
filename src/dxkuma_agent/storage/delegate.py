@@ -129,7 +129,12 @@ class SqlDelegate:
             t.c.lease_until.is_(None),
             and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
         )
-        query = select(t).where(t.c.state == "running").where(stale)
+        query = (
+            select(t)
+            .where(t.c.state == "running")
+            .where(t.c.cancel_requested.is_(False))
+            .where(stale)
+        )
         if chat_id is not None:
             query = query.where(t.c.chat_id == chat_id)
         reclaimed: list[dict] = []
@@ -142,6 +147,7 @@ class SqlDelegate:
                         update(t)
                         .where(t.c.id == row["id"])
                         .where(t.c.state == "running")
+                        .where(t.c.cancel_requested.is_(False))
                         .where(stale)
                         .values(
                             state="interrupted",
