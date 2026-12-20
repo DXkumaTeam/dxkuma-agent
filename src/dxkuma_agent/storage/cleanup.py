@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, exists, or_, select
 
+from dxkuma_agent.memory.sent_log import idempotency_key
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import (
     action as action_t,
@@ -93,6 +94,8 @@ CLEAN_TABLES = (
 )
 # per-chat 状态没有 created_at，只在 /forget 时按 chat 清。
 FORGET_STATE_TABLES = (offset_t, learning_t, hold_t)
+# 旧版 sent 没有 job_id：只按活跃调度作业可能用到的幂等键保留必要证据。
+LEGACY_EVIDENCE_INDEX_LIMIT = 256
 
 
 async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
@@ -135,16 +138,22 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
         archive_ids = [
             r[0] for r in (await s.execute(select(archive_t.c.id).where(dead))).all()
         ]
-        active_job_ids = select(scheduled_job_t.c.id).where(
-            scheduled_job_t.c.state.in_(("pending", "claimed"))
-        )
-        active_job_chats = select(scheduled_job_t.c.chat_id).where(
-            scheduled_job_t.c.state.in_(("pending", "claimed"))
-        )
+        active_jobs = (
+            await s.execute(
+                select(scheduled_job_t.c.id, scheduled_job_t.c.chat_id).where(
+                    scheduled_job_t.c.state.in_(("pending", "claimed"))
+                )
+            )
+        ).all()
+        active_job_ids = {job_id for job_id, _chat_id in active_jobs}
+        legacy_evidence_keys: set[str] = set()
+        for job_id, chat_id in active_jobs:
+            for index in range(LEGACY_EVIDENCE_INDEX_LIMIT):
+                legacy_evidence_keys.add(idempotency_key(chat_id, job_id, index))
         removed = 0
         for table in CLEAN_TABLES:
             stmt = delete(table).where(table.c.created_at < cutoff)
-            if table.name in {"sent", "job_completion"}:
+            if table.name == "sent":
                 preserve = or_(
                     and_(
                         table.c.job_id.is_not(None),
@@ -152,10 +161,17 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
                     ),
                     and_(
                         table.c.job_id.is_(None),
-                        table.c.chat_id.in_(active_job_chats),
+                        table.c.key.in_(legacy_evidence_keys),
                     ),
                 )
                 stmt = stmt.where(~preserve)
+            elif table.name == "job_completion":
+                stmt = stmt.where(
+                    ~and_(
+                        table.c.job_id.is_not(None),
+                        table.c.job_id.in_(active_job_ids),
+                    )
+                )
             result = cast("CursorResult[Any]", await s.execute(stmt))
             removed += result.rowcount or 0
         result = cast(
