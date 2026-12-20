@@ -749,12 +749,12 @@ class RoundService:
                     mark.round_id in matched_rounds for mark in remaining.values()
                 ):
                     break
-            unmatched_legacy = bool(remaining) and (
-                not matched_rounds
-                or any(mark.round_id in matched_rounds for mark in remaining.values())
-            )
+            if matched_rounds:
+                unmatched_legacy = any(
+                    mark.round_id in matched_rounds for mark in remaining.values()
+                )
         if not records and not matched_marks:
-            return "uncertain" if unmatched_legacy else None
+            return None
         if (
             any(not mark.confirmed for mark in matched_marks)
             or any(not rec.confirmed for rec in records)

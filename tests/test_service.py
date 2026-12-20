@@ -3625,3 +3625,89 @@ async def test_send_failed_commit_records_completion_and_does_not_replay() -> No
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_ordinary_high_index_legacy_sent_does_not_block_fresh_callback() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    key = idempotency_key(chat_id, "ordinary", 5)
+    await sent_log.reserve(key, round_id="ordinary", chat_id=chat_id, content="普通")
+    await sent_log.commit(key, "ordinary-out")
+    await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    svc, audit = service(sender, db=db, sent_log=sent_log)
+    try:
+        for i in range(3):
+            await scan(
+                calls,
+                svc.callback_tick,
+                audit,
+                now=now + timedelta(seconds=i),
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=0,
+            )
+        async with db.session() as s:
+            row = (await s.execute(select(cb_t.c.state, cb_t.c.attempts))).one()
+        assert len(sender.rounds) == 1
+        assert row[0] == "delivered" and row[1] == 0
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_other_job_legacy_sent_does_not_block_fresh_callback() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import scan
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    key = idempotency_key(chat_id, "other-job", 0)
+    await sent_log.reserve(
+        key, round_id="other-round", chat_id=chat_id, content="旧作业"
+    )
+    await sent_log.commit(key, "other-out")
+    await calls.add(chat_id, content="结果", fire_at=now - timedelta(seconds=1))
+    svc, audit = service(sender, db=db, sent_log=sent_log)
+    try:
+        for i in range(3):
+            await scan(
+                calls,
+                svc.callback_tick,
+                audit,
+                now=now + timedelta(seconds=i),
+                is_busy=lambda _c: False,
+                max_attempts=3,
+                backoff_seconds=0,
+            )
+        async with db.session() as s:
+            row = (await s.execute(select(cb_t.c.state, cb_t.c.attempts))).one()
+        assert len(sender.rounds) == 1
+        assert row[0] == "delivered" and row[1] == 0
+    finally:
+        await svc.close()
+        await db.dispose()
