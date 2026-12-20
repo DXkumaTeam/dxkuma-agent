@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 
 from dxkuma_agent.ops.audit import MemoryAudit
 from dxkuma_agent.runner.callback_scan import scan
-from dxkuma_agent.runner.delegator import CancelStatus, Delegator
+from dxkuma_agent.runner.delegator import Delegator
 from dxkuma_agent.runner.recovery import recover_delegates
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
@@ -29,7 +29,7 @@ async def test_cancel_after_restart_uses_persisted_handle() -> None:
     first_task = first._tasks["c"]
 
     restarted = Delegator(store, calls, run)
-    assert await restarted.cancel("c") is CancelStatus.CANCELLED
+    assert await restarted.cancel("c") == "cancelled"
     row = await store.by_id(task_id)
     assert row is not None and row["state"] == "cancelled"
 
@@ -248,7 +248,7 @@ async def test_cross_instance_cancel_prevents_old_callback() -> None:
         task_a = await first.start("c", "task-a")
         assert task_a is not None
         first_task = first._tasks["c"]
-        assert await second.cancel("c") is CancelStatus.CANCELLED
+        assert await second.cancel("c") == "cancelled"
         task_b = await second.start("c", "task-b")
         assert task_b is not None and task_b != task_a
         second_task = second._tasks["c"]
@@ -379,7 +379,7 @@ async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
         assert task_a is not None
         first_task = first._tasks["c"]
         await started_a.wait()
-        assert await second.cancel("c") is CancelStatus.CANCELLED
+        assert await second.cancel("c") == "cancelled"
         task_b = await second.start("c", "b")
         assert task_b is not None
         await asyncio.gather(*list(second._tasks.values()))
@@ -396,7 +396,7 @@ async def test_cross_instance_cancel_waits_for_actual_runner_stop() -> None:
 
 
 async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
-    monkeypatch,
+    monkeypatch, tmp_path
 ) -> None:
     import dxkuma_agent.runner.delegator as delegator_mod
     from dxkuma_agent.storage import delegate as delegate_mod
@@ -404,7 +404,7 @@ async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
     monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.25)
     monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.08)
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
-    db = Database("sqlite+aiosqlite://")
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
     store, calls = SqlDelegate(db), SqlCallbacks(db)
     started_a = asyncio.Event()
@@ -461,10 +461,10 @@ async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
         assert after_id is not None
         await asyncio.gather(*list(second._tasks.values()))
         row_a = await store.by_id(task_a)
-        assert status is CancelStatus.TIMEOUT
         assert cancel_saw_running
         assert not overlapped
         assert max_active == 1
+        assert status == "timeout"
         assert row_a is not None and row_a["state"] == "cancelled"
     finally:
         release_cleanup.set()
