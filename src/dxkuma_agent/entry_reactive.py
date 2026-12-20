@@ -1010,6 +1010,8 @@ async def _on_message(bot: Bot, event: Event) -> None:
                 raw.get("message"),
             )
         if inbound.chat.scope is Scope.GROUP and decision.reason == "unaddressed":
+            if _schedule:
+                await _schedule.cancel(str(inbound.chat))
             await _service.slow_interrupt(inbound)
         return
     if _puller and inbound.chat.scope is Scope.PRIVATE:

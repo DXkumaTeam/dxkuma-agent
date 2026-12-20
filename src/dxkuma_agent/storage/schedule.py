@@ -19,11 +19,35 @@ class SqlSchedule:
         self._db = db
 
     async def schedule_linger(
-        self, chat_id: str, *, fire_at: datetime, payload: dict, kind: str = "linger"
+        self,
+        chat_id: str,
+        *,
+        fire_at: datetime,
+        payload: dict,
+        kind: str = "linger",
+        guard: tuple[str, str] | None = None,
     ) -> str:
-        """同 chat 只保留一条待触发 linger，新消息会先撤销旧的。"""
+        """同 chat 只保留一条待触发 linger，新消息会先撤销旧的。
+
+        guard=(job_id, token) 要求该作业在调度事务内仍持有有效租约，
+        避免已失效的旧执行者取消更新登记的作业。
+        """
         job_id = uuid.uuid4().hex
         async with self._db.session() as s:
+            if guard is not None:
+                guard_id, guard_token = guard
+                owned_id = (
+                    await s.execute(
+                        select(job_t.c.id)
+                        .where(job_t.c.id == guard_id)
+                        .where(job_t.c.state == "claimed")
+                        .where(job_t.c.claim_token == guard_token)
+                        .where(job_t.c.claimed_at > stale_cutoff(utcnow()))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if owned_id is None:
+                    return job_id
             await s.execute(
                 update(job_t)
                 .where(job_t.c.chat_id == chat_id)
