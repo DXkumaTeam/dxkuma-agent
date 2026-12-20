@@ -108,15 +108,20 @@ async def test_startup_recovery_keeps_valid_leases(db: Database) -> None:
     job_token = await schedule.claim(job_id, now=now)
     assert job_token
 
-    assert await callbacks.recover_claimed(now=now + timedelta(seconds=10)) == 0
-    assert await schedule.recover_claimed(now=now + timedelta(seconds=10)) == 0
-    assert await callbacks.claim(cb_id, now=now + timedelta(seconds=10)) is None
-    assert await schedule.claim(job_id, now=now + timedelta(seconds=10)) is None
-    assert await callbacks.owned(cb_id, cb_token)
-    assert await schedule.owned(job_id, job_token)
+    assert await callbacks.recover_claimed() == 0
+    assert await schedule.recover_claimed() == 0
+    assert await callbacks.claim(cb_id, now=now) is None
+    assert await schedule.claim(job_id, now=now) is None
 
-    later = now + timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
-    assert await callbacks.recover_claimed(now=later) == 1
-    assert await schedule.recover_claimed(now=later) == 1
-    assert not await callbacks.owned(cb_id, cb_token)
-    assert not await schedule.owned(job_id, job_token)
+    expired = now - timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+    async with db.session() as s:
+        await s.execute(
+            cb_t.update().where(cb_t.c.id == cb_id).values(claimed_at=expired)
+        )
+        await s.execute(
+            job_t.update().where(job_t.c.id == job_id).values(claimed_at=expired)
+        )
+    assert await callbacks.recover_claimed() == 1
+    assert await schedule.recover_claimed() == 1
+    assert await callbacks.claim(cb_id, now=now) is not None
+    assert await schedule.claim(job_id, now=now) is not None

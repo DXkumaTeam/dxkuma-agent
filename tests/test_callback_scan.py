@@ -126,11 +126,20 @@ async def test_scan_renews_lease_during_long_tick(monkeypatch) -> None:
     )
     monkeypatch.setattr(claim_cfg, "CLAIM_LEASE_SECONDS", 0.2)
     second_claim: list[str | None] = []
+    stamps: list[datetime | None] = []
+
+    async def read_claimed_at() -> datetime | None:
+        async with db.session() as s:
+            row = await s.execute(select(cb_t.c.claimed_at).where(cb_t.c.id == cb_id))
+            value = row.scalar_one()
+            return value if isinstance(value, datetime) else None
 
     async def tick(_chat_key: object, _content: str, _job_id: str) -> bool:
         import asyncio
 
+        stamps.append(await read_claimed_at())
         await asyncio.sleep(0.35)
+        stamps.append(await read_claimed_at())
         second_claim.append(await callbacks.claim(cb_id))
         return True
 
@@ -145,6 +154,8 @@ async def test_scan_renews_lease_during_long_tick(monkeypatch) -> None:
             backoff_seconds=60,
         )
         assert second_claim == [None]
+        assert stamps[0] is not None
+        assert stamps[1] is not None and stamps[1] > stamps[0]
     finally:
         await db.dispose()
 
