@@ -469,25 +469,28 @@ class Delegator:
                             task_id=task_id,
                         )
                 try:
-                    row = await self._db.by_id(task_id)
-                    if (
-                        row is not None
-                        and row.get("state") == "running"
-                        and row.get("owner_id") == self._instance_id
-                    ):
-                        if row.get("cancel_requested"):
-                            await self._db.finish(
-                                task_id,
-                                state="cancelled",
-                                result=None,
-                                owner_id=self._instance_id,
-                            )
-                        else:
-                            await self._db.finish(
-                                task_id,
-                                state="callback_pending",
-                                result=content,
-                                owner_id=self._instance_id,
+                    compensated = await self._db.finish(
+                        task_id,
+                        state="callback_pending",
+                        result=content,
+                        owner_id=self._instance_id,
+                        require_lease=True,
+                        require_no_cancel=True,
+                    )
+                    if not compensated:
+                        compensated = await self._db.finish(
+                            task_id,
+                            state="cancelled",
+                            result=None,
+                            owner_id=self._instance_id,
+                            require_cancel=True,
+                        )
+                    if not compensated and self._audit is not None:
+                        with suppress(Exception):
+                            await self._audit.write(
+                                "delegate_finalize_recovery_failed",
+                                chat_id=chat_id,
+                                task_id=task_id,
                             )
                 except Exception:
                     if self._audit is not None:

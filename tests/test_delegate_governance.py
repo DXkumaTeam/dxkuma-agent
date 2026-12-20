@@ -343,6 +343,61 @@ async def test_start_reclaims_expired_delegate_without_restart(tmp_path) -> None
         await db.dispose()
 
 
+async def test_finalize_compensation_does_not_swallow_cancel(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+
+    class FailingOnceCalls(SqlCallbacks):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.failed = False
+
+        async def add(self, chat_id: str, **kwargs) -> str:
+            if not self.failed and kwargs.get("session") is not None:
+                self.failed = True
+                raise RuntimeError("callback insert down")
+            return await super().add(chat_id, **kwargs)
+
+    other_store = SqlDelegate(db)
+
+    class RaceStore(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.injected = False
+
+        async def finish(self, task_id: str, *, state: str, result, **kwargs) -> bool:
+            if state == "callback_pending" and not self.injected:
+                self.injected = True
+                assert await other_store.request_cancel(task_id)
+            return await super().finish(task_id, state=state, result=result, **kwargs)
+
+    race_store = RaceStore(db)
+    calls = FailingOnceCalls(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "ok"
+
+    first = Delegator(race_store, calls, run)
+    second = Delegator(other_store, calls, run)
+    try:
+        task_id = await first.start("c", "a")
+        assert task_id is not None
+        await first._tasks["c"]
+        await asyncio.sleep(0)
+        await recover_delegates(db, MemoryAudit())
+        await second._flush_pending_callbacks("c")
+        row = await other_store.by_id(task_id)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert race_store.injected
+        assert row is not None and row["state"] == "cancelled"
+        assert row["result"] is None
+        assert due == []
+    finally:
+        if first._tasks:
+            await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
+        await db.dispose()
+
+
 async def test_renew_failure_during_cancel_cleanup_blocks_overlap(
     monkeypatch, tmp_path
 ) -> None:
