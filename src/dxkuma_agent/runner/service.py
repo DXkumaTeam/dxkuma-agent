@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import random
 import time
@@ -737,21 +738,31 @@ class RoundService:
         unmatched_legacy = False
         if marks:
             remaining = {mark.key: mark for mark in marks}
+            round_counts: dict[str, int] = {}
+            for mark in remaining.values():
+                round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) + 1
             matched_rounds: set[str] = set()
+            prefix = f"{chat_id}|{job_id}|".encode()
+            chunk = 512
             for index in range(LEGACY_INDEX_SEARCH_CAP):
-                mark = remaining.pop(idempotency_key(chat_id, job_id, index), None)
+                key = hashlib.sha256(prefix + str(index).encode()).hexdigest()[:32]
+                mark = remaining.pop(key, None)
                 if mark is not None:
                     matched_marks.append(mark)
                     matched_rounds.add(mark.round_id)
+                    round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) - 1
                 if not remaining:
                     break
                 if matched_rounds and not any(
-                    mark.round_id in matched_rounds for mark in remaining.values()
+                    round_counts.get(round_id, 0) > 0 for round_id in matched_rounds
                 ):
                     break
+                if index % chunk == chunk - 1:
+                    # 历史兼容扫描可能很长，定期让出事件循环给心跳与其他作业。
+                    await asyncio.sleep(0)
             if matched_rounds:
                 unmatched_legacy = any(
-                    mark.round_id in matched_rounds for mark in remaining.values()
+                    round_counts.get(round_id, 0) > 0 for round_id in matched_rounds
                 )
         if not records and not matched_marks:
             return None

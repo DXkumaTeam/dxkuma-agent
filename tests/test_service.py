@@ -3711,3 +3711,38 @@ async def test_other_job_legacy_sent_does_not_block_fresh_callback() -> None:
     finally:
         await svc.close()
         await db.dispose()
+
+
+async def test_legacy_send_scan_yields_to_event_loop(monkeypatch) -> None:
+    import asyncio
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+
+    monkeypatch.setattr(service_mod, "LEGACY_INDEX_SEARCH_CAP", 32768)
+    sent_log = InMemorySentLog()
+    chat_id = str(event().chat)
+    key = idempotency_key(chat_id, "other-job", 0)
+    await sent_log.reserve(
+        key, round_id="other-round", chat_id=chat_id, content="旧作业"
+    )
+    await sent_log.commit(key, "other-out")
+    svc, _ = service(JobSender(), sent_log=sent_log)
+    done = asyncio.Event()
+    stops = 0
+
+    async def watcher() -> None:
+        nonlocal stops
+        while not done.is_set():
+            stops += 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(watcher())
+    try:
+        state = await svc._job_send_state(chat_id, "fresh-job")
+    finally:
+        done.set()
+        await task
+        await svc.close()
+    assert state is None
+    assert stops >= 16
