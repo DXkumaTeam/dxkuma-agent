@@ -693,6 +693,11 @@ async def _callback_loop() -> None:
 
     assert _callbacks is not None and _service is not None and _audit is not None
     while True:
+        if _delegator is not None:
+            try:
+                await _delegator.flush_pending_callbacks()
+            except Exception:
+                logger.warning("delegate callback retry failed", exc_info=True)
         try:
             await scan_callbacks(
                 _callbacks,

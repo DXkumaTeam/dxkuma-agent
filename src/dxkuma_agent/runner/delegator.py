@@ -192,11 +192,27 @@ class Delegator:
             task.add_done_callback(self._forget(chat_id, task))
             return task_id
 
-    async def _flush_pending_callbacks(self, chat_id: str) -> None:
+    async def flush_pending_callbacks(self, chat_id: str | None = None) -> int:
+        """重投 callback_pending 委托，可由周期扫描入口安全重复调用。"""
+        if chat_id is not None:
+            async with self._lock(chat_id):
+                return await self._flush_pending_callbacks(chat_id)
+        try:
+            rows = await self._db.pending_callbacks()
+        except Exception:
+            return 0
+        delivered = 0
+        for cid in sorted({str(row["chat_id"]) for row in rows}):
+            async with self._lock(cid):
+                delivered += await self._flush_pending_callbacks(cid)
+        return delivered
+
+    async def _flush_pending_callbacks(self, chat_id: str) -> int:
         try:
             rows = await self._db.pending_callbacks(chat_id)
         except Exception:
-            return
+            return 0
+        delivered = 0
         for row in rows:
             content = row.get("result") or "（没有产出结果）"
             try:
@@ -208,6 +224,7 @@ class Delegator:
                         await self._callbacks.add(
                             chat_id, content=content, session=session
                         )
+                        delivered += 1
             except Exception:
                 if self._audit is not None:
                     with suppress(Exception):
@@ -216,6 +233,7 @@ class Delegator:
                             chat_id=chat_id,
                             task_id=row["id"],
                         )
+        return delivered
 
     async def preempt(self, chat_id: str) -> bool:
         preemptible = self._preemptible.get(chat_id)
@@ -476,6 +494,7 @@ class Delegator:
                         owner_id=self._instance_id,
                         require_lease=True,
                         require_no_cancel=True,
+                        pending_state=state,
                     )
                     if not compensated:
                         compensated = await self._db.finish(

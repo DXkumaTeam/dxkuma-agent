@@ -526,6 +526,7 @@ delegate_task = Table(
     _chat(),
     Column("prompt", Text, nullable=False),
     Column("state", String(16), nullable=False, default="running"),
+    Column("pending_state", String(16)),
     Column("preemptible", Boolean, nullable=False, server_default="false"),
     Column("owner_id", String(64)),
     Column("lease_until", DateTime(timezone=True)),

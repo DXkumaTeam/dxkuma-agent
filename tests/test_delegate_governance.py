@@ -232,6 +232,63 @@ async def test_scan_retries_then_marks_dead() -> None:
     await db.dispose()
 
 
+async def test_failed_pending_callback_retries_as_failed(tmp_path) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+    store = SqlDelegate(db)
+
+    class FailingCalls(SqlCallbacks):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.fail_next = 1
+
+        async def add(self, chat_id: str, **kwargs) -> str:
+            if kwargs.get("session") is not None and self.fail_next:
+                self.fail_next -= 1
+                raise RuntimeError("callback insert down")
+            return await super().add(chat_id, **kwargs)
+
+    calls = FailingCalls(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        raise RuntimeError("boom")
+
+    delegator = Delegator(store, calls, run)
+    try:
+        task_a = await delegator.start("c1", "a")
+        assert task_a is not None
+        await delegator._tasks["c1"]
+        await asyncio.sleep(0)
+        row_a = await store.by_id(task_a)
+        assert row_a is not None and row_a["state"] == "callback_pending"
+        await recover_delegates(db, MemoryAudit())
+        row_a = await store.by_id(task_a)
+        assert row_a is not None and row_a["state"] == "failed"
+        assert row_a["result"] is None
+
+        calls.fail_next = 1
+        task_b = await delegator.start("c2", "b")
+        assert task_b is not None
+        await delegator._tasks["c2"]
+        await asyncio.sleep(0)
+        row_b = await store.by_id(task_b)
+        assert row_b is not None and row_b["state"] == "callback_pending"
+        delivered = await delegator.flush_pending_callbacks()
+        row_b = await store.by_id(task_b)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        assert delivered == 1
+        assert row_b is not None and row_b["state"] == "failed"
+        assert row_b["result"] is None
+        assert len(due) == 2
+        assert all("深挖失败" in r["payload"]["content"] for r in due)
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+
+
 async def test_cross_instance_cancel_prevents_old_callback(tmp_path) -> None:
     db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()

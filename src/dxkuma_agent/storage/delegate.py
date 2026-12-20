@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, or_, select, update
+from sqlalchemy import CursorResult, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
@@ -172,6 +172,7 @@ class SqlDelegate:
         require_stale: bool = False,
         require_no_cancel: bool = False,
         require_cancel: bool = False,
+        pending_state: str | None = None,
         now: datetime | None = None,
         session: AsyncSession | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
@@ -195,6 +196,7 @@ class SqlDelegate:
             stmt = stmt.where(t.c.cancel_requested.is_(True))
         values = stmt.values(
             state=state,
+            pending_state=pending_state,
             result=result,
             cancel_requested=False,
             updated_at=at,
@@ -220,12 +222,15 @@ class SqlDelegate:
     async def complete_pending_callback(
         self, task_id: str, *, session: AsyncSession | None = None
     ) -> bool:
+        target = func.coalesce(t.c.pending_state, "done")
         stmt = (
             update(t)
             .where(t.c.id == task_id)
             .where(t.c.state == "callback_pending")
             .values(
-                state="done",
+                state=target,
+                pending_state=None,
+                result=case((target == "failed", None), else_=t.c.result),
                 cancel_requested=False,
                 updated_at=datetime.now(UTC),
             )
