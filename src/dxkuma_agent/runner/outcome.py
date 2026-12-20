@@ -15,6 +15,7 @@ class RunOutcome:
     uncertain_sends: int = 0
     executor_failed: bool = False
     degraded: bool = False
+    ownership_lost: bool = False
 
     @property
     def memory_failed(self) -> bool:
@@ -25,9 +26,11 @@ class RunOutcome:
         """作业可视为已完成：提交且持久化成功，无中断、无不确定发送、非全败。"""
         if not self.committed or self.memory_failed or self.executor_failed:
             return False
+        if self.ownership_lost or self.uncertain_sends > 0:
+            return False
         if self.delivered_sends > 0:
             return True
-        return self.failed_sends == 0 and self.uncertain_sends == 0
+        return self.failed_sends == 0
 
     @property
     def silent(self) -> bool:
@@ -46,23 +49,22 @@ class RunOutcome:
             return "memory_failed"
         if self.executor_failed:
             return "interrupted"
+        if self.uncertain_sends > 0:
+            return "uncertain"
         if self.delivered_sends > 0:
             return "sent"
         if self.failed_sends > 0:
             return "send_failed"
-        if self.uncertain_sends > 0:
-            return "uncertain"
         return "silent"
 
     @property
     def records_completion(self) -> bool:
         """已产生不可随意重放的核心状态，需持久化完成事实。"""
-        return self.committed and self.kind in {
-            "sent",
-            "silent",
-            "uncertain",
-            "interrupted",
-        }
+        return (
+            self.committed
+            and not self.ownership_lost
+            and self.kind in {"sent", "silent", "uncertain", "interrupted"}
+        )
 
     def __bool__(self) -> bool:
         return self.completed

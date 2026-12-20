@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from dxkuma_agent.memory.commit import CommitPayload
 from dxkuma_agent.memory.sent_log import SentLog, idempotency_key
 from dxkuma_agent.ops.audit import AuditSink
@@ -30,6 +32,7 @@ class RoundTransaction:
         max_sends: int = 4,
         idempotency_scope: str | None = None,
         owner_check: Callable[[], Awaitable[bool]] | None = None,
+        owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None,
     ) -> None:
         self.round = round
         self.sent_log = sent_log
@@ -37,8 +40,10 @@ class RoundTransaction:
         self.max_sends = max_sends
         self._idempotency_scope = idempotency_scope
         self._owner_check = owner_check
+        self._owner_check_in = owner_check_in
         self._index = 0
         self._degraded = False
+        self.interrupted = False
         self._lock = asyncio.Lock()
         self._released_keys: set[str] = set()
         self.failed_keys: set[str] = set()
@@ -53,6 +58,17 @@ class RoundTransaction:
     async def check_owner(self) -> None:
         """关键外部副作用前的持有权校验。"""
         if self._owner_check is not None and not await self._owner_check():
+            raise JobInvalidated(self._idempotency_scope or self.round.id)
+
+    async def check_owner_in(self, session: AsyncSession) -> None:
+        """在共享持久化事务内校验作业持有权。"""
+        if self._owner_check_in is not None:
+            ok = await self._owner_check_in(session)
+        elif self._owner_check is not None:
+            ok = await self._owner_check()
+        else:
+            return
+        if not ok:
             raise JobInvalidated(self._idempotency_scope or self.round.id)
 
     async def send(
@@ -120,6 +136,7 @@ class RoundTransaction:
     async def commit(
         self, payload: CommitPayload, *, allow_empty: bool = False
     ) -> None:
+        await self.check_owner()
         ids = {
             r.message_id
             for r in await self.sent_log.by_round(self.round.id)
@@ -140,6 +157,8 @@ class RoundTransaction:
     async def degrade(self, reason: str) -> None:
         self._degraded = True
         self.round.degraded = True
+        if reason.startswith(("wall_clock", "no_commit", "executor:")):
+            self.interrupted = True
         await self.audit.write("ingest_degraded", round_id=self.round.id, reason=reason)
 
     async def close(self, *, braked: bool = False) -> RoundState:

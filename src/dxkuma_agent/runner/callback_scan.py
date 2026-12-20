@@ -52,23 +52,53 @@ async def scan(
         token = await callbacks.claim(row["id"], now=claim_now)
         if token is None:
             continue
+        lost = asyncio.Event()
+        claim_token = claim_cfg.current_claim.set((row["id"], token))
+        lost_token = claim_cfg.current_claim_lost.set(lost)
         renew_task = asyncio.create_task(
             claim_cfg.renew_until_lost(
-                lambda rid=row["id"], tok=token: callbacks.renew(rid, tok)
+                lambda rid=row["id"], tok=token: callbacks.renew(rid, tok),
+                lost=lost,
             )
         )
-        claim_token = claim_cfg.current_claim.set((row["id"], token))
+
+        async def run_tick(
+            cid: str = chat_id,
+            content: str = row["payload"]["content"],
+            rid: str = row["id"],
+        ) -> CallbackResult | bool:
+            return await tick(ChatKey.parse(cid), content, rid)
+
+        tick_task = asyncio.create_task(run_tick())
+        lost_task = asyncio.create_task(lost.wait())
         try:
-            raw = await tick(
-                ChatKey.parse(chat_id), row["payload"]["content"], row["id"]
+            await asyncio.wait(
+                {tick_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
             )
-        except Exception:
-            logger.warning("callback delivery failed", exc_info=True)
-            raw = CallbackResult.FAILED
+            if lost.is_set():
+                if not tick_task.done():
+                    tick_task.cancel()
+                with suppress(BaseException):
+                    await tick_task
+                raw: CallbackResult | bool = CallbackResult.FAILED
+            else:
+                try:
+                    raw = await tick_task
+                except Exception:
+                    logger.warning("callback delivery failed", exc_info=True)
+                    raw = CallbackResult.FAILED
         finally:
+            if not tick_task.done():
+                tick_task.cancel()
+                with suppress(BaseException):
+                    await tick_task
+            lost_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await lost_task
+            claim_cfg.current_claim_lost.reset(lost_token)
             claim_cfg.current_claim.reset(claim_token)
             renew_task.cancel()
-            with suppress(asyncio.CancelledError):
+            with suppress(BaseException):
                 await renew_task
         if isinstance(raw, bool):
             result = CallbackResult.DELIVERED if raw else CallbackResult.FAILED
