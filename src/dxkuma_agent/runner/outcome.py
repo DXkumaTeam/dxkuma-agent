@@ -43,12 +43,12 @@ class RunOutcome:
 
     @property
     def kind(self) -> str:
-        if not self.committed:
-            return "failed"
-        if self.memory_failed:
-            return "memory_failed"
         if self.uncertain_sends > 0:
             return "uncertain"
+        if self.memory_failed:
+            return "memory_failed"
+        if not self.committed:
+            return "failed"
         if self.executor_failed:
             return "interrupted"
         if self.delivered_sends > 0:
@@ -60,14 +60,19 @@ class RunOutcome:
     @property
     def records_completion(self) -> bool:
         """已执行过的结果需持久化完成事实，非成功结果也不自动重放。"""
-        return not self.ownership_lost and self.kind in {
-            "sent",
-            "silent",
-            "uncertain",
-            "interrupted",
-            "send_failed",
-            "failed",
-        }
+        return (
+            not self.ownership_lost
+            and not self.memory_failed
+            and self.kind
+            in {
+                "sent",
+                "silent",
+                "uncertain",
+                "interrupted",
+                "send_failed",
+                "failed",
+            }
+        )
 
     def __bool__(self) -> bool:
         return self.completed

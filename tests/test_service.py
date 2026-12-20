@@ -4465,6 +4465,142 @@ async def test_mixed_sends_with_sdk_interrupt_stays_uncertain_across_entries(
         await mdb2.dispose()
 
 
+async def test_uncommitted_mixed_sends_with_sdk_interrupt_is_uncertain(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class MixedNoCommit:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            first = await tx.send("confirmed")
+            await tx.sent(first, "m1")
+            await tx.send("uncertain")
+            raise RuntimeError("sdk interrupted before commit")
+
+    class MixedAfterCommit:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            self.calls += 1
+            first = await tx.send("confirmed")
+            await tx.sent(first, "m2")
+            await tx.send("uncertain")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="mixed",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="m2",
+                            content="confirmed",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                        )
+                    ],
+                )
+            )
+            raise RuntimeError("sdk interrupted after commit")
+
+    async def counts(db: Database) -> tuple[int, int]:
+        async with db.session() as s:
+            sends = len((await s.execute(select(sent_t))).all())
+            events = len((await s.execute(select(event_t))).all())
+        return sends, events
+
+    chat = event().chat
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t16-pre.db').as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    exec1 = MixedNoCommit()
+    svc1, _ = service(exec1, db=db, sent_log=SqlSentLog(db))
+    try:
+        first = await svc1.callback_tick(chat, "结果", job_id="mixed-pre")
+        comp = await SqlJobOutcomes(db).get("mixed-pre")
+        state = await svc1._job_send_state(str(chat), "mixed-pre")
+        assert first is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert state == "uncertain"
+        assert exec1.calls == 1
+        assert await counts(db) == (2, 0)
+    finally:
+        await svc1.close()
+        await db.dispose()
+
+    db2 = Database(dsn)
+    await db2.create_all()
+    exec2 = MixedNoCommit()
+    svc2, _ = service(exec2, db=db2, sent_log=SqlSentLog(db2))
+    try:
+        restarted = await svc2.callback_tick(chat, "结果", job_id="mixed-pre")
+        comp = await SqlJobOutcomes(db2).get("mixed-pre")
+        state = await svc2._job_send_state(str(chat), "mixed-pre")
+        assert restarted is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert state == "uncertain"
+        assert exec2.calls == 0
+        assert await counts(db2) == (2, 0)
+    finally:
+        await svc2.close()
+        await db2.dispose()
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    mem_dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r7-t16-mem.db').as_posix()}"
+    mdb = Database(mem_dsn)
+    await mdb.create_all()
+    exec3 = MixedAfterCommit()
+    svc3, _ = service(exec3, db=mdb, sent_log=SqlSentLog(mdb))
+    try:
+        failed_call = await svc3.callback_tick(chat, "结果", job_id="mixed-post-mem")
+        comp = await SqlJobOutcomes(mdb).get("mixed-post-mem")
+        assert failed_call is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "memory_failed"
+        assert comp.pending_outcome == "uncertain"
+        assert exec3.calls == 1
+    finally:
+        await svc3.close()
+        await mdb.dispose()
+
+    mdb2 = Database(mem_dsn)
+    await mdb2.create_all()
+    exec4 = MixedAfterCommit()
+    svc4, _ = service(exec4, db=mdb2, sent_log=SqlSentLog(mdb2))
+    try:
+        recovered = await svc4.callback_tick(chat, "结果", job_id="mixed-post-mem")
+        comp = await SqlJobOutcomes(mdb2).get("mixed-post-mem")
+        assert recovered is CallbackResult.FAILED
+        assert comp is not None and comp.outcome == "uncertain"
+        assert exec4.calls == 0
+        assert await counts(mdb2) == (2, 1)
+    finally:
+        await svc4.close()
+        await mdb2.dispose()
+
+
 async def test_cleanup_keeps_active_job_legacy_evidence_at_high_indices() -> None:
     from datetime import UTC, timedelta
 
