@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import job_completion as jc_t
@@ -46,27 +47,50 @@ class SqlJobOutcomes:
         chat_id: str,
         outcome: str,
         round_id: str | None = None,
+        session: AsyncSession | None = None,
     ) -> None:
+        if session is not None:
+            await self._record(
+                session,
+                job_id,
+                chat_id=chat_id,
+                outcome=outcome,
+                round_id=round_id,
+            )
+            return
         async with self._db.session() as s:
-            exists = (
-                await s.execute(select(jc_t.c.job_id).where(jc_t.c.job_id == job_id))
-            ).scalar_one_or_none()
-            if exists is None:
-                await s.execute(
-                    jc_t.insert().values(
-                        job_id=job_id,
-                        chat_id=chat_id,
-                        outcome=outcome,
-                        round_id=round_id,
-                    )
+            await self._record(
+                s, job_id, chat_id=chat_id, outcome=outcome, round_id=round_id
+            )
+
+    async def _record(
+        self,
+        s: AsyncSession,
+        job_id: str,
+        *,
+        chat_id: str,
+        outcome: str,
+        round_id: str | None = None,
+    ) -> None:
+        exists = (
+            await s.execute(select(jc_t.c.job_id).where(jc_t.c.job_id == job_id))
+        ).scalar_one_or_none()
+        if exists is None:
+            await s.execute(
+                jc_t.insert().values(
+                    job_id=job_id,
+                    chat_id=chat_id,
+                    outcome=outcome,
+                    round_id=round_id,
                 )
-            else:
-                await s.execute(
-                    update(jc_t)
-                    .where(jc_t.c.job_id == job_id)
-                    .values(
-                        outcome=outcome,
-                        round_id=round_id,
-                        updated_at=datetime.now(UTC),
-                    )
+            )
+        else:
+            await s.execute(
+                update(jc_t)
+                .where(jc_t.c.job_id == job_id)
+                .values(
+                    outcome=outcome,
+                    round_id=round_id,
+                    updated_at=datetime.now(UTC),
                 )
+            )

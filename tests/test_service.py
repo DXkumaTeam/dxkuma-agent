@@ -1395,6 +1395,60 @@ async def test_callback_silent_commit_is_delivered() -> None:
         await db.dispose()
 
 
+async def test_silent_completion_fact_is_atomic_with_memory(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import event as event_row_t
+
+    class Silent:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    original = SqlJobOutcomes.record
+    calls = 0
+
+    async def flaky(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("crash before completion")
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    try:
+        first, _ = service(Silent(), db=db)
+        try:
+            await first.callback_tick(event().chat, "结果", job_id="job-atomic")
+        except RuntimeError:
+            pass
+        async with db.session() as s:
+            rows_after_first = len((await s.execute(select(event_row_t))).all())
+        assert rows_after_first == 0
+        assert calls == 1
+        second, _ = service(Silent(), db=db)
+        assert await second.callback_tick(event().chat, "结果", job_id="job-atomic")
+        async with db.session() as s:
+            rows = len((await s.execute(select(event_row_t))).all())
+        assert rows == 1
+    finally:
+        await db.dispose()
+
+
 async def test_callback_silent_crash_before_confirm_does_not_rerun() -> None:
     from datetime import UTC, datetime, timedelta
 

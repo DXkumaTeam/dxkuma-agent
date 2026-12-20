@@ -1006,6 +1006,21 @@ class RoundService:
         persist_required = bool(
             rnd.committed and tx.payload and self._db and not ephemeral
         )
+        pre_outcome = RunOutcome(
+            committed=rnd.committed,
+            persist_required=persist_required,
+            persisted=True,
+            delivered_sends=len(delivered_records),
+            failed_sends=len(tx.failed_keys),
+            uncertain_sends=len(records) - len(delivered_records),
+            degraded=rnd.degraded,
+        )
+        completion_needed = (
+            idempotency_scope is not None
+            and self._job_outcomes is not None
+            and pre_outcome.completed
+        )
+        recorded_completion = False
         if persist_required and tx.payload:
             try:
                 async with self._db.transaction() as s:
@@ -1020,6 +1035,19 @@ class RoundService:
                     )
                     for profile in tx.profiles:
                         await write_profile(self._db, session=s, **profile)
+                    if (
+                        completion_needed
+                        and idempotency_scope is not None
+                        and self._job_outcomes is not None
+                    ):
+                        await self._job_outcomes.record(
+                            idempotency_scope,
+                            chat_id=rnd.chat_id,
+                            outcome=pre_outcome.kind,
+                            round_id=rnd.id,
+                            session=s,
+                        )
+                        recorded_completion = True
                 written = True
                 if self._presence:
                     await self._presence.bump_unlock(
@@ -1189,6 +1217,7 @@ class RoundService:
             idempotency_scope is not None
             and self._job_outcomes is not None
             and outcome.completed
+            and not recorded_completion
         ):
             await self._job_outcomes.record(
                 idempotency_scope,
