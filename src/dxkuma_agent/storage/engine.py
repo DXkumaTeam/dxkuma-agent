@@ -63,7 +63,7 @@ def _resolve_sqlite_delegate_duplicates(conn: Connection) -> None:
         if chat_id in seen:
             conn.execute(
                 text(
-                    "UPDATE delegate_task SET state = 'interrupted', "
+                    "UPDATE delegate_task SET state = 'interrupted', result = NULL, "
                     "updated_at = CURRENT_TIMESTAMP WHERE id = :id"
                 ),
                 {"id": task_id},
