@@ -3973,3 +3973,126 @@ async def test_cleanup_removes_unrelated_legacy_sent_in_active_job_chat() -> Non
     finally:
         await db.dispose()
     assert remaining == [(evidence_key, "作业证据")]
+
+
+async def test_pending_cache_invalidated_by_other_database_forget(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    faults = [True]
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    original_stage = SqlJobOutcomes.stage
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    async def flaky_stage(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+    monkeypatch.setattr(SqlJobOutcomes, "stage", flaky_stage)
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r6-t17-forget.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    chat = event().chat
+    job_id = "job-cross-forget"
+    svc, _ = service(Committer(), db=db_a, sent_log=SqlSentLog(db_a))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        assert result is CallbackResult.FAILED
+        assert job_id in svc._pending_completions
+        await forget_chat(db_b, FakeVectors(), str(chat))
+        assert job_id not in svc._pending_completions
+        faults[0] = False
+        assert await svc._load_completion(job_id) is None
+        assert await SqlJobOutcomes(db_a).get(job_id) is None
+    finally:
+        await svc.close()
+        await db_a.dispose()
+        await db_b.dispose()
+
+
+async def test_pending_cache_invalidated_by_other_database_dead(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    faults = [True]
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    original_stage = SqlJobOutcomes.stage
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    async def flaky_stage(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_stage(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+    monkeypatch.setattr(SqlJobOutcomes, "stage", flaky_stage)
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r6-t17-dead.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    calls_a = SqlCallbacks(db_a)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    cb_id = await calls_a.add(
+        chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+    )
+    svc, _ = service(Committer(), db=db_a, sent_log=SqlSentLog(db_a))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=cb_id)
+        assert result is CallbackResult.FAILED
+        assert cb_id in svc._pending_completions
+        calls_b = SqlCallbacks(db_b)
+        token = await calls_b.claim(cb_id, now=now)
+        assert token
+        assert (
+            await calls_b.retry(
+                cb_id, token=token, max_attempts=1, backoff_seconds=0, now=now
+            )
+            == 1
+        )
+        assert cb_id not in svc._pending_completions
+        faults[0] = False
+        assert await svc._load_completion(cb_id) is None
+        assert await SqlJobOutcomes(db_a).get(cb_id) is None
+    finally:
+        await svc.close()
+        await db_a.dispose()
+        await db_b.dispose()

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import event, inspect, text
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from dxkuma_agent.storage.tables import metadata
@@ -17,6 +19,50 @@ from dxkuma_agent.storage.tables import metadata
 def json_strict(obj: Any) -> str:
     """JSON 列统一序列化：禁止 NaN/Infinity，避免 PG JSONB 拒收时才炸。"""
     return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
+_forget_listeners: dict[str, dict[object, Callable[[str], None]]] = {}
+_job_listeners: dict[str, dict[object, Callable[[str], None]]] = {}
+
+
+def _listener_key(dsn: str, instance_id: int) -> str:
+    try:
+        url = make_url(dsn)
+    except Exception:
+        return f"dsn:{dsn}"
+    if url.get_backend_name() == "sqlite":
+        database = url.database
+        if database and database != ":memory:":
+            path = os.path.normcase(os.path.abspath(str(Path(database))))
+            return f"sqlite-file:{path}"
+        return f"sqlite-memory:{instance_id}"
+    return f"{url.get_backend_name()}:{url.render_as_string(hide_password=False)}"
+
+
+def _add_listener(
+    registry: dict[str, dict[object, Callable[[str], None]]],
+    key: str,
+    listener: Callable[[str], None],
+) -> Callable[[], None]:
+    token = object()
+    registry.setdefault(key, {})[token] = listener
+
+    def remove() -> None:
+        bucket = registry.get(key)
+        if bucket is None:
+            return
+        bucket.pop(token, None)
+        if not bucket:
+            registry.pop(key, None)
+
+    return remove
+
+
+def _notify_listeners(
+    registry: dict[str, dict[object, Callable[[str], None]]], key: str, value: str
+) -> None:
+    for listener in list(registry.get(key, {}).values()):
+        listener(value)
 
 
 def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
@@ -158,36 +204,21 @@ class Database:
         self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
         if self._engine.dialect.name == "sqlite":
             event.listen(self._engine.sync_engine, "connect", _sqlite_pragmas)
-        self._forget_listeners: dict[object, Callable[[str], None]] = {}
-        self._job_listeners: dict[object, Callable[[str], None]] = {}
+        self._listener_key = _listener_key(dsn, id(self))
 
     def add_forget_listener(
         self, listener: Callable[[str], None]
     ) -> Callable[[], None]:
-        token = object()
-        self._forget_listeners[token] = listener
-
-        def remove() -> None:
-            self._forget_listeners.pop(token, None)
-
-        return remove
+        return _add_listener(_forget_listeners, self._listener_key, listener)
 
     def add_job_listener(self, listener: Callable[[str], None]) -> Callable[[], None]:
-        token = object()
-        self._job_listeners[token] = listener
-
-        def remove() -> None:
-            self._job_listeners.pop(token, None)
-
-        return remove
+        return _add_listener(_job_listeners, self._listener_key, listener)
 
     def notify_forget(self, chat_id: str) -> None:
-        for listener in list(self._forget_listeners.values()):
-            listener(chat_id)
+        _notify_listeners(_forget_listeners, self._listener_key, chat_id)
 
     def notify_job(self, job_id: str) -> None:
-        for listener in list(self._job_listeners.values()):
-            listener(job_id)
+        _notify_listeners(_job_listeners, self._listener_key, job_id)
 
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:
