@@ -12,6 +12,9 @@ CLAIM_LEASE_SECONDS = 300.0
 current_claim: ContextVar[tuple[str, str] | None] = ContextVar(
     "dxkuma_current_claim", default=None
 )
+current_claim_lost: ContextVar[asyncio.Event | None] = ContextVar(
+    "dxkuma_current_claim_lost", default=None
+)
 
 
 def utcnow() -> datetime:
@@ -23,9 +26,20 @@ def stale_cutoff(now: datetime, lease_seconds: float | None = None) -> datetime:
     return now - timedelta(seconds=lease)
 
 
-async def renew_until_lost(renew: Callable[[], Awaitable[bool]]) -> None:
-    """长作业租约续期；失去所有权时返回。"""
+async def renew_until_lost(
+    renew: Callable[[], Awaitable[bool]],
+    *,
+    lost: asyncio.Event | None = None,
+) -> bool:
+    """长作业租约续期；失租（返回 False、异常或超时）置 lost 并返回 False。"""
     while True:
         await asyncio.sleep(max(0.01, CLAIM_LEASE_SECONDS / 3))
-        if not await renew():
-            return
+        try:
+            async with asyncio.timeout(max(0.01, CLAIM_LEASE_SECONDS / 2)):
+                ok = await renew()
+        except Exception:
+            ok = False
+        if not ok:
+            if lost is not None:
+                lost.set()
+            return False

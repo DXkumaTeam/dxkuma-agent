@@ -93,6 +93,33 @@ async def test_claimed_linger_is_invalidated_by_cancel_or_new_schedule(
     assert not await schedule.owned(old_id, old_token)
 
 
+async def test_expired_claim_is_not_owned_or_renewable(db: Database) -> None:
+    callbacks = SqlCallbacks(db)
+    schedule = SqlSchedule(db)
+    now = datetime.now(UTC)
+    cb_id = await callbacks.add(
+        "onebot12:private:1", content="x", fire_at=now - timedelta(seconds=1)
+    )
+    job_id = await schedule.schedule_linger(
+        "onebot12:private:1", fire_at=now - timedelta(seconds=1), payload={}
+    )
+    cb_token = await callbacks.claim(cb_id, now=now)
+    job_token = await schedule.claim(job_id, now=now)
+    assert cb_token and job_token
+    expired = now - timedelta(seconds=CLAIM_LEASE_SECONDS + 1)
+    async with db.session() as s:
+        await s.execute(
+            cb_t.update().where(cb_t.c.id == cb_id).values(claimed_at=expired)
+        )
+        await s.execute(
+            job_t.update().where(job_t.c.id == job_id).values(claimed_at=expired)
+        )
+    assert not await callbacks.owned(cb_id, cb_token)
+    assert not await schedule.owned(job_id, job_token)
+    assert not await callbacks.renew(cb_id, cb_token)
+    assert not await schedule.renew(job_id, job_token)
+
+
 async def test_startup_recovery_keeps_valid_leases(db: Database) -> None:
     callbacks = SqlCallbacks(db)
     schedule = SqlSchedule(db)

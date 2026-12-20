@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
 from dxkuma_agent.storage.engine import Database
@@ -155,8 +156,9 @@ class SqlSchedule:
     async def renew(
         self, job_id: str, token: str, *, now: datetime | None = None
     ) -> bool:
-        """续租；令牌不匹配说明所有权已转移。"""
+        """续租；令牌不匹配或租约已过期都视为失租。"""
         at = now or utcnow()
+        cutoff = stale_cutoff(at)
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
@@ -165,23 +167,39 @@ class SqlSchedule:
                     .where(job_t.c.id == job_id)
                     .where(job_t.c.state == "claimed")
                     .where(job_t.c.claim_token == token)
+                    .where(job_t.c.claimed_at > cutoff)
                     .values(claimed_at=at, updated_at=at)
                 ),
             )
         return bool(result.rowcount)
 
-    async def owned(self, job_id: str, token: str) -> bool:
-        async with self._db.session() as s:
+    async def owned(
+        self,
+        job_id: str,
+        token: str,
+        *,
+        now: datetime | None = None,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        cutoff = stale_cutoff(now or utcnow())
+
+        async def check(s: AsyncSession) -> bool:
             row = (
                 await s.execute(
                     select(job_t.c.id)
                     .where(job_t.c.id == job_id)
                     .where(job_t.c.state == "claimed")
                     .where(job_t.c.claim_token == token)
+                    .where(job_t.c.claimed_at > cutoff)
                     .limit(1)
                 )
             ).scalar_one_or_none()
-        return row is not None
+            return row is not None
+
+        if session is not None:
+            return await check(session)
+        async with self._db.session() as s:
+            return await check(s)
 
     async def finish(
         self, job_id: str, state: str = "done", *, token: str | None = None
