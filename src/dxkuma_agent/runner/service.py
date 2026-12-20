@@ -1063,9 +1063,7 @@ class RoundService:
                 ),
             )
         records = await self._sent_log.by_round(rnd.id)
-        delivered_records = [
-            r for r in records if r.delivered or r.message_id is not None
-        ]
+        delivered_records = [r for r in records if r.confirmed]
         batch_ids = {e.message_id for e in batch.events}
         quoted = {
             r.quote_message_id

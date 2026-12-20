@@ -31,6 +31,10 @@ class SentRecord:
     job_id: str | None = None
     delivered: bool = False
 
+    @property
+    def confirmed(self) -> bool:
+        return self.delivered or self.message_id is not None
+
 
 class SentLog(Protocol):
     async def reserve(

@@ -81,7 +81,6 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
         if table.name not in tables:
             continue
         existing_cols = {column["name"] for column in inspector.get_columns(table.name)}
-        added: set[str] = set()
         for col in table.columns:
             if col.name in existing_cols:
                 continue
@@ -95,10 +94,13 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
             conn.execute(
                 text(f"ALTER TABLE {quote(table.name)} ADD COLUMN {' '.join(parts)}")
             )
-            added.add(col.name)
-        if table.name == "sent" and "delivered" in added:
+        if table.name == "sent":
+            # 可重复的条件回填，修复“补列后、回填前”中断的中间状态。
             conn.execute(
-                text("UPDATE sent SET delivered = 1 WHERE message_id IS NOT NULL")
+                text(
+                    "UPDATE sent SET delivered = 1 "
+                    "WHERE message_id IS NOT NULL AND delivered = 0"
+                )
             )
         existing_indexes = {
             index["name"] for index in inspector.get_indexes(table.name)
