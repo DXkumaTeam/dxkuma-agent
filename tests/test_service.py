@@ -2970,7 +2970,7 @@ async def test_rebuilt_service_recovers_double_write_failure(
             raise RuntimeError("db down")
         await original_write(*args, **kwargs)
 
-    async def flaky_record(self, *args, **kwargs) -> None:
+    async def flaky_record(self, *args, **kwargs) -> bool:
         if faults[0]:
             raise RuntimeError("db down")
         return await original_record(self, *args, **kwargs)
@@ -3040,7 +3040,7 @@ async def test_silent_double_write_failure_does_not_rerun_executor(
             raise RuntimeError("db down")
         await original_write(*args, **kwargs)
 
-    async def flaky_record(self, *args, **kwargs) -> None:
+    async def flaky_record(self, *args, **kwargs) -> bool:
         if faults[0]:
             raise RuntimeError("db down")
         return await original_record(self, *args, **kwargs)
@@ -3404,7 +3404,7 @@ async def test_mixed_sends_semantics_consistent_across_entries(
             raise RuntimeError("db down")
         await original_write(*args, **kwargs)
 
-    async def flaky_record(self, *args, **kwargs) -> None:
+    async def flaky_record(self, *args, **kwargs) -> bool:
         if faults[0]:
             raise RuntimeError("db down")
         return await original_record(self, *args, **kwargs)
