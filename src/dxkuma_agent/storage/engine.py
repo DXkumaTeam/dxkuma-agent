@@ -7,7 +7,8 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from dxkuma_agent.storage.tables import metadata
@@ -28,6 +29,91 @@ def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
         cursor.close()
 
 
+def _default_sql(col: Any) -> str | None:
+    if col.server_default is not None:
+        arg = getattr(col.server_default, "arg", col.server_default)
+        if isinstance(arg, str):
+            return arg
+        return str(arg)
+    default = col.default
+    if default is not None and getattr(default, "is_scalar", False):
+        arg = default.arg
+        if isinstance(arg, bool):
+            return "1" if arg else "0"
+        if isinstance(arg, int | float):
+            return str(arg)
+        if isinstance(arg, str):
+            return "'" + arg.replace("'", "''") + "'"
+    if not col.nullable:
+        if col.type.python_type in (int, float, bool):
+            return "0"
+        return "''"
+    return None
+
+
+def _resolve_sqlite_delegate_duplicates(conn: Connection) -> None:
+    rows = conn.execute(
+        text(
+            "SELECT id, chat_id FROM delegate_task WHERE state = 'running' "
+            "ORDER BY chat_id, created_at DESC, id DESC"
+        )
+    ).all()
+    seen: set[str] = set()
+    for task_id, chat_id in rows:
+        if chat_id in seen:
+            conn.execute(
+                text(
+                    "UPDATE delegate_task SET state = 'interrupted', "
+                    "updated_at = CURRENT_TIMESTAMP WHERE id = :id"
+                ),
+                {"id": task_id},
+            )
+        else:
+            seen.add(chat_id)
+
+
+def _upgrade_sqlite_schema(conn: Connection) -> None:
+    """SQLite dev 库的轻量升级：create_all 不补已有表的列和索引。"""
+    inspector = inspect(conn)
+    quote = conn.dialect.identifier_preparer.quote
+    tables = set(inspector.get_table_names())
+    for table in metadata.sorted_tables:
+        if table.name not in tables:
+            continue
+        existing_cols = {column["name"] for column in inspector.get_columns(table.name)}
+        added: set[str] = set()
+        for col in table.columns:
+            if col.name in existing_cols:
+                continue
+            type_sql = col.type.compile(dialect=conn.dialect)
+            parts = [quote(col.name), type_sql]
+            if not col.nullable:
+                parts.append("NOT NULL")
+            default_sql = _default_sql(col)
+            if default_sql is not None:
+                parts.append(f"DEFAULT {default_sql}")
+            conn.execute(
+                text(f"ALTER TABLE {quote(table.name)} ADD COLUMN {' '.join(parts)}")
+            )
+            added.add(col.name)
+        if table.name == "sent" and "delivered" in added:
+            conn.execute(
+                text("UPDATE sent SET delivered = 1 WHERE message_id IS NOT NULL")
+            )
+        existing_indexes = {
+            index["name"] for index in inspector.get_indexes(table.name)
+        }
+        for index in table.indexes:
+            if index.name in existing_indexes:
+                continue
+            if (
+                table.name == "delegate_task"
+                and index.name == "uq_delegate_running_chat"
+            ):
+                _resolve_sqlite_delegate_duplicates(conn)
+            index.create(conn, checkfirst=True)
+
+
 class Database:
     def __init__(self, dsn: str) -> None:
         self._engine = create_async_engine(
@@ -40,6 +126,8 @@ class Database:
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:
             await conn.run_sync(metadata.create_all)
+            if self._engine.dialect.name == "sqlite":
+                await conn.run_sync(_upgrade_sqlite_schema)
 
     async def drop_all(self) -> None:
         async with self._engine.begin() as conn:
