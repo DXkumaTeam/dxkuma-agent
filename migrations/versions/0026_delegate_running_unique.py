@@ -26,10 +26,32 @@ def _index_exists() -> bool:
     )
 
 
+def _resolve_duplicate_running(bind: sa.Connection) -> None:
+    rows = bind.execute(
+        sa.text(
+            "SELECT id, chat_id FROM delegate_task WHERE state = 'running' "
+            "ORDER BY chat_id, created_at DESC, id DESC"
+        )
+    ).all()
+    seen: set[str] = set()
+    for task_id, chat_id in rows:
+        if chat_id in seen:
+            bind.execute(
+                sa.text(
+                    "UPDATE delegate_task SET state = 'interrupted', result = NULL, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE id = :id"
+                ),
+                {"id": task_id},
+            )
+        else:
+            seen.add(chat_id)
+
+
 def upgrade() -> None:
     # 新库在 0001 用当前 metadata 建表时已带该索引；老库才需要补。
     if _index_exists():
         return
+    _resolve_duplicate_running(op.get_bind())
     op.create_index(
         "uq_delegate_running_chat",
         "delegate_task",
