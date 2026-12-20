@@ -134,12 +134,28 @@ async def cleanup(db: Database, vectors, days: int = 30) -> int:
         archive_ids = [
             r[0] for r in (await s.execute(select(archive_t.c.id).where(dead))).all()
         ]
+        active_job_ids = select(scheduled_job_t.c.id).where(
+            scheduled_job_t.c.state.in_(("pending", "claimed"))
+        )
+        active_job_chats = select(scheduled_job_t.c.chat_id).where(
+            scheduled_job_t.c.state.in_(("pending", "claimed"))
+        )
         removed = 0
         for table in CLEAN_TABLES:
-            result = cast(
-                "CursorResult[Any]",
-                await s.execute(delete(table).where(table.c.created_at < cutoff)),
-            )
+            stmt = delete(table).where(table.c.created_at < cutoff)
+            if table.name in {"sent", "job_completion"}:
+                preserve = or_(
+                    and_(
+                        table.c.job_id.is_not(None),
+                        table.c.job_id.in_(active_job_ids),
+                    ),
+                    and_(
+                        table.c.job_id.is_(None),
+                        table.c.chat_id.in_(active_job_chats),
+                    ),
+                )
+                stmt = stmt.where(~preserve)
+            result = cast("CursorResult[Any]", await s.execute(stmt))
             removed += result.rowcount or 0
         result = cast(
             "CursorResult[Any]",
