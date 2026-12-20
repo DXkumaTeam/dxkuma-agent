@@ -287,6 +287,7 @@ job_completion = Table(
     Column("payload", JSONType),
     Column("senders", JSONType),
     Column("profiles", JSONType),
+    Column("pending_outcome", String(32)),
     _created(),
     _updated(),
 )

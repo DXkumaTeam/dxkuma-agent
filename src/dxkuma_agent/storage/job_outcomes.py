@@ -22,6 +22,7 @@ class JobCompletion:
     payload: dict[str, Any] | None = None
     senders: list[list[str]] | None = None
     profiles: list[dict[str, Any]] | None = None
+    pending_outcome: str | None = None
 
 
 class SqlJobOutcomes:
@@ -45,6 +46,7 @@ class SqlJobOutcomes:
             payload=row.get("payload"),
             senders=row.get("senders"),
             profiles=row.get("profiles"),
+            pending_outcome=row.get("pending_outcome"),
         )
 
     async def record(
@@ -57,6 +59,7 @@ class SqlJobOutcomes:
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
+        pending_outcome: str | None = None,
         session: AsyncSession | None = None,
     ) -> None:
         if session is not None:
@@ -69,6 +72,7 @@ class SqlJobOutcomes:
                 payload=payload,
                 senders=senders,
                 profiles=profiles,
+                pending_outcome=pending_outcome,
             )
             return
         async with self._db.session() as s:
@@ -81,6 +85,7 @@ class SqlJobOutcomes:
                 payload=payload,
                 senders=senders,
                 profiles=profiles,
+                pending_outcome=pending_outcome,
             )
 
     async def _record(
@@ -94,6 +99,7 @@ class SqlJobOutcomes:
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
+        pending_outcome: str | None = None,
     ) -> None:
         exists = (
             await s.execute(select(jc_t.c.job_id).where(jc_t.c.job_id == job_id))
@@ -105,6 +111,7 @@ class SqlJobOutcomes:
             "payload": payload,
             "senders": senders,
             "profiles": profiles,
+            "pending_outcome": pending_outcome,
         }
         if exists is None:
             await s.execute(jc_t.insert().values(job_id=job_id, **values))
