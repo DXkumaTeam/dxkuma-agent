@@ -35,12 +35,32 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def _downgrade_revisions() -> list[str] | None:
-    """返回 Alembic 即将执行的降级修订号，支持绝对与相对目标。"""
+_NON_DOWNGRADE_MIGRATION_COMMANDS = frozenset(
+    {
+        "upgrade",
+        "retrieve_migrations",
+        "nothing",
+        "show_current",
+        "_display_current_history",
+        "display_version",
+        "do_stamp",
+        "do_ensure_version",
+        "edit_current",
+    }
+)
+
+
+def _downgrade_revisions() -> list[str]:
+    """返回 Alembic 即将执行的降级修订号；无法识别执行形态时失败关闭。"""
     migration_context = context.get_context()
     fn = getattr(migration_context, "_migrations_fn", None)
-    if fn is None or getattr(fn, "__name__", "") != "downgrade":
-        return None
+    name = getattr(fn, "__name__", "")
+    if name in _NON_DOWNGRADE_MIGRATION_COMMANDS:
+        return []
+    if fn is None or name != "downgrade":
+        raise RuntimeError(
+            "无法识别 Alembic 迁移执行函数，拒绝在不确定时执行可能跨越 0039 的迁移"
+        )
     try:
         heads = migration_context.get_current_heads()
         steps = list(fn(heads, migration_context))
@@ -48,11 +68,15 @@ def _downgrade_revisions() -> list[str] | None:
         raise RuntimeError(
             "无法解析 Alembic 降级目标，拒绝在不确定时执行可能跨越 0039 的迁移"
         ) from exc
-    return [
-        step.revision.revision
-        for step in steps
-        if isinstance(step, RevisionStep) and not step.is_upgrade
-    ]
+    revisions: list[str] = []
+    for step in steps:
+        if not isinstance(step, RevisionStep):
+            raise RuntimeError(
+                "无法识别 Alembic 降级步骤，拒绝在不确定时执行可能跨越 0039 的迁移"
+            )
+        if not step.is_upgrade:
+            revisions.append(step.revision.revision)
+    return revisions
 
 
 def _restore_job_recovery_before_downgrade(connection: Connection) -> bool:
@@ -65,15 +89,15 @@ def _restore_job_recovery_before_downgrade(connection: Connection) -> bool:
         return False
     try:
         current_number = int(current)
-    except TypeError, ValueError:
-        return False
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"无法解析当前 Alembic 修订 {current!r}，拒绝执行可能跨越 0039 的降级"
+        ) from exc
     if current_number < 39:
         return False
     if "job_recovery" not in inspect(connection).get_table_names():
         return False
     revisions = _downgrade_revisions()
-    if revisions is None:
-        return False
     drops_table = "0039" in revisions
     if "0040" not in revisions and not drops_table:
         return False

@@ -1,7 +1,8 @@
 import importlib.util
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
+import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -909,3 +910,144 @@ async def test_backfill_current_forget_version_evidence_stays_readable(
     assert journal.round_id == "new-null"
     assert journal.pending_outcome == "silent"
     assert journal.forget_version == 2
+
+
+def _load_migrations_env(monkeypatch):
+    from alembic.config import Config
+    from alembic.runtime.environment import EnvironmentContext
+    from alembic.script import ScriptDirectory
+
+    import dxkuma_agent.config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "SETTINGS",
+        SimpleNamespace(pg_dsn="sqlite+aiosqlite://"),
+    )
+    root = Path(__file__).resolve().parents[1]
+    config = Config()
+    config.set_main_option("script_location", str(root / "migrations"))
+    script = ScriptDirectory.from_config(config)
+    with EnvironmentContext(config, script, fn=lambda rev, ctx: []):
+        spec = importlib.util.spec_from_file_location(
+            "dxkuma_agent_test_migrations_env", root / "migrations" / "env.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    def use_context(current: str | None, fn: object) -> None:
+        migration_context = SimpleNamespace(
+            _migrations_fn=fn,
+            get_current_revision=lambda: current,
+            get_current_heads=lambda: (current,) if current else (),
+        )
+        monkeypatch.setattr(
+            module,
+            "context",
+            SimpleNamespace(get_context=lambda: migration_context),
+        )
+
+    return module, use_context
+
+
+def _revision_step(revision: str, *, is_upgrade: bool = False):
+    from alembic.runtime.migration import RevisionStep
+
+    step = object.__new__(RevisionStep)
+    step.revision = SimpleNamespace(revision=revision)
+    step.is_upgrade = is_upgrade
+    return step
+
+
+def test_env_downgrade_fails_closed_for_unknown_command(monkeypatch) -> None:
+    env, use_context = _load_migrations_env(monkeypatch)
+
+    def legacy_downgrade(heads, migration_context):
+        return [_revision_step("0039")]
+
+    use_context("0040", legacy_downgrade)
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_recovery (job_id TEXT PRIMARY KEY)")
+        with pytest.raises(RuntimeError, match="无法识别 Alembic 迁移执行函数"):
+            env._restore_job_recovery_before_downgrade(conn)
+    engine.dispose()
+
+
+def test_env_downgrade_fails_closed_for_missing_command_or_unknown_step(
+    monkeypatch,
+) -> None:
+    env, use_context = _load_migrations_env(monkeypatch)
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_recovery (job_id TEXT PRIMARY KEY)")
+
+        use_context("0040", None)
+        with pytest.raises(RuntimeError, match="无法识别 Alembic 迁移执行函数"):
+            env._restore_job_recovery_before_downgrade(conn)
+
+        def downgrade(heads, migration_context):
+            return [object()]
+
+        use_context("0040", downgrade)
+        with pytest.raises(RuntimeError, match="无法识别 Alembic 降级步骤"):
+            env._restore_job_recovery_before_downgrade(conn)
+    engine.dispose()
+
+
+def test_env_downgrade_fails_closed_for_unknown_current_revision(monkeypatch) -> None:
+    env, use_context = _load_migrations_env(monkeypatch)
+
+    def downgrade(heads, migration_context):
+        return []
+
+    use_context("legacy-head", downgrade)
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_recovery (job_id TEXT PRIMARY KEY)")
+        with pytest.raises(RuntimeError, match="无法解析当前 Alembic 修订"):
+            env._restore_job_recovery_before_downgrade(conn)
+    engine.dispose()
+
+
+def test_env_downgrade_keeps_known_commands_and_revision_steps(monkeypatch) -> None:
+    env, use_context = _load_migrations_env(monkeypatch)
+    restored: list[object] = []
+    monkeypatch.setattr(
+        env,
+        "restore_job_recovery_to_audit",
+        lambda connection: restored.append(connection),
+    )
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_recovery (job_id TEXT PRIMARY KEY)")
+
+        for name in ("upgrade", "display_version", "do_stamp", "do_ensure_version"):
+
+            def command(heads, migration_context):
+                return [_revision_step("0040", is_upgrade=True)]
+
+            command.__name__ = name
+            use_context("0040", command)
+            assert env._restore_job_recovery_before_downgrade(conn) is False
+        assert restored == []
+
+        def downgrade(heads, migration_context):
+            return [_revision_step("0039")]
+
+        use_context("0040", downgrade)
+        assert env._restore_job_recovery_before_downgrade(conn) is False
+        assert len(restored) == 1
+        assert "job_recovery" not in sa.inspect(conn).get_table_names()
+
+        conn.exec_driver_sql("CREATE TABLE job_recovery (job_id TEXT PRIMARY KEY)")
+
+        def downgrade(heads, migration_context):
+            return [_revision_step("0040")]
+
+        use_context("0042", downgrade)
+        assert env._restore_job_recovery_before_downgrade(conn) is True
+        assert len(restored) == 2
+        assert "__job_recovery_restore_tmp" in sa.inspect(conn).get_table_names()
+    engine.dispose()
