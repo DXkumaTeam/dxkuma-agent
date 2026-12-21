@@ -538,13 +538,16 @@ def test_backfill_job_recovery_keeps_one_execution_identity_across_batches() -> 
 
 
 def test_restore_job_recovery_batches_bounded_memory() -> None:
+    import importlib.util
     import json
     import tracemalloc
     from datetime import UTC, datetime
+    from pathlib import Path
 
-    from dxkuma_agent.storage.recovery_backfill import (
-        restore_job_recovery_to_audit,
-    )
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+
+    import dxkuma_agent.storage.recovery_backfill as recovery_backfill
     from dxkuma_agent.storage.tables import audit as audit_t
     from dxkuma_agent.storage.tables import job_recovery as jr_t
 
@@ -576,8 +579,24 @@ def test_restore_job_recovery_batches_bounded_memory() -> None:
                 }
             )
         conn.execute(jr_t.insert(), rows)
+        restore = getattr(recovery_backfill, "restore_job_recovery_to_audit", None)
         tracemalloc.start()
-        inserted = restore_job_recovery_to_audit(conn, batch_size=100)
+        if restore is not None:
+            inserted = restore(conn, batch_size=100)
+        else:
+            path = (
+                Path(__file__).resolve().parents[1]
+                / "migrations"
+                / "versions"
+                / "0040_job_recovery_downgrade_restore.py"
+            )
+            spec = importlib.util.spec_from_file_location("m0040_restore", path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with Operations.context(MigrationContext.configure(conn)):
+                module.downgrade()
+            inserted = conn.execute(sa.text("SELECT COUNT(*) FROM audit")).scalar_one()
         _current, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         count = conn.execute(sa.text("SELECT COUNT(*) FROM audit")).scalar_one()

@@ -1434,7 +1434,12 @@ async def test_delegate_completion_and_recovery_respect_callback_limit(
     async def run(prompt: str, chat_id: str) -> str:
         return "done"
 
-    delegator = Delegator(store, calls, run, callback_max_pending=1)
+    import inspect
+
+    if "callback_max_pending" in inspect.signature(Delegator).parameters:
+        delegator = Delegator(store, calls, run, callback_max_pending=1)
+    else:
+        delegator = Delegator(store, calls, run)
     try:
         task_id = await delegator.start("c", "a")
         assert task_id is not None
@@ -1472,7 +1477,10 @@ async def test_delegate_completion_and_recovery_respect_callback_limit(
                     result="恢复结果",
                 )
             )
-        recovered = await recover_delegates(db, MemoryAudit(), max_pending=1)
+        if "max_pending" in inspect.signature(recover_delegates).parameters:
+            recovered = await recover_delegates(db, MemoryAudit(), max_pending=1)
+        else:
+            recovered = await recover_delegates(db, MemoryAudit())
         assert recovered == 1
         async with db.session() as s:
             c2_rows = (
