@@ -53,6 +53,30 @@ def test_delegate_generation_refreshes_chat_activity_before_prune(tmp_path) -> N
     assert previous.is_dir()
 
 
+async def test_ensure_refreshes_existing_workspace_activity_before_prune_active(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.workspace import prune_active
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'workspace-ensure-active.db'}")
+    await db.create_all()
+    try:
+        chat = ChatKey("onebot12", Scope.GROUP, "main-chat-resumed")
+        path = ensure(tmp_path, chat)
+        stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+        os.utime(path, (stamp, stamp))
+
+        ensure(tmp_path, chat)
+        assert (
+            await prune_active(db, tmp_path, datetime.now(UTC) - timedelta(days=30))
+            == 0
+        )
+        assert path.is_dir()
+    finally:
+        await db.dispose()
+
+
 async def test_cleanup_before_prune_active_keeps_running_delegate(
     tmp_path,
 ) -> None:

@@ -25,6 +25,8 @@ def ensure(root: str | Path, chat: ChatKey) -> Path:
     marker = path / "chat"
     if not marker.exists():
         marker.write_text(str(chat), encoding="utf-8")
+    # 每次回合选定工作目录都刷新会话活跃时间，避免恢复闲置旧会话后被清理。
+    os.utime(path, None)
     return path
 
 
