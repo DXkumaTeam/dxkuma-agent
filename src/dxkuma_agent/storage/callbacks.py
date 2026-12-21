@@ -115,9 +115,12 @@ class SqlCallbacks:
 
     async def state(self, callback_id: str) -> str | None:
         async with self._db.session() as s:
-            return (
-                await s.execute(select(cb_t.c.state).where(cb_t.c.id == callback_id))
-            ).scalar_one_or_none()
+            return await self.state_in(s, callback_id)
+
+    async def state_in(self, session: AsyncSession, callback_id: str) -> str | None:
+        return (
+            await session.execute(select(cb_t.c.state).where(cb_t.c.id == callback_id))
+        ).scalar_one_or_none()
 
     async def due(self, now: datetime) -> list[RowMapping]:
         cutoff = stale_cutoff(now)

@@ -5447,3 +5447,72 @@ async def test_journal_read_rechecks_saved_forget_version() -> None:
         assert await outcomes.journaled_pending("job-version-recheck") is None
     finally:
         await db.dispose()
+
+
+async def test_cached_completion_checks_forget_version_in_write_transaction(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    faults = [True]
+    original_write = service_mod.write_commit
+    original_record = SqlJobOutcomes.record
+    original_stage = SqlJobOutcomes.stage
+    original_journal = SqlJobOutcomes.journal_pending
+
+    async def flaky_write(*args, **kwargs) -> None:
+        if faults[0]:
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    async def flaky_record(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_record(self, *args, **kwargs)
+
+    async def flaky_stage(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_stage(self, *args, **kwargs)
+
+    async def flaky_journal(self, *args, **kwargs) -> bool:
+        if faults[0]:
+            raise RuntimeError("db down")
+        return await original_journal(self, *args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", flaky_write)
+    monkeypatch.setattr(SqlJobOutcomes, "record", flaky_record)
+    monkeypatch.setattr(SqlJobOutcomes, "stage", flaky_stage)
+    monkeypatch.setattr(SqlJobOutcomes, "journal_pending", flaky_journal)
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r8-p2-01.db').as_posix()}"
+    db_a = Database(dsn)
+    await db_a.create_all()
+    db_b = Database(dsn)
+    chat = event().chat
+    job_id = "job-cache-forget-race"
+    svc, _ = service(Committer(), db=db_a, sent_log=SqlSentLog(db_a))
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+        assert result is CallbackResult.FAILED
+        assert job_id in svc._pending_completions
+        assert svc._pending_versions[job_id] == 0
+
+        async def forget_before_record(self, *args, **kwargs) -> bool:
+            await forget_chat(db_b, FakeVectors(), str(chat))
+            return await original_record(self, *args, **kwargs)
+
+        monkeypatch.setattr(SqlJobOutcomes, "record", forget_before_record)
+        loaded = await svc._load_completion(job_id)
+        completion = await SqlJobOutcomes(db_b).get(job_id)
+        cached = job_id in svc._pending_completions
+    finally:
+        await svc.close()
+        await db_a.dispose()
+        await db_b.dispose()
+    assert loaded is None
+    assert completion is None
+    assert not cached

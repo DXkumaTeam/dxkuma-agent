@@ -520,7 +520,14 @@ class RoundService:
 
         return _OwnerGuard(check, check_in, token=token)
 
-    def _pop_pending(self, job_id: str) -> None:
+    def _pop_pending(
+        self, job_id: str, *, expected: JobCompletion | None = None
+    ) -> None:
+        if (
+            expected is not None
+            and self._pending_completions.get(job_id) is not expected
+        ):
+            return
         self._pending_completions.pop(job_id, None)
         self._pending_stamps.pop(job_id, None)
         self._pending_versions.pop(job_id, None)
@@ -592,17 +599,13 @@ class RoundService:
         pending = self._pending_completions.get(job_id)
         if pending is not None:
             cached_version = self._pending_versions.get(job_id)
-            if cached_version is not None and self._db is not None:
-                if await forget_version(self._db, pending.chat_id) != cached_version:
-                    self._pop_pending(job_id)
-                    return None
-            terminal = False
-            if self._callbacks is not None:
-                callback_state = await self._callbacks.state(job_id)
-                terminal = callback_state in _TERMINAL_CALLBACK_STATES
-            if terminal:
-                self._pop_pending(job_id)
-                return None
+
+            async def terminal_callback(session: AsyncSession) -> bool:
+                if self._callbacks is None:
+                    return False
+                state = await self._callbacks.state_in(session, job_id)
+                return state in _TERMINAL_CALLBACK_STATES
+
             if owner_guard is not None and not await owner_guard.check():
                 return pending
             try:
@@ -616,6 +619,10 @@ class RoundService:
                     profiles=pending.profiles,
                     pending_outcome=pending.pending_outcome,
                     guard=owner_guard.check_in if owner_guard is not None else None,
+                    forget_version=cached_version,
+                    terminal_check=(
+                        terminal_callback if self._callbacks is not None else None
+                    ),
                 )
             except Exception as exc:
                 with suppress(Exception):
@@ -626,10 +633,21 @@ class RoundService:
                         reason=f"{type(exc).__name__}: {exc}"[:300],
                     )
                 return pending
-            self._pop_pending(job_id)
             if applied is False:
+                self._pop_pending(job_id, expected=pending)
+                if cached_version is not None and self._db is not None:
+                    if (
+                        await forget_version(self._db, pending.chat_id)
+                        != cached_version
+                    ):
+                        return None
+                if self._callbacks is not None:
+                    callback_state = await self._callbacks.state(job_id)
+                    if callback_state in _TERMINAL_CALLBACK_STATES:
+                        return None
                 latest = await self._job_outcomes.get(job_id)
                 return latest if latest is not None else pending
+            self._pop_pending(job_id, expected=pending)
             return pending
         if self._callbacks is not None:
             callback_state = await self._callbacks.state(job_id)
@@ -672,13 +690,8 @@ class RoundService:
             forget_version_at = await forget_version(self._db, chat_id)
         self._remember_pending(completion, forget_version=forget_version_at)
 
-        async def require_owner(session: AsyncSession) -> None:
-            if owner_guard is not None and not await owner_guard.check_in(session):
-                raise JobInvalidated(job_id)
-
         try:
             async with self._db.transaction() as s:
-                await self._db.guard_write(s, require_owner)
                 applied = await self._job_outcomes.record(
                     job_id,
                     chat_id=chat_id,
@@ -690,6 +703,7 @@ class RoundService:
                     pending_outcome=pending_outcome,
                     session=s,
                     guard=owner_guard.check_in if owner_guard is not None else None,
+                    forget_version=forget_version_at,
                 )
                 if applied is False:
                     self._pop_pending(job_id)
