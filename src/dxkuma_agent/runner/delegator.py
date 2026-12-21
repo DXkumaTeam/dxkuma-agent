@@ -329,52 +329,54 @@ class Delegator:
         lost: asyncio.Event,
         finalizing: asyncio.Event,
     ) -> None:
-        renew_interval = max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 3)
-        poll_interval = min(
-            max(0.01, DELEGATE_POLL_SECONDS),
-            renew_interval,
-        )
+        lease_seconds = delegate_store.DELEGATE_LEASE_SECONDS
+        renew_interval = max(0.01, lease_seconds / 3)
+        poll_interval = min(max(0.01, DELEGATE_POLL_SECONDS), renew_interval)
+        call_timeout = max(0.01, lease_seconds / 2)
         loop = asyncio.get_running_loop()
         next_renew = loop.time() + renew_interval
+        stopping = False
         while True:
             await asyncio.sleep(poll_interval)
             if finalizing.is_set():
                 return
+            row: dict | None = None
+            row_known = False
             try:
-                row = await self._db.by_id(task_id)
+                async with asyncio.timeout(call_timeout):
+                    row = await self._db.by_id(task_id)
+                row_known = True
             except Exception:
                 if finalizing.is_set():
                     return
-                lost.set()
-                return
             if finalizing.is_set():
                 return
-            if row is None:
-                lost.set()
-                return
-            owned = row.get("owner_id") == self._instance_id
-            if row.get("state") == "running":
-                if not owned:
+            if row_known:
+                if row is None:
                     lost.set()
                     return
-                if row.get("cancel_requested"):
-                    # 取消收尾可能跨过租约：继续续租直到执行器真正停止。
-                    lost.set()
-            else:
-                if row.get("state") == "interrupted" or not owned:
-                    lost.set()
-                return
+                owned = row.get("owner_id") == self._instance_id
+                state = row.get("state")
+                if state == "running":
+                    if not owned:
+                        lost.set()
+                        return
+                    if row.get("cancel_requested"):
+                        stopping = True
+                        lost.set()
+                else:
+                    if state == "interrupted" or not owned:
+                        lost.set()
+                    return
             now = loop.time()
             if now < next_renew:
                 continue
             next_renew = now + renew_interval
-            lease_until = datetime.now(UTC) + timedelta(
-                seconds=delegate_store.DELEGATE_LEASE_SECONDS
-            )
+            renew_at = datetime.now(UTC)
+            lease_until = renew_at + timedelta(seconds=lease_seconds)
+            renewed = False
             try:
-                async with asyncio.timeout(
-                    max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 2)
-                ):
+                async with asyncio.timeout(call_timeout):
                     renewed = await self._db.renew(
                         task_id, self._instance_id, lease_until=lease_until
                     )
@@ -384,19 +386,48 @@ class Delegator:
                 renewed = False
             if finalizing.is_set():
                 return
-            if not renewed:
+            if renewed:
+                continue
+            if (
+                row_known
+                and row is not None
+                and row.get("owner_id") == self._instance_id
+                and row.get("state") in {"done", "failed", "cancelled"}
+            ):
+                return
+            if not row_known or (
+                row is not None
+                and row.get("owner_id") == self._instance_id
+                and row.get("state") == "running"
+            ):
+                stopping = True
+            if stopping or (
+                row_known and row is not None and row.get("cancel_requested")
+            ):
+                # 停止收尾可能跨过原租约：即使普通续租失败，也保住停止租约，
+                # 让其他进程看到旧执行者尚未确认停止。
                 try:
-                    row = await self._db.by_id(task_id)
+                    async with asyncio.timeout(call_timeout):
+                        refreshed = await self._db.extend_lease(
+                            task_id,
+                            self._instance_id,
+                            lease_until=lease_until,
+                            now=renew_at,
+                        )
                 except Exception:
-                    row = None
-                if (
-                    row is not None
-                    and row.get("owner_id") == self._instance_id
-                    and row.get("state") in {"done", "failed", "cancelled"}
+                    if finalizing.is_set():
+                        return
+                    refreshed = False
+                if refreshed:
+                    lost.set()
+                    continue
+            lost.set()
+            if row_known and row is not None:
+                if row.get("state") == "interrupted" or (
+                    row.get("owner_id") != self._instance_id
                 ):
                     return
-                lost.set()
-                return
+            # 继续轮询：停止路径可能随后落库取消请求，或写入最终终态。
 
     async def _request_stop(self, task_id: str) -> None:
         """停止路径先落库取消请求，再取消内部执行器，供其他实例识别收尾中。"""

@@ -912,3 +912,162 @@ async def test_historical_pending_callback_without_state_recovers_uncertain(
     assert recovered == 1
     assert row is not None and row["state"] == "uncertain"
     assert [r["payload"]["content"] for r in due] == ["失败通知"]
+
+
+async def test_cross_process_canceling_delegate_keeps_stop_lease_until_released(
+    tmp_path,
+) -> None:
+    import asyncio
+    import json
+    import sys
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'delegate-cross.db').as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+
+    old_script = tmp_path / "old_process.py"
+    old_script.write_text(
+        """
+import asyncio
+import sys
+from pathlib import Path
+
+from dxkuma_agent.runner import delegator as delegator_mod
+from dxkuma_agent.runner.delegator import Delegator
+from dxkuma_agent.storage import delegate as delegate_mod
+from dxkuma_agent.storage.callbacks import SqlCallbacks
+from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.engine import Database
+
+
+async def main() -> None:
+    dsn, out_dir = sys.argv[1], Path(sys.argv[2])
+    delegate_mod.DELEGATE_LEASE_SECONDS = 0.45
+    delegator_mod.DELEGATE_POLL_SECONDS = 0.02
+    db = Database(dsn)
+    await db.create_all()
+
+    class FailingRenew(SqlDelegate):
+        async def renew(self, *args, **kwargs):
+            if (out_dir / "fail_renew").exists():
+                raise RuntimeError("renew down")
+            return await super().renew(*args, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        (out_dir / "old_started").write_text("1")
+        try:
+            await asyncio.Event().wait()
+            return "old"
+        except asyncio.CancelledError:
+            (out_dir / "cleanup_entered").write_text("1")
+            while not (out_dir / "release").exists():
+                await asyncio.sleep(0.02)
+            raise
+
+    delegator = Delegator(FailingRenew(db), SqlCallbacks(db), run)
+    try:
+        task_id = await delegator.start("c", "old")
+        assert task_id is not None
+        (out_dir / "task_id").write_text(task_id)
+        await delegator._tasks["c"]
+    finally:
+        await db.dispose()
+
+
+asyncio.run(main())
+""".lstrip(),
+        encoding="utf-8",
+    )
+    new_script = tmp_path / "new_process.py"
+    new_script.write_text(
+        """
+import asyncio
+import json
+import sys
+
+from dxkuma_agent.ops.audit import MemoryAudit
+from dxkuma_agent.runner.delegator import Delegator
+from dxkuma_agent.runner.recovery import recover_delegates
+from dxkuma_agent.storage import delegate as delegate_mod
+from dxkuma_agent.storage.callbacks import SqlCallbacks
+from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.engine import Database
+
+
+async def main() -> None:
+    delegate_mod.DELEGATE_LEASE_SECONDS = 0.45
+    db = Database(sys.argv[1])
+    await db.create_all()
+    store = SqlDelegate(db)
+    try:
+        recovered = await recover_delegates(db, MemoryAudit())
+        async def run(prompt: str, chat_id: str) -> str:
+            return "new"
+        delegator = Delegator(store, SqlCallbacks(db), run)
+        new_id = await delegator.start("c", "new")
+        print(json.dumps({"recovered": recovered, "new_id": new_id}))
+        if delegator._tasks:
+            await asyncio.gather(*delegator._tasks.values())
+    finally:
+        await db.dispose()
+
+
+asyncio.run(main())
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    async def wait_file(name: str) -> None:
+        for _ in range(300):
+            if (tmp_path / name).exists():
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"missing {name}")
+
+    async def run_new(*args: str) -> dict:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(new_script),
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        assert proc.returncode == 0, stderr.decode(errors="replace")
+        return json.loads(stdout.decode().strip().splitlines()[-1])
+
+    old_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(old_script),
+        dsn,
+        str(tmp_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    db_parent = Database(dsn)
+    store = SqlDelegate(db_parent)
+    try:
+        await wait_file("task_id")
+        task_id = (tmp_path / "task_id").read_text()
+        await wait_file("old_started")
+        assert await store.request_cancel(task_id)
+        await wait_file("cleanup_entered")
+        (tmp_path / "fail_renew").write_text("1")
+        await asyncio.sleep(0.65)
+        during = await run_new(dsn)
+        assert during == {"recovered": 0, "new_id": None}
+        (tmp_path / "release").write_text("1")
+        _stdout, stderr = await asyncio.wait_for(old_proc.communicate(), timeout=15)
+        assert old_proc.returncode == 0, stderr.decode(errors="replace")
+        after = await run_new(dsn)
+        assert after["new_id"] is not None, after
+    finally:
+        (tmp_path / "release").write_text("1")
+        if old_proc.returncode is None:
+            try:
+                await asyncio.wait_for(old_proc.communicate(), timeout=5)
+            except TimeoutError:
+                old_proc.kill()
+                await old_proc.communicate()
+        await db_parent.dispose()

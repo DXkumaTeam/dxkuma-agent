@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, case, func, or_, select, update
@@ -104,6 +104,29 @@ class SqlDelegate:
             )
         return bool(result.rowcount)
 
+    async def extend_lease(
+        self,
+        task_id: str,
+        owner_id: str,
+        *,
+        lease_until: datetime,
+        now: datetime | None = None,
+    ) -> bool:
+        """只给仍持有 running 行的当前执行者续租；即使原租约已过期。"""
+        at = now or datetime.now(UTC)
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(t)
+                    .where(t.c.id == task_id)
+                    .where(t.c.state == "running")
+                    .where(t.c.owner_id == owner_id)
+                    .values(lease_until=lease_until, updated_at=at)
+                ),
+            )
+        return bool(result.rowcount)
+
     async def request_cancel(
         self,
         task_id: str,
@@ -119,9 +142,21 @@ class SqlDelegate:
             stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
             if owner_id is not None:
                 stmt = stmt.where(t.c.owner_id == owner_id)
+            grace = min(DELEGATE_LEASE_SECONDS, 5.0)
+            lease_until = at + timedelta(seconds=grace)
             result = cast(
                 "CursorResult[Any]",
-                await s.execute(stmt.values(cancel_requested=True, updated_at=at)),
+                await s.execute(
+                    stmt.values(
+                        cancel_requested=True,
+                        updated_at=at,
+                        lease_until=case(
+                            (t.c.lease_until.is_(None), lease_until),
+                            (t.c.lease_until < lease_until, lease_until),
+                            else_=t.c.lease_until,
+                        ),
+                    )
+                ),
             )
         return bool(result.rowcount)
 
