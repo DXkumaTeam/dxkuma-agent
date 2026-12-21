@@ -418,3 +418,72 @@ def backfill_job_recovery(
         if audit_updates:
             conn.execute(update_audit, audit_updates)
     return inserted
+
+
+_RESTORE_STARTED_COLUMNS = (
+    "started_round_id",
+    "started_owner_token",
+    "started_forget_version",
+    "started_at",
+)
+_RESTORE_JOURNAL_COLUMNS = (
+    "journal_round_id",
+    "journal_pending_outcome",
+    "journal_payload",
+    "journal_senders",
+    "journal_profiles",
+    "journal_owner_token",
+    "journal_forget_version",
+    "journal_at",
+)
+
+
+def restore_job_recovery_to_audit(
+    conn: Connection, *, batch_size: int = _DEFAULT_BATCH_SIZE
+) -> int:
+    """降级前把 job_recovery 还原为旧版完整审计转录。"""
+    if "job_recovery" not in sa.inspect(conn).get_table_names():
+        return 0
+    rows = conn.execute(sa.select(jr_t).order_by(jr_t.c.job_id)).mappings().all()
+    audit_rows: list[dict[str, Any]] = []
+    fallback_ts = datetime.now(UTC)
+    for row in rows:
+        job_id = row["job_id"]
+        chat_id = row["chat_id"]
+        if any(row.get(column) is not None for column in _RESTORE_STARTED_COLUMNS):
+            body = {
+                "job_id": job_id,
+                "round_id": row.get("started_round_id"),
+                "owner_token": row.get("started_owner_token"),
+                "forget_version": row.get("started_forget_version"),
+            }
+            audit_rows.append(
+                {
+                    "kind": _STARTED,
+                    "chat_id": chat_id,
+                    "ts": _as_datetime(row.get("started_at")) or fallback_ts,
+                    "payload": body,
+                }
+            )
+        if any(row.get(column) is not None for column in _RESTORE_JOURNAL_COLUMNS):
+            body = {
+                "job_id": job_id,
+                "round_id": row.get("journal_round_id"),
+                "pending_outcome": row.get("journal_pending_outcome"),
+                "payload": _decode_json(row.get("journal_payload")),
+                "senders": _decode_json(row.get("journal_senders")),
+                "profiles": _decode_json(row.get("journal_profiles")),
+                "owner_token": row.get("journal_owner_token"),
+                "forget_version": row.get("journal_forget_version"),
+            }
+            audit_rows.append(
+                {
+                    "kind": _JOURNAL,
+                    "chat_id": chat_id,
+                    "ts": _as_datetime(row.get("journal_at")) or fallback_ts,
+                    "payload": body,
+                }
+            )
+    if audit_rows:
+        conn.execute(audit_t.insert(), audit_rows)
+    return len(audit_rows)

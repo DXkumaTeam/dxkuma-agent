@@ -197,6 +197,11 @@ docker compose pull bot && docker compose up -d --no-build bot
 迁移失败或行为异常时，把 `DXKUMA_IMAGE_TAG` 指回旧 sha 重启；涉及降级迁移的版本先跑
 `docker compose run --rm bot /app/.venv/bin/python -m alembic downgrade <rev>`。
 
+回滚前置条件：降级跨越 0039→0038（包括从 0039 直接降级或从 0041/0040 降级，以及目标仍为
+0039 的降级）时，执行降级的镜像必须包含当前 `migrations/env.py` 钩子；它会在 0039 删表前
+把 `job_recovery` 的待恢复正文、发送者、画像与执行身份还原为旧版审计转录。不要用旧镜像对
+0039 库直接执行 `alembic downgrade 0038`，否则不可变的 0039 降级会直接删表。
+
 ## 9. 已知限制
 
 - Linux 沙盒为唯一真实目标；沙盒配置 fail-closed，缺网络白名单会拒绝启动。

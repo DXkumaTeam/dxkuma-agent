@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -857,3 +858,156 @@ async def test_postgres_legacy_null_forget_version_recovery_skips_after_forget()
                 {"chat_id": chat_id},
             )
         await db.dispose()
+
+
+async def _pg_seed_job_recovery(schema: str, chat_id: str, job_id: str) -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    conn = await asyncpg.connect(admin_url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}"')
+        await conn.execute(
+            """
+            INSERT INTO job_recovery
+                (job_id, chat_id, started_round_id, started_owner_token,
+                 started_forget_version, started_at, journal_round_id,
+                 journal_pending_outcome, journal_payload, journal_senders,
+                 journal_profiles, journal_owner_token,
+                 journal_forget_version, journal_at)
+            VALUES
+                ($1, $2, 'round-start', $3, 4,
+                 '2026-01-01T00:00:00+00:00'::timestamptz,
+                 'round-journal', 'memory_failed', $4::jsonb, $5::jsonb,
+                 $6::jsonb, $7, 4,
+                 '2026-01-01T00:00:01+00:00'::timestamptz)
+            """,
+            job_id,
+            chat_id,
+            f"{job_id}-start-token",
+            json.dumps({"events": [{"description": "降级正文"}]}, ensure_ascii=False),
+            json.dumps([["u1", "甲"]], ensure_ascii=False),
+            json.dumps([{"key": "k", "value": "v"}], ensure_ascii=False),
+            f"{job_id}-journal-token",
+        )
+    finally:
+        await conn.close()
+
+
+async def _pg_read_job_recovery(schema: str, job_id: str) -> dict | None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    conn = await asyncpg.connect(admin_url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}"')
+        row = await conn.fetchrow(
+            "SELECT started_round_id, started_owner_token, "
+            "started_forget_version, journal_round_id, "
+            "journal_pending_outcome, journal_payload, journal_senders, "
+            "journal_profiles, journal_owner_token, journal_forget_version "
+            "FROM job_recovery WHERE job_id = $1",
+            job_id,
+        )
+    finally:
+        await conn.close()
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("journal_payload", "journal_senders", "journal_profiles"):
+        if isinstance(result[key], str):
+            result[key] = json.loads(result[key])
+    return result
+
+
+async def _pg_alembic(command: str, revision: str, schema: str) -> tuple[bool, str]:
+    env = {**os.environ, "DXKUMA_PG_DSN": PG_DSN, "DXKUMA_PG_SCHEMA": schema}
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "alembic",
+        command,
+        revision,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _out, err = await proc.communicate()
+    return proc.returncode == 0, err.decode(errors="replace")
+
+
+async def _pg_assert_roundtrip(schema: str, chat_id: str, job_id: str) -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    conn = await asyncpg.connect(admin_url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}"')
+        traces = await conn.fetch(
+            "SELECT kind, payload FROM audit WHERE chat_id = $1 ORDER BY id",
+            chat_id,
+        )
+    finally:
+        await conn.close()
+    row = await _pg_read_job_recovery(schema, job_id)
+    assert row is not None
+    assert row["started_round_id"] == "round-start"
+    assert row["started_owner_token"] == f"{job_id}-start-token"
+    assert row["started_forget_version"] == 4
+    assert row["journal_round_id"] == "round-journal"
+    assert row["journal_pending_outcome"] == "memory_failed"
+    assert row["journal_payload"] == {"events": [{"description": "降级正文"}]}
+    assert row["journal_senders"] == [["u1", "甲"]]
+    assert row["journal_profiles"] == [{"key": "k", "value": "v"}]
+    assert row["journal_owner_token"] == f"{job_id}-journal-token"
+    assert row["journal_forget_version"] == 4
+    for trace in traces:
+        payload = trace["payload"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        assert "payload" not in payload
+        assert "owner_token" not in payload
+
+
+async def _pg_run_roundtrip(
+    schema: str, job_id: str, steps: list[tuple[str, str]]
+) -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        chat_id = f"{schema}-chat"
+        ok, err = await _pg_alembic("upgrade", "0039", schema)
+        assert ok, err
+        await _pg_seed_job_recovery(schema, chat_id, job_id)
+        for command, revision in steps:
+            ok, err = await _pg_alembic(command, revision, schema)
+            assert ok, err
+        await _pg_assert_roundtrip(schema, chat_id, job_id)
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
+async def test_postgres_direct_0039_downgrade_restores_job_recovery() -> None:
+    schema = f"dxkuma_r10_direct_{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    await _pg_run_roundtrip(
+        schema,
+        job_id,
+        [("downgrade", "0038"), ("upgrade", "head")],
+    )
+
+
+async def test_postgres_0039_to_0041_downgrade_restores_job_recovery() -> None:
+    schema = f"dxkuma_r10_chain_{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    await _pg_run_roundtrip(
+        schema,
+        job_id,
+        [
+            ("upgrade", "head"),
+            ("downgrade", "0038"),
+            ("upgrade", "head"),
+        ],
+    )

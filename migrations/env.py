@@ -7,10 +7,12 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import Connection, pool
+from alembic.script import ScriptDirectory
+from sqlalchemy import Connection, inspect, pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from dxkuma_agent.config import SETTINGS
+from dxkuma_agent.storage.recovery_backfill import restore_job_recovery_to_audit
 from dxkuma_agent.storage.tables import metadata
 
 config = context.config
@@ -33,10 +35,63 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _destination_revision_number() -> int | None:
+    migration_context = context.get_context()
+    opts = getattr(migration_context, "opts", {})
+    dest = opts.get("destination_rev") if isinstance(opts, dict) else None
+    if not isinstance(dest, str):
+        return None
+    if dest == "base":
+        return 0
+    try:
+        revision = ScriptDirectory.from_config(config).get_revision(dest)
+    except Exception:
+        return None
+    if revision is None:
+        return None
+    try:
+        return int(revision.revision)
+    except TypeError, ValueError:
+        return None
+
+
+def _restore_job_recovery_before_downgrade(connection: Connection) -> bool:
+    """直接 0039 降级或 0040 降级时按批恢复旧审计，避免正文丢失或全量加载。"""
+    try:
+        current = context.get_context().get_current_revision()
+    except Exception:
+        return False
+    target = _destination_revision_number()
+    if current is None or target is None:
+        return False
+    try:
+        current_number = int(current)
+    except TypeError, ValueError:
+        return False
+    if current_number < 39 or target > 39 or current_number <= target:
+        return False
+    if "job_recovery" not in inspect(connection).get_table_names():
+        return False
+    restore_job_recovery_to_audit(connection)
+    if target <= 38:
+        connection.execute(text("DROP TABLE job_recovery"))
+        return False
+    # 目标仍为 0039：临时改名让不可修改的 0040 降级跳过重复导出。
+    connection.execute(
+        text("ALTER TABLE job_recovery RENAME TO __job_recovery_restore_tmp")
+    )
+    return True
+
+
 def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
+        renamed = _restore_job_recovery_before_downgrade(connection)
         context.run_migrations()
+        if renamed:
+            connection.execute(
+                text("ALTER TABLE __job_recovery_restore_tmp RENAME TO job_recovery")
+            )
 
 
 async def run_async_migrations() -> None:
