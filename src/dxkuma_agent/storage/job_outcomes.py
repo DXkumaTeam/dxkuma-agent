@@ -34,6 +34,7 @@ class JobCompletion:
     senders: list[list[str]] | None = None
     profiles: list[dict[str, Any]] | None = None
     pending_outcome: str | None = None
+    forget_version: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -93,7 +94,7 @@ class SqlJobOutcomes:
 
     @staticmethod
     def _completion_values(recovery: JobRecovery) -> dict[str, Any]:
-        return {
+        values: dict[str, Any] = {
             "chat_id": recovery.chat_id,
             "outcome": recovery.outcome,
             "round_id": recovery.round_id,
@@ -102,6 +103,9 @@ class SqlJobOutcomes:
             "profiles": recovery.profiles,
             "pending_outcome": recovery.pending_outcome,
         }
+        if recovery.forget_version is not None:
+            values["forget_version"] = recovery.forget_version
+        return values
 
     async def _forget_version_current(
         self, s: AsyncSession, chat_id: str, stored_version: int | None
@@ -182,6 +186,7 @@ class SqlJobOutcomes:
             senders=row.get("senders"),
             profiles=row.get("profiles"),
             pending_outcome=row.get("pending_outcome"),
+            forget_version=row.get("forget_version"),
         )
 
     async def record(
@@ -408,6 +413,7 @@ class SqlJobOutcomes:
             chat_id=row["chat_id"],
             outcome="uncertain",
             round_id=row["started_round_id"],
+            forget_version=row["started_forget_version"],
         )
 
     async def journal_pending(
@@ -534,6 +540,7 @@ class SqlJobOutcomes:
             senders=row["journal_senders"],
             profiles=row["journal_profiles"],
             pending_outcome=row["journal_pending_outcome"],
+            forget_version=row["journal_forget_version"],
         )
 
     @staticmethod

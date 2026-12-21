@@ -74,6 +74,7 @@ from dxkuma_agent.storage.cleanup import forget_version
 from dxkuma_agent.storage.decision import SqlDecisions
 from dxkuma_agent.storage.drive import SqlDrive
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.job_outcomes import (
     RECOVERABLE_OUTCOMES,
     JobCompletion,
@@ -554,7 +555,13 @@ class RoundService:
         self, completion: JobCompletion, *, forget_version: int | None = None
     ) -> None:
         self._prune_pending()
-        self._pending_completions[completion.job_id] = completion
+        remembered = (
+            replace(completion, forget_version=forget_version)
+            if forget_version is not None
+            and completion.forget_version != forget_version
+            else completion
+        )
+        self._pending_completions[completion.job_id] = remembered
         self._pending_stamps[completion.job_id] = time.monotonic()
         if forget_version is None:
             self._pending_versions.pop(completion.job_id, None)
@@ -599,7 +606,7 @@ class RoundService:
             return completion
         pending = self._pending_completions.get(job_id)
         if pending is not None:
-            cached_version = self._pending_versions.get(job_id)
+            cached_version = self._pending_versions.get(job_id, pending.forget_version)
 
             async def terminal_callback(session: AsyncSession) -> bool:
                 if self._callbacks is None:
@@ -684,6 +691,7 @@ class RoundService:
             senders=recovery.senders,
             profiles=recovery.profiles,
             pending_outcome=recovery.pending_outcome,
+            forget_version=forget_version_at,
         )
         self._remember_pending(completion, forget_version=forget_version_at)
         failed = replace(
@@ -737,6 +745,12 @@ class RoundService:
                     raise JobInvalidated(completion.job_id)
 
             async with self._db.transaction() as s:
+                if completion.forget_version is not None:
+                    current_version = await lock_forget_version(
+                        self._db, s, completion.chat_id
+                    )
+                    if current_version != completion.forget_version:
+                        return None
                 await self._db.guard_write(s, require_owner)
                 await write_commit(
                     self._db,
@@ -755,6 +769,7 @@ class RoundService:
                     outcome=final,
                     round_id=completion.round_id,
                     session=s,
+                    forget_version=completion.forget_version,
                 )
                 if applied is False:
                     raise JobInvalidated(completion.job_id)

@@ -5940,3 +5940,61 @@ async def test_cleanup_keeps_uncertain_for_active_job_over_cap_unconfirmed_send(
     assert before == "uncertain"
     assert after == "uncertain"
     assert completion is not None and completion.outcome == "uncertain"
+
+
+async def test_recover_job_memory_rechecks_forget_version_before_writing() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-recover-after-forget"
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="old", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": "food",
+        "value": "apple",
+        "chat_id": chat_id,
+        "round_id": "old-round",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=chat_id,
+        round_id="old-round",
+        pending_outcome="silent",
+        payload=payload_to_json(payload),
+        senders=[["u1", "u"]],
+        profiles=[profile],
+        forget_version=0,
+    )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        completion = await svc._load_completion(job_id)
+        assert completion is not None
+        await forget_chat(db, FakeVectors(), chat_id)
+        recovered = await svc._recover_job_memory(completion)
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            facts = len((await s.execute(select(fact_t))).all())
+        completion_after = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert recovered is None
+    assert events == 0
+    assert facts == 0
+    assert completion_after is None
