@@ -13,6 +13,7 @@ from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
 from dxkuma_agent.storage.tables import metadata
 
 
@@ -147,6 +148,14 @@ def _resolve_sqlite_scheduled_duplicates(conn: Connection) -> None:
             seen.add(key)
 
 
+def _create_and_upgrade_sqlite(conn: Connection) -> None:
+    tables_before = set(inspect(conn).get_table_names())
+    metadata.create_all(conn)
+    _upgrade_sqlite_schema(conn)
+    if "job_recovery" not in tables_before:
+        backfill_job_recovery(conn)
+
+
 def _upgrade_sqlite_schema(conn: Connection) -> None:
     """SQLite dev 库的轻量升级：create_all 不补已有表的列和索引。"""
     inspector = inspect(conn)
@@ -244,9 +253,10 @@ class Database:
 
     async def create_all(self) -> None:
         async with self._engine.begin() as conn:
-            await conn.run_sync(metadata.create_all)
             if self._engine.dialect.name == "sqlite":
-                await conn.run_sync(_upgrade_sqlite_schema)
+                await conn.run_sync(_create_and_upgrade_sqlite)
+            else:
+                await conn.run_sync(metadata.create_all)
 
     async def drop_all(self) -> None:
         async with self._engine.begin() as conn:

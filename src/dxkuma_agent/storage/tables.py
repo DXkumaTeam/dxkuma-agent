@@ -301,6 +301,27 @@ job_completion = Table(
     _updated(),
 )
 
+job_recovery = Table(
+    "job_recovery",
+    metadata,
+    Column("job_id", String(64), primary_key=True),
+    _chat(),
+    Column("started_round_id", String(32)),
+    Column("started_owner_token", String(64)),
+    Column("started_forget_version", Integer),
+    Column("started_at", DateTime(timezone=True)),
+    Column("journal_round_id", String(32)),
+    Column("journal_pending_outcome", String(32)),
+    Column("journal_payload", JSONType),
+    Column("journal_senders", JSONType),
+    Column("journal_profiles", JSONType),
+    Column("journal_owner_token", String(64)),
+    Column("journal_forget_version", Integer),
+    Column("journal_at", DateTime(timezone=True)),
+    _created(),
+    _updated(),
+)
+
 callback = Table(
     "callback",
     metadata,

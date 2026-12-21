@@ -49,7 +49,7 @@ flowchart TD
   文本内 `@all`/`@user:<id>`/`@face:<id>` 由 core `inline_tags` 解析、适配器注册渲染器，未注册/渲染失败整体剔除；schema 用法提示按注册表动态生成（ADR-0003）。
 - **Commit 闸**：`Stop` 钩子检查最后一条发送之后已有成功 commit；没有则阻塞补一轮；连续失败标 `ingest_degraded`，下一回合延迟开启直到恢复。模型不回复也必须 commit。
 - **Ack 与崩溃**：批次一到即 ack 入队；崩溃不重放；sent log 独立提交实现 at-most-once；崩溃由审计转录跑一次恢复 ingest；下一回合带失败注记。无 commit 的回合由恢复作业补写。
-- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。执行器启动前先写持久化开始标记；开始标记不可写时不执行执行器（受控失败，等待重试）。作业预写（`job_completion`）失败时，恢复来源回退到持久化审计转录；若核心写入与转录也同时失败，服务重建后仍据开始标记按 `uncertain` 收尾而不重跑执行器。混合确认与未确认发送一律按 `uncertain` 处理（优先于是否提交、执行器中断与记忆失败判定），正常执行、服务重启与记忆恢复三个入口保持一致；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。无 `job_id` 的历史发送按作业 ID 序号在 0..1,048,575 内识别；超界且已有匹配证据的残留旧行按 `uncertain` 保守处理。
+- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。执行器启动前先写持久化开始标记；开始标记不可写时不执行执行器（受控失败，等待重试）。作业预写（`job_completion`）失败时，恢复来源回退到持久化恢复记录（`job_recovery`，按 `job_id` 唯一索引；迁移时由旧审计转录回填，审计表仅留可追踪摘要）；若核心写入与恢复记录也同时失败，服务重建后仍据开始标记按 `uncertain` 收尾而不重跑执行器。混合确认与未确认发送一律按 `uncertain` 处理（优先于是否提交、执行器中断与记忆失败判定），正常执行、服务重启与记忆恢复三个入口保持一致；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。无 `job_id` 的历史发送按作业 ID 序号在 0..1,048,575 内识别；超界且已有匹配证据的残留旧行按 `uncertain` 保守处理。
 - **并发**：worker 信号量 64、目标 50、全局队列 200；排队超 60 秒真人回合回"忙，稍等"并丢弃、调度作业直接丢；跨 chat 轮转公平；单 chat 单飞。
 - **子智能体**：独立并发池，全局 8、每 chat 1；不占回合轮数，不计 worker。
 
@@ -119,7 +119,7 @@ flowchart TD
 
 ## 10. 存储
 
-- **Postgres 表**：`chat`、`event`、`event_participants`、`fact`、`relation`、`relationship_axes`、`alias`、`affect_fast`、`affect_slow`、`knowledge`、`skill`、`action`、`archive`、`archive_failure`、`callback`、`intent`、`sent`、`round`、`decision`、`audit`、`ingest_job`、`cost`、`scheduled_job`、`silence_budget`、`chat_unlock`、`chat_activity`、`recall_state`、`typing_status`、`slow_interrupt`、`pull_consent`、`sticker_learning`、`learned_sticker`、`delegate_task`、`reflection_state`、`proactivity_offset`、`proactive_attempt`、`unanswered`、`guardian`、`trial_whitelist`、`chat_setting`。
+- **Postgres 表**：`chat`、`event`、`event_participants`、`fact`、`relation`、`relationship_axes`、`alias`、`affect_fast`、`affect_slow`、`knowledge`、`skill`、`action`、`archive`、`archive_failure`、`callback`、`intent`、`sent`、`round`、`decision`、`audit`、`ingest_job`、`cost`、`scheduled_job`、`job_completion`、`job_recovery`、`silence_budget`、`chat_unlock`、`chat_activity`、`recall_state`、`typing_status`、`slow_interrupt`、`pull_consent`、`sticker_learning`、`learned_sticker`、`delegate_task`、`reflection_state`、`proactivity_offset`、`proactive_attempt`、`unanswered`、`guardian`、`trial_whitelist`、`chat_setting`。
 - **Qdrant**：episodic 与 checkpoint 两 collection；维度建库冻结，换 embedding＝全量 re-index。
 - **迁移**：Alembic；schema 变更必须带 down。
 - **清理作业**：30 天非必要清理、审计同 30 天；embedding 补批量扫描。

@@ -156,3 +156,81 @@ def test_0038_marks_legacy_pending_callback_state_unknown() -> None:
             "known": "failed",
             "done": None,
         }
+
+
+def test_0039_backfills_job_recovery_from_old_audit() -> None:
+    import json
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE audit ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "kind VARCHAR(64) NOT NULL, chat_id VARCHAR(128), "
+            "ts DATETIME NOT NULL, payload JSON NOT NULL)"
+        )
+        started = {
+            "job_id": "j1",
+            "round_id": "r-start",
+            "owner_token": "tok-1",
+            "forget_version": 2,
+        }
+        journal = {
+            "job_id": "j1",
+            "round_id": "r-journal",
+            "pending_outcome": "silent",
+            "payload": {"events": [{"description": "旧"}]},
+            "senders": [["u1", "甲"]],
+            "profiles": [{"key": "k", "value": "v"}],
+            "owner_token": "tok-2",
+            "forget_version": 2,
+        }
+        for kind, ts, body in (
+            ("job_execution_started", "2026-01-01 00:00:00", started),
+            ("job_pending_recovery", "2026-01-01 00:00:01", journal),
+        ):
+            conn.execute(
+                sa.text(
+                    "INSERT INTO audit (kind, chat_id, ts, payload) "
+                    "VALUES (:kind, :chat_id, :ts, :payload)"
+                ),
+                {
+                    "kind": kind,
+                    "chat_id": "c1",
+                    "ts": ts,
+                    "payload": json.dumps(body, ensure_ascii=False),
+                },
+            )
+        conn.commit()
+        migration = _load("0039_job_recovery_table")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            migration.upgrade()
+        row = (
+            conn.execute(
+                sa.text(
+                    "SELECT job_id, chat_id, started_round_id, "
+                    "started_owner_token, started_forget_version, "
+                    "journal_round_id, journal_pending_outcome, "
+                    "journal_payload, journal_senders, journal_profiles, "
+                    "journal_owner_token, journal_forget_version "
+                    "FROM job_recovery WHERE job_id = 'j1'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert row["chat_id"] == "c1"
+        assert row["started_round_id"] == "r-start"
+        assert row["started_owner_token"] == "tok-1"
+        assert row["started_forget_version"] == 2
+        assert row["journal_round_id"] == "r-journal"
+        assert row["journal_pending_outcome"] == "silent"
+        assert json.loads(row["journal_payload"]) == journal["payload"]
+        assert json.loads(row["journal_senders"]) == journal["senders"]
+        assert json.loads(row["journal_profiles"]) == journal["profiles"]
+        assert row["journal_owner_token"] == "tok-2"
+        assert row["journal_forget_version"] == 2
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.downgrade()
+        assert "job_recovery" not in sa.inspect(conn).get_table_names()

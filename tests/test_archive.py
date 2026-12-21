@@ -373,3 +373,62 @@ async def test_write_archive_rejects_vector_count_mismatch(db: Database) -> None
 
     with pytest.raises(ValueError):
         await write_archive(db, [entry("a")], vectors=Vecs(), embedder=Short())
+
+
+async def test_forget_removes_job_recovery(db: Database) -> None:
+    from sqlalchemy import text
+
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    outcomes = SqlJobOutcomes(db)
+    for job_id, chat_id in (("j1", "p:1"), ("j2", "p:2")):
+        assert await outcomes.mark_started(
+            job_id, chat_id=chat_id, round_id=f"r-{job_id}"
+        )
+    counts = await forget_chat(db, Vecs(), "p:1")
+    assert counts["job_recovery"] == 1
+    async with db.session() as s:
+        left = (
+            await s.execute(text("SELECT job_id FROM job_recovery ORDER BY job_id"))
+        ).all()
+    assert [row[0] for row in left] == ["j2"]
+
+
+async def test_cleanup_preserves_active_and_removes_old_job_recovery(
+    db: Database,
+) -> None:
+    from sqlalchemy import text
+
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import scheduled_job as scheduled_job_t
+
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    async with db.session() as s:
+        await s.execute(
+            scheduled_job_t.insert().values(
+                id="active",
+                kind="linger",
+                chat_id="p:1",
+                fire_at=now,
+                payload={},
+                state="pending",
+                created_at=old,
+                updated_at=old,
+            )
+        )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.mark_started("active", chat_id="p:1", round_id="r-active")
+    assert await outcomes.mark_started("old-done", chat_id="p:2", round_id="r-old")
+    async with db.session() as s:
+        await s.execute(
+            text("UPDATE job_recovery SET created_at = :old, updated_at = :old"),
+            {"old": old},
+        )
+    removed = await cleanup(db, Vecs(), days=30)
+    assert removed == 1
+    async with db.session() as s:
+        left = (
+            await s.execute(text("SELECT job_id FROM job_recovery ORDER BY job_id"))
+        ).all()
+    assert [row[0] for row in left] == ["active"]

@@ -52,6 +52,9 @@ from dxkuma_agent.storage.tables import (
     job_completion as completion_t,
 )
 from dxkuma_agent.storage.tables import (
+    job_recovery as recovery_t,
+)
+from dxkuma_agent.storage.tables import (
     learned_sticker as sticker_t,
 )
 from dxkuma_agent.storage.tables import (
@@ -86,6 +89,7 @@ SHORT_TABLES = (
     cost_t,
     callback_t,
     completion_t,
+    recovery_t,
     scheduled_job_t,
     sticker_t,
     delegate_t,
@@ -99,6 +103,7 @@ CLEAN_TABLES = (
     cost_t,
     callback_t,
     completion_t,
+    recovery_t,
     sticker_t,
     delegate_t,
     attempt_t,
@@ -265,7 +270,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     removed += result.rowcount or 0
                 continue
             stmt = delete(table).where(table.c.created_at < cutoff)
-            if table.name == "job_completion":
+            if table.name in {"job_completion", "job_recovery"}:
                 stmt = stmt.where(
                     ~and_(
                         table.c.job_id.is_not(None),

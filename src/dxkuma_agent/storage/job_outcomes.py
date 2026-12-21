@@ -8,12 +8,15 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import ColumnElement, CursorResult, delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version_in
 from dxkuma_agent.storage.tables import audit as audit_t
 from dxkuma_agent.storage.tables import job_completion as jc_t
+from dxkuma_agent.storage.tables import job_recovery as jr_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
 JOURNAL_KIND = "job_pending_recovery"
@@ -66,6 +69,11 @@ class SqlJobOutcomes:
 
     async def _guard_write(self, s: AsyncSession, guard: OwnerCheck | None) -> bool:
         return await self._prepare_write(s, guard) == "ok"
+
+    def _insert_recovery(self):
+        if self._db.dialect == "sqlite":
+            return sqlite_insert(jr_t)
+        return pg_insert(jr_t)
 
     async def get(self, job_id: str) -> JobCompletion | None:
         async with self._db.session() as s:
@@ -229,7 +237,6 @@ class SqlJobOutcomes:
         body = {
             "job_id": job_id,
             "round_id": round_id,
-            "owner_token": owner_token,
             "forget_version": forget_version,
         }
         async with self._db.transaction() as s:
@@ -240,12 +247,36 @@ class SqlJobOutcomes:
                 != "ok"
             ):
                 return False
+            now = datetime.now(UTC)
             await s.execute(
                 audit_t.insert().values(
                     kind=JOB_STARTED_KIND,
                     chat_id=chat_id,
-                    ts=datetime.now(UTC),
+                    ts=now,
                     payload=body,
+                )
+            )
+            stmt = self._insert_recovery().values(
+                job_id=job_id,
+                chat_id=chat_id,
+                started_round_id=round_id,
+                started_owner_token=owner_token,
+                started_forget_version=forget_version,
+                started_at=now,
+                updated_at=now,
+            )
+            upd = stmt.excluded
+            await s.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[jr_t.c.job_id],
+                    set_={
+                        "chat_id": upd.chat_id,
+                        "started_round_id": upd.started_round_id,
+                        "started_owner_token": upd.started_owner_token,
+                        "started_forget_version": upd.started_forget_version,
+                        "started_at": upd.started_at,
+                        "updated_at": upd.updated_at,
+                    },
                 )
             )
         return True
@@ -256,20 +287,20 @@ class SqlJobOutcomes:
             row = (
                 (
                     await s.execute(
-                        select(audit_t.c.chat_id, audit_t.c.payload)
-                        .where(audit_t.c.kind == JOB_STARTED_KIND)
-                        .where(audit_t.c.payload["job_id"].as_string() == job_id)
-                        .order_by(audit_t.c.id.desc())
-                        .limit(1)
+                        select(
+                            jr_t.c.chat_id,
+                            jr_t.c.started_round_id,
+                            jr_t.c.started_forget_version,
+                            jr_t.c.started_at,
+                        ).where(jr_t.c.job_id == job_id)
                     )
                 )
                 .mappings()
                 .first()
             )
-            if row is None:
+            if row is None or row["started_at"] is None:
                 return None
-            body = row["payload"] or {}
-            stored_version = body.get("forget_version")
+            stored_version = row["started_forget_version"]
             if stored_version is not None:
                 current = await read_forget_version_in(s, row["chat_id"])
                 if current != stored_version:
@@ -278,7 +309,7 @@ class SqlJobOutcomes:
             job_id=job_id,
             chat_id=row["chat_id"],
             outcome="uncertain",
-            round_id=body.get("round_id"),
+            round_id=row["started_round_id"],
         )
 
     async def journal_pending(
@@ -295,15 +326,11 @@ class SqlJobOutcomes:
         guard: OwnerCheck | None = None,
         forget_version: int | None = None,
     ) -> bool:
-        """job_completion 预写失败时的持久化审计转录回退。"""
+        """job_completion 预写失败时的持久化恢复记录。"""
         body = {
             "job_id": job_id,
             "round_id": round_id,
             "pending_outcome": pending_outcome,
-            "payload": payload,
-            "senders": senders,
-            "profiles": profiles,
-            "owner_token": owner_token,
             "forget_version": forget_version,
         }
         async with self._db.transaction() as s:
@@ -314,12 +341,44 @@ class SqlJobOutcomes:
                 != "ok"
             ):
                 return False
+            now = datetime.now(UTC)
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,
                     chat_id=chat_id,
-                    ts=datetime.now(UTC),
+                    ts=now,
                     payload=body,
+                )
+            )
+            stmt = self._insert_recovery().values(
+                job_id=job_id,
+                chat_id=chat_id,
+                journal_round_id=round_id,
+                journal_pending_outcome=pending_outcome,
+                journal_payload=payload,
+                journal_senders=senders,
+                journal_profiles=profiles,
+                journal_owner_token=owner_token,
+                journal_forget_version=forget_version,
+                journal_at=now,
+                updated_at=now,
+            )
+            upd = stmt.excluded
+            await s.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[jr_t.c.job_id],
+                    set_={
+                        "chat_id": upd.chat_id,
+                        "journal_round_id": upd.journal_round_id,
+                        "journal_pending_outcome": upd.journal_pending_outcome,
+                        "journal_payload": upd.journal_payload,
+                        "journal_senders": upd.journal_senders,
+                        "journal_profiles": upd.journal_profiles,
+                        "journal_owner_token": upd.journal_owner_token,
+                        "journal_forget_version": upd.journal_forget_version,
+                        "journal_at": upd.journal_at,
+                        "updated_at": upd.updated_at,
+                    },
                 )
             )
         return True
@@ -329,20 +388,24 @@ class SqlJobOutcomes:
             row = (
                 (
                     await s.execute(
-                        select(audit_t.c.chat_id, audit_t.c.payload)
-                        .where(audit_t.c.kind == JOURNAL_KIND)
-                        .where(audit_t.c.payload["job_id"].as_string() == job_id)
-                        .order_by(audit_t.c.id.desc())
-                        .limit(1)
+                        select(
+                            jr_t.c.chat_id,
+                            jr_t.c.journal_round_id,
+                            jr_t.c.journal_pending_outcome,
+                            jr_t.c.journal_payload,
+                            jr_t.c.journal_senders,
+                            jr_t.c.journal_profiles,
+                            jr_t.c.journal_forget_version,
+                            jr_t.c.journal_at,
+                        ).where(jr_t.c.job_id == job_id)
                     )
                 )
                 .mappings()
                 .first()
             )
-            if row is None:
+            if row is None or row["journal_at"] is None:
                 return None
-            body = row["payload"] or {}
-            stored_version = body.get("forget_version")
+            stored_version = row["journal_forget_version"]
             if stored_version is not None:
                 current = await read_forget_version_in(s, row["chat_id"])
                 if current != stored_version:
@@ -351,11 +414,11 @@ class SqlJobOutcomes:
             job_id=job_id,
             chat_id=row["chat_id"],
             outcome="pending",
-            round_id=body.get("round_id"),
-            payload=body.get("payload"),
-            senders=body.get("senders"),
-            profiles=body.get("profiles"),
-            pending_outcome=body.get("pending_outcome"),
+            round_id=row["journal_round_id"],
+            payload=row["journal_payload"],
+            senders=row["journal_senders"],
+            profiles=row["journal_profiles"],
+            pending_outcome=row["journal_pending_outcome"],
         )
 
     @staticmethod

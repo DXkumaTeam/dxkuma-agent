@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -105,7 +106,7 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
             }
         finally:
             await conn.close()
-        assert {"chat_forget", "delegate_task"} <= tables
+        assert {"chat_forget", "delegate_task", "job_recovery"} <= tables
         assert "pending_state" in cols
 
         alembic("downgrade", "0034", schema=schema)
@@ -150,6 +151,23 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
                      '2026-01-01T00:00:00+00:00'::timestamptz)
                 """
             )
+            await conn.execute(
+                """
+                INSERT INTO audit (kind, chat_id, ts, payload)
+                VALUES
+                    ('job_execution_started', 'mig',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "mig-job", "round_id": "r-start", '
+                     '"owner_token": "tok", "forget_version": 2}'::jsonb),
+                    ('job_pending_recovery', 'mig',
+                     '2026-01-01T00:00:01+00:00'::timestamptz,
+                     '{"job_id": "mig-job", "round_id": "r-journal", '
+                     '"pending_outcome": "silent", '
+                     '"payload": {"events": []}, "senders": [["u1", "甲"]], '
+                     '"profiles": [{"key": "k", "value": "v"}], '
+                     '"owner_token": "tok", "forget_version": 2}'::jsonb)
+                """
+            )
         finally:
             await conn.close()
         alembic("upgrade", "head", schema=schema)
@@ -162,6 +180,13 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
             row = await conn.fetchrow(
                 "select state, result, pending_state from delegate_task where id = 'cb'"
             )
+            recovery = await conn.fetchrow(
+                "select chat_id, started_round_id, started_owner_token, "
+                "started_forget_version, journal_round_id, "
+                "journal_pending_outcome, journal_payload, journal_senders, "
+                "journal_forget_version from job_recovery "
+                "where job_id = 'mig-job'"
+            )
         finally:
             await conn.close()
         assert [(r["id"], r["state"], r["claim_token"]) for r in jobs] == [
@@ -172,6 +197,22 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
         assert row["state"] == "callback_pending"
         assert row["result"] == "失败通知"
         assert row["pending_state"] == "uncertain"
+        assert recovery is not None
+        assert recovery["chat_id"] == "mig"
+        assert recovery["started_round_id"] == "r-start"
+        assert recovery["started_owner_token"] == "tok"
+        assert recovery["started_forget_version"] == 2
+        assert recovery["journal_round_id"] == "r-journal"
+        assert recovery["journal_pending_outcome"] == "silent"
+        journal_payload = recovery["journal_payload"]
+        journal_senders = recovery["journal_senders"]
+        if isinstance(journal_payload, str):
+            journal_payload = json.loads(journal_payload)
+        if isinstance(journal_senders, str):
+            journal_senders = json.loads(journal_senders)
+        assert journal_payload == {"events": []}
+        assert journal_senders == [["u1", "甲"]]
+        assert recovery["journal_forget_version"] == 2
     finally:
         admin = await asyncpg.connect(admin_url)
         try:
@@ -379,8 +420,9 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
     from dxkuma_agent.storage.engine import Database
     from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND, SqlJobOutcomes
     from dxkuma_agent.storage.tables import audit as audit_t
-    from dxkuma_agent.storage.tables import chat_forget as cf_t
     from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import job_recovery as recovery_t
 
     class Vec:
         async def delete(self, collection: str, point: object) -> None: ...
@@ -428,13 +470,81 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
                     )
                 )
             ).all()
+            recovery_rows = (
+                await s.execute(
+                    select(recovery_t.c.job_id).where(recovery_t.c.job_id == job_id)
+                )
+            ).all()
         assert rows == []
+        assert recovery_rows == []
         assert await forget_version(db_a, chat_id) == 1
         assert await calls.state(cb_id) is None
     finally:
         async with db_a.session() as s:
             await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
             await s.execute(delete(cb_t).where(cb_t.c.chat_id == chat_id))
+            await s.execute(delete(recovery_t).where(recovery_t.c.chat_id == chat_id))
             await s.execute(delete(cf_t).where(cf_t.c.chat_id == chat_id))
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_postgres_job_recovery_roundtrip() -> None:
+    from sqlalchemy import delete
+
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as recovery_t
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    outcomes = SqlJobOutcomes(db)
+    chat_id = f"pg-recovery-{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    try:
+        assert await outcomes.mark_started(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-start",
+            owner_token="token-1",
+            forget_version=0,
+        )
+        payload = {"events": [{"description": "负载"}]}
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-journal",
+            pending_outcome="silent",
+            payload=payload,
+            senders=[["u1", "甲"]],
+            profiles=[{"key": "k", "value": "v"}],
+            owner_token="token-2",
+            forget_version=0,
+        )
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-journal-2",
+            pending_outcome="memory_failed",
+            payload={"events": [{"description": "更新"}]},
+            senders=[["u2", "乙"]],
+            profiles=[{"key": "k2", "value": "v2"}],
+            owner_token="token-3",
+            forget_version=0,
+        )
+        marker = await outcomes.started(job_id)
+        journal = await outcomes.journaled_pending(job_id)
+        assert marker is not None
+        assert (marker.outcome, marker.round_id) == ("uncertain", "round-start")
+        assert journal is not None
+        assert journal.round_id == "round-journal-2"
+        assert journal.pending_outcome == "memory_failed"
+        assert journal.payload == {"events": [{"description": "更新"}]}
+        assert journal.senders == [["u2", "乙"]]
+        assert journal.profiles == [{"key": "k2", "value": "v2"}]
+    finally:
+        async with db.session() as s:
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
+            await s.execute(delete(recovery_t).where(recovery_t.c.chat_id == chat_id))
+        await db.dispose()

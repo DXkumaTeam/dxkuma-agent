@@ -5747,3 +5747,115 @@ async def test_sql_legacy_sent_scan_fetches_in_pages() -> None:
         await db.dispose()
     assert state is None
     assert len(selects) >= 5
+
+
+async def test_job_recovery_lookup_is_direct_and_audit_keeps_trace_only() -> None:
+    import time
+
+    from sqlalchemy import delete, select, text
+
+    from dxkuma_agent.storage.job_outcomes import (
+        JOB_STARTED_KIND,
+        JOURNAL_KIND,
+        SqlJobOutcomes,
+    )
+    from dxkuma_agent.storage.tables import audit as audit_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    outcomes = SqlJobOutcomes(db)
+    try:
+        async with db.session() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO chat_forget (chat_id, version) "
+                    "VALUES ('chat-trace', 3)"
+                )
+            )
+        assert await outcomes.mark_started(
+            "job-trace",
+            chat_id="chat-trace",
+            round_id="round-1",
+            owner_token="secret-token",
+            forget_version=3,
+        )
+        payload = {"events": [{"description": "恢复负载"}]}
+        assert await outcomes.journal_pending(
+            "job-trace",
+            chat_id="chat-trace",
+            round_id="round-1",
+            pending_outcome="silent",
+            payload=payload,
+            senders=[["u1", "甲"]],
+            profiles=[{"key": "k", "value": "v"}],
+            owner_token="secret-token",
+            forget_version=3,
+        )
+        async with db.session() as s:
+            trace = {
+                row[0]: row[1]
+                for row in (
+                    await s.execute(select(audit_t.c.kind, audit_t.c.payload))
+                ).all()
+            }
+            await s.execute(delete(audit_t))
+
+        assert trace[JOB_STARTED_KIND]["job_id"] == "job-trace"
+        assert "owner_token" not in trace[JOB_STARTED_KIND]
+        assert trace[JOURNAL_KIND]["pending_outcome"] == "silent"
+        assert "payload" not in trace[JOURNAL_KIND]
+        assert "senders" not in trace[JOURNAL_KIND]
+        assert "profiles" not in trace[JOURNAL_KIND]
+        assert "owner_token" not in trace[JOURNAL_KIND]
+
+        started = await outcomes.started("job-trace")
+        journal = await outcomes.journaled_pending("job-trace")
+        assert started is not None
+        assert (started.outcome, started.round_id) == ("uncertain", "round-1")
+        assert journal is not None
+        assert (journal.outcome, journal.pending_outcome) == ("pending", "silent")
+        assert journal.payload == payload
+        assert journal.senders == [["u1", "甲"]]
+        assert journal.profiles == [{"key": "k", "value": "v"}]
+
+        async with db.session() as s:
+            plan = [
+                row[3]
+                for row in (
+                    await s.execute(
+                        text(
+                            "EXPLAIN QUERY PLAN SELECT job_id FROM job_recovery "
+                            "WHERE job_id = :job_id"
+                        ),
+                        {"job_id": "fresh"},
+                    )
+                ).all()
+            ]
+            await s.execute(
+                text(
+                    "INSERT INTO job_recovery (job_id, chat_id) "
+                    "VALUES (:job_id, :chat_id)"
+                ),
+                [{"job_id": f"old-{i}", "chat_id": "chat-old"} for i in range(3000)],
+            )
+            await s.execute(
+                audit_t.insert(),
+                [
+                    {
+                        "kind": JOURNAL_KIND if i % 2 else JOB_STARTED_KIND,
+                        "chat_id": "chat-old",
+                        "payload": {"job_id": f"old-audit-{i}"},
+                    }
+                    for i in range(3000)
+                ],
+            )
+        assert any("SEARCH" in detail and "job_recovery" in detail for detail in plan)
+        assert all("SCAN" not in detail for detail in plan)
+
+        begin = time.perf_counter()
+        assert await outcomes.started("fresh-job") is None
+        assert await outcomes.journaled_pending("fresh-job") is None
+        elapsed = time.perf_counter() - begin
+        assert elapsed < 0.5
+    finally:
+        await db.dispose()
