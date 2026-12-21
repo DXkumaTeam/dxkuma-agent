@@ -39,8 +39,8 @@ from dxkuma_agent.memory.ingest import embed_commit
 from dxkuma_agent.memory.sent_log import (
     LEGACY_INDEX_SEARCH_CAP,
     SentLog,
-    idempotency_key,
-    is_ordinary_legacy_key,
+    classify_legacy_mark,
+    match_legacy_keys,
 )
 from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.memory.trigger import match
@@ -785,13 +785,6 @@ class RoundService:
             )
             return None
 
-    def _ordinary_legacy_mark(self, chat_id: str, job_id: str, mark) -> bool:
-        if mark.round_id == job_id:
-            return False
-        return is_ordinary_legacy_key(
-            chat_id, mark.round_id, mark.key, max_sends=self._max_sends
-        )
-
     async def _job_send_state(self, chat_id: str, job_id: str) -> str | None:
         """稳定作业 ID 对应发件记录的状态。
 
@@ -825,25 +818,35 @@ class RoundService:
                 for start in range(0, len(marks), chunk):
                     yield marks[start : start + chunk]
 
+        jobs = {job_id}
         async for page in legacy_pages():
             for mark in page:
-                if mark.key not in seen and not self._ordinary_legacy_mark(
-                    chat_id, job_id, mark
-                ):
+                if mark.key in seen:
+                    continue
+                role = classify_legacy_mark(
+                    chat_id,
+                    jobs,
+                    mark.round_id,
+                    mark.key,
+                    max_sends=self._max_sends,
+                )
+                if role == "direct":
+                    matched_marks.append(mark)
+                elif role == "candidate":
                     remaining[mark.key] = mark
             # 历史记录预处理也可能很长，与候选扫描一样定期让出事件循环。
             await asyncio.sleep(0)
         if remaining:
-            for index in range(LEGACY_INDEX_SEARCH_CAP + 1):
-                key = idempotency_key(chat_id, job_id, index)
-                mark = remaining.pop(key, None)
-                if mark is not None:
-                    matched_marks.append(mark)
-                if not remaining:
-                    break
-                if index % chunk == chunk - 1:
-                    # 历史兼容扫描可能很长，定期让出事件循环给心跳与其他作业。
-                    await asyncio.sleep(0)
+            wanted = set(remaining)
+            matched_keys = await match_legacy_keys(
+                chat_id,
+                job_id,
+                wanted,
+                cap=LEGACY_INDEX_SEARCH_CAP,
+                chunk=chunk,
+            )
+            for key in matched_keys:
+                matched_marks.append(remaining.pop(key))
             if remaining and matched_marks:
                 # 匹配到本作业证据时，仍有未确认旧行可能属于边界外同作业记录；
                 # 其他作业的已确认发送不改变本作业结论。

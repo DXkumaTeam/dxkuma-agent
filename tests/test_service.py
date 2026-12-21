@@ -6308,6 +6308,7 @@ async def test_cleanup_direct_round_attribution_counts_as_matched_evidence() -> 
         await s.execute(sent_t.update().values(created_at=old))
     svc, _ = service(JobSender(), db=db, sent_log=sent_log, schedule=sch)
     try:
+        before = await svc._job_send_state(chat_id, job_id)
         await cleanup(db, FakeVectors(), days=30)
         after = await svc._job_send_state(chat_id, job_id)
         completion = await SqlJobOutcomes(db).get(job_id)
@@ -6318,6 +6319,7 @@ async def test_cleanup_direct_round_attribution_counts_as_matched_evidence() -> 
     finally:
         await svc.close()
         await db.dispose()
+    assert before == "uncertain"
     assert after == "uncertain"
     assert completion is not None and completion.outcome == "uncertain"
     assert remaining == {direct}
@@ -6549,3 +6551,100 @@ async def test_cleanup_real_scan_does_not_block_concurrent_lease_renewal(
     assert attempts >= 2
     assert max_latency < 2.0
     assert elapsed < 60
+
+
+async def test_cleanup_single_active_chat_many_legacy_sends_bounded_memory() -> None:
+    import time
+    import tracemalloc
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import (
+        LEGACY_INDEX_SEARCH_CAP,
+        idempotency_key,
+    )
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    chat_id = "single-active-chat"
+    job_id = "single-active-job"
+    evidence = idempotency_key(chat_id, job_id, 0)
+    over = idempotency_key(chat_id, job_id, LEGACY_INDEX_SEARCH_CAP + 1)
+    rows = []
+    for i in range(6000):
+        rows.append(
+            {
+                "key": idempotency_key(chat_id, f"ordinary-{i}", 0),
+                "round_id": f"ordinary-{i}",
+                "chat_id": chat_id,
+                "job_id": None,
+                "message_id": f"old-out-{i}",
+                "delivered": True,
+                "content": "旧行",
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+    for key, message_id, delivered in (
+        (evidence, "out-evidence", True),
+        (over, None, False),
+    ):
+        rows.append(
+            {
+                "key": key,
+                "round_id": f"special-{key[:6]}",
+                "chat_id": chat_id,
+                "job_id": None,
+                "message_id": message_id,
+                "delivered": delivered,
+                "content": "证据或超界",
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+    async with db.session() as s:
+        await s.execute(
+            job_t.insert(),
+            [
+                {
+                    "id": job_id,
+                    "kind": "linger",
+                    "chat_id": chat_id,
+                    "fire_at": now + timedelta(hours=1),
+                    "payload": {},
+                    "state": "pending",
+                    "attempts": 0,
+                }
+            ],
+        )
+        await s.execute(sent_t.insert(), rows)
+    tracemalloc.start()
+    started = time.perf_counter()
+    try:
+        removed = await cleanup(db, FakeVectors(), days=30)
+        elapsed = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    try:
+        async with db.session() as s:
+            remaining = {
+                row[0] for row in (await s.execute(select(sent_t.c.key))).all()
+            }
+        completion = await SqlJobOutcomes(db).get(job_id)
+    finally:
+        await db.dispose()
+    assert removed == 6001
+    assert remaining == {evidence}
+    assert completion is not None and completion.outcome == "uncertain"
+    assert peak < 1_300_000, f"peak={peak}"
+    assert elapsed < 60, f"elapsed={elapsed}"

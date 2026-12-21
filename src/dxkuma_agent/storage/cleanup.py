@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -13,8 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.memory.sent_log import (
     LEGACY_INDEX_SEARCH_CAP,
-    idempotency_key,
-    is_ordinary_legacy_key,
+    classify_legacy_mark,
+    match_legacy_keys,
 )
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import (
@@ -298,55 +299,74 @@ async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) 
     return removed
 
 
-async def _decide_active_chat(
-    chat_id: str,
+@dataclass(slots=True)
+class _ActiveChat:
+    chat_id: str
+    wanted: set[str] = field(default_factory=set)
+    expired_wanted: dict[str, bool] = field(default_factory=dict)
+    anchors: dict[str, str] = field(default_factory=dict)
+
+
+def _feed_active_chat(
+    state: _ActiveChat,
     jobs: set[str],
-    rows: list[Any],
+    row: Any,
     *,
     max_sends: int,
-) -> tuple[list[str], list[str], dict[str, str]]:
-    """按该 chat 全部现存旧发送证据计算删除键与需持久化的不确定作业。"""
-    wanted: set[str] = set()
-    expired_wanted: set[str] = set()
-    unconfirmed_expired_wanted: set[str] = set()
-    delete_keys: list[str] = []
-    anchors: dict[str, str] = {}
-    for row in rows:
-        key = row["key"]
-        round_id = row["round_id"]
-        expired = bool(row["expired"])
+) -> bool:
+    """吸收一行旧发送，返回该行是否为可立即删除的普通过期行。"""
+    key = row["key"]
+    round_id = row["round_id"]
+    expired = bool(row["expired"])
+    role = classify_legacy_mark(state.chat_id, jobs, round_id, key, max_sends=max_sends)
+    if role == "direct":
+        state.anchors.setdefault(round_id, key)
+        return False
+    if role == "ordinary":
+        return expired
+    state.wanted.add(key)
+    if expired:
         confirmed = bool(row["delivered"]) or row["message_id"] is not None
-        if round_id in jobs:
-            anchors.setdefault(round_id, key)
-            continue
-        if is_ordinary_legacy_key(chat_id, round_id, key, max_sends=max_sends):
-            if expired:
-                delete_keys.append(key)
-            continue
-        wanted.add(key)
-        if expired:
-            expired_wanted.add(key)
-            if not confirmed:
-                unconfirmed_expired_wanted.add(key)
-    if wanted:
+        state.expired_wanted[key] = confirmed
+    return False
+
+
+async def _finish_active_chat(
+    db: Database,
+    state: _ActiveChat,
+    jobs: set[str],
+    cutoff: datetime,
+) -> int:
+    """按该 chat 全部现存旧发送证据计算删除键与需持久化的不确定作业。"""
+    if state.wanted:
         for job_id in jobs:
-            if not wanted:
+            if not state.wanted:
                 break
-            for start in range(0, LEGACY_INDEX_SEARCH_CAP + 1, 4096):
-                end = min(start + 4096, LEGACY_INDEX_SEARCH_CAP + 1)
-                for index in range(start, end):
-                    candidate = idempotency_key(chat_id, job_id, index)
-                    if candidate in wanted:
-                        wanted.discard(candidate)
-                        expired_wanted.discard(candidate)
-                        unconfirmed_expired_wanted.discard(candidate)
-                        anchors.setdefault(job_id, candidate)
-                await asyncio.sleep(0)
-                if not wanted:
-                    break
-    uncertain_jobs = list(anchors) if unconfirmed_expired_wanted and anchors else []
-    delete_keys.extend(sorted(expired_wanted))
-    return delete_keys, uncertain_jobs, anchors
+            matched = await match_legacy_keys(
+                state.chat_id,
+                job_id,
+                state.wanted,
+                cap=LEGACY_INDEX_SEARCH_CAP,
+            )
+            for key in matched:
+                state.expired_wanted.pop(key, None)
+                state.anchors.setdefault(job_id, key)
+    uncertain_jobs = (
+        list(state.anchors)
+        if state.expired_wanted
+        and any(not confirmed for confirmed in state.expired_wanted.values())
+        and state.anchors
+        else []
+    )
+    delete_keys = sorted(state.expired_wanted)
+    return await _commit_active_chat(
+        db,
+        state.chat_id,
+        delete_keys,
+        uncertain_jobs,
+        state.anchors,
+        cutoff,
+    )
 
 
 async def _commit_active_chat(
@@ -422,7 +442,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
     after_chat: str | None = None
     after_key: str | None = None
     current_chat: str | None = None
-    current_rows: list[Any] = []
+    active_state: _ActiveChat | None = None
     pending_delete: list[str] = []
 
     async def flush_delete() -> None:
@@ -431,27 +451,18 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             removed += await _delete_legacy_batch(db, cutoff, pending_delete)
             pending_delete = []
 
-    async def flush_current() -> None:
-        nonlocal current_chat, current_rows, removed
-        if current_chat is None:
+    async def flush_active() -> None:
+        nonlocal active_state, removed
+        if active_state is None:
             return
-        if current_chat in active_chat_jobs:
-            delete_keys, uncertain_jobs, anchors = await _decide_active_chat(
-                current_chat,
-                active_chat_jobs[current_chat],
-                current_rows,
-                max_sends=max_sends,
-            )
-            removed += await _commit_active_chat(
-                db,
-                current_chat,
-                delete_keys,
-                uncertain_jobs,
-                anchors,
-                cutoff,
-            )
-        current_chat = None
-        current_rows = []
+        state = active_state
+        active_state = None
+        removed += await _finish_active_chat(
+            db,
+            state,
+            active_chat_jobs[state.chat_id],
+            cutoff,
+        )
 
     while True:
         page = await _legacy_sent_page(db, cutoff, after_chat, after_key)
@@ -461,19 +472,27 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         after_key = page[-1]["key"]
         for row in page:
             chat_id = row["chat_id"]
-            if current_chat is None:
+            if current_chat != chat_id:
+                await flush_active()
                 current_chat = chat_id
-            elif chat_id != current_chat:
-                await flush_current()
-                current_chat = chat_id
-            if current_chat in active_chat_jobs:
-                current_rows.append(row)
+            if chat_id in active_chat_jobs:
+                state = active_state
+                if state is None:
+                    state = _ActiveChat(chat_id)
+                    active_state = state
+                if _feed_active_chat(
+                    state,
+                    active_chat_jobs[chat_id],
+                    row,
+                    max_sends=max_sends,
+                ):
+                    pending_delete.append(row["key"])
             elif bool(row["expired"]):
                 pending_delete.append(row["key"])
-                if len(pending_delete) >= 500:
-                    await flush_delete()
+            if len(pending_delete) >= 500:
+                await flush_delete()
         await asyncio.sleep(0)
-    await flush_current()
+    await flush_active()
     await flush_delete()
 
     async with db.transaction() as s:

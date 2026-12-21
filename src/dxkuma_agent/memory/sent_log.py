@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -31,6 +32,42 @@ def is_ordinary_legacy_key(
     return any(
         key == idempotency_key(chat_id, round_id, index) for index in range(limit)
     )
+
+
+def classify_legacy_mark(
+    chat_id: str, job_ids: set[str], round_id: str, key: str, *, max_sends: int = 4
+) -> str:
+    """按统一归属规则给旧版发送行分类：direct、ordinary 或 candidate。"""
+    if round_id in job_ids:
+        return "direct"
+    if is_ordinary_legacy_key(chat_id, round_id, key, max_sends=max_sends):
+        return "ordinary"
+    return "candidate"
+
+
+async def match_legacy_keys(
+    chat_id: str,
+    job_id: str,
+    wanted: set[str],
+    *,
+    cap: int = LEGACY_INDEX_SEARCH_CAP,
+    chunk: int = 4096,
+) -> set[str]:
+    """按稳定作业 ID 枚举序号，从 wanted 中取出并返回命中的旧发送键。"""
+    matched: set[str] = set()
+    if not wanted:
+        return matched
+    step = max(1, chunk)
+    for index in range(cap + 1):
+        key = idempotency_key(chat_id, job_id, index)
+        if key in wanted:
+            wanted.discard(key)
+            matched.add(key)
+            if not wanted:
+                break
+        if index % step == step - 1:
+            await asyncio.sleep(0)
+    return matched
 
 
 @dataclass(slots=True)
