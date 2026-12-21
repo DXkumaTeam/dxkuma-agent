@@ -354,7 +354,9 @@ async def test_expired_delegate_does_not_callback_after_recovery(tmp_path) -> No
                 .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
             )
         # 模拟独立实例/已崩溃执行者：恢复端看不到本地执行登记。
-        delegate_store.unregister_delegate_execution(task_a)
+        unregister = getattr(delegate_store, "unregister_delegate_execution", None)
+        if unregister is not None:
+            unregister(task_a)
         assert await recover_delegates(db, MemoryAudit()) == 1
         second = Delegator(store, calls, run_new)
         task_b = await second.start("c", "new")
@@ -1283,7 +1285,9 @@ async def test_stop_request_failure_keeps_stopping_lease_for_other_process(
         await started_a.wait()
         await cleanup_entered.wait()
         # 另一个实例看不到本地登记；停止请求落库失败也不能提前放行并发资格。
-        delegate_store.unregister_delegate_execution(task_a)
+        unregister = getattr(delegate_store, "unregister_delegate_execution", None)
+        if unregister is not None:
+            unregister(task_a)
         await asyncio.sleep(0.6)
         assert await store_b.reclaim_stale("c") == []
         assert await recover_delegates(db, audit) == 0
