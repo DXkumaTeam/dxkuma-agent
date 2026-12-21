@@ -1475,6 +1475,54 @@ async def test_postgres_relative_downgrade_targets_restore_job_recovery() -> Non
                     await admin.close()
 
 
+async def test_postgres_segmented_downgrade_restores_audit_once() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r12_seg_{uuid.uuid4().hex[:8]}"
+    chat_id = f"{schema}-chat"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        ok, err = await _pg_alembic("upgrade", "0039", schema)
+        assert ok, err
+        await _pg_seed_job_recovery(schema, chat_id, job_id)
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        for target in ("0039", "0038"):
+            ok, err = await _pg_alembic("downgrade", target, schema)
+            assert ok, err
+            conn = await asyncpg.connect(admin_url)
+            try:
+                await conn.execute(f'SET search_path TO "{schema}"')
+                traces = await conn.fetch(
+                    "SELECT kind, payload FROM audit WHERE chat_id = $1 ORDER BY id",
+                    chat_id,
+                )
+            finally:
+                await conn.close()
+            assert len(traces) == 2, target
+            payloads = [
+                json.loads(row["payload"])
+                if isinstance(row["payload"], str)
+                else row["payload"]
+                for row in traces
+            ]
+            assert {payload["round_id"] for payload in payloads} == {
+                "round-start",
+                "round-journal",
+            }, target
+            assert all("owner_token" in payload for payload in payloads), target
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
 async def _pg_wait_for_lock_waiter() -> None:
     admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
     conn = await asyncpg.connect(admin_url)

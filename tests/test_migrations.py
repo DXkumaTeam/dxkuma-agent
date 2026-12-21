@@ -616,6 +616,54 @@ def test_restore_job_recovery_batches_bounded_memory() -> None:
     assert journal["profiles"] == [{"key": "k", "value": "v"}]
 
 
+def test_restore_job_recovery_to_audit_is_idempotent() -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.recovery_backfill import restore_job_recovery_to_audit
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    engine = sa.create_engine("sqlite://")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    with engine.begin() as conn:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        conn.execute(
+            jr_t.insert().values(
+                job_id="j1",
+                chat_id="c1",
+                started_round_id="r-start",
+                started_owner_token="tok-start",
+                started_forget_version=2,
+                started_at=now,
+                journal_round_id="r-journal",
+                journal_pending_outcome="silent",
+                journal_payload={"events": [{"description": "旧正文"}]},
+                journal_senders=[["u1", "甲"]],
+                journal_profiles=[{"key": "k", "value": "v"}],
+                journal_owner_token="tok-journal",
+                journal_forget_version=2,
+                journal_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        assert restore_job_recovery_to_audit(conn, batch_size=1) == 2
+        assert restore_job_recovery_to_audit(conn, batch_size=1) == 0
+        rows = conn.execute(
+            sa.text("SELECT kind, payload FROM audit ORDER BY id")
+        ).all()
+    assert [kind for kind, _payload in rows] == [
+        "job_execution_started",
+        "job_pending_recovery",
+    ]
+    bodies = [json.loads(payload) for _kind, payload in rows]
+    assert bodies[0]["owner_token"] == "tok-start"
+    assert bodies[1]["owner_token"] == "tok-journal"
+    assert bodies[1]["payload"] == {"events": [{"description": "旧正文"}]}
+
+
 def test_backfill_explicit_null_fields_keep_execution_identity_across_batches() -> None:
     import json
     from datetime import UTC, datetime

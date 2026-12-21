@@ -497,10 +497,28 @@ def _restore_body(spec: _SideSpec, job_id: str, row: Any) -> dict[str, Any]:
     return body
 
 
+def _canonical_restore(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _existing_restore_keys(conn: Connection, kind: str, job_ids: list[str]) -> set[str]:
+    keys: set[str] = set()
+    for chunk in _chunks(job_ids):
+        stmt = sa.select(audit_t.c.kind, audit_t.c.payload).where(
+            audit_t.c.kind == kind,
+            audit_t.c.payload["job_id"].as_string().in_(chunk),
+        )
+        for _row_kind, raw_payload in conn.execute(stmt).all():
+            payload = _decode_json(raw_payload)
+            if isinstance(payload, dict):
+                keys.add(_canonical_restore(payload))
+    return keys
+
+
 def restore_job_recovery_to_audit(
     conn: Connection, *, batch_size: int = _DEFAULT_BATCH_SIZE
 ) -> int:
-    """降级前把 job_recovery 分批还原为旧版完整审计转录。"""
+    """降级前把 job_recovery 分批还原为旧版完整审计转录（幂等）。"""
     if "job_recovery" not in sa.inspect(conn).get_table_names():
         return 0
     last_job_id: str | None = None
@@ -514,6 +532,11 @@ def restore_job_recovery_to_audit(
         if not rows:
             break
         last_job_id = rows[-1]["job_id"]
+        job_ids = [str(row["job_id"]) for row in rows]
+        seen: dict[str, set[str]] = {
+            spec.kind: _existing_restore_keys(conn, spec.kind, job_ids)
+            for spec in _SIDE_SPECS.values()
+        }
         audit_rows: list[dict[str, Any]] = []
         for row in rows:
             job_id = row["job_id"]
@@ -524,12 +547,15 @@ def restore_job_recovery_to_audit(
                     for column in _RESTORE_COLUMNS[spec.kind]
                 ):
                     continue
+                body = _restore_body(spec, job_id, row)
+                if _canonical_restore(body) in seen[spec.kind]:
+                    continue
                 audit_rows.append(
                     {
                         "kind": spec.kind,
                         "chat_id": chat_id,
                         "ts": _as_datetime(row.get(spec.at_column)) or fallback_ts,
-                        "payload": _restore_body(spec, job_id, row),
+                        "payload": body,
                     }
                 )
         for start in range(0, len(audit_rows), 500):
