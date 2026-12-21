@@ -1500,6 +1500,146 @@ async def test_delegate_completion_and_recovery_respect_callback_limit(
     ]
 
 
+async def test_reminder_cannot_displace_pending_delegate_completion(
+    tmp_path,
+) -> None:
+    from sqlalchemy import select, update
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'callback-priority.db'}")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    future = datetime.now(UTC) + timedelta(hours=1)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "完成"
+
+    delegator = Delegator(store, calls, run, callback_max_pending=1)
+    try:
+        await calls.add(
+            "c1",
+            content="早先提醒",
+            source="reminder",
+            fire_at=future,
+        )
+        task_id = await delegator.start("c1", "任务")
+        assert task_id is not None
+        await delegator._tasks["c1"]
+        async with db.session() as s:
+            first_rows = (
+                await s.execute(
+                    select(cb_t.c.kind, cb_t.c.state).where(cb_t.c.chat_id == "c1")
+                )
+            ).all()
+        assert sorted(first_rows) == [
+            ("reminder", "cancelled"),
+            ("task_completion", "pending"),
+        ]
+        rejected = await calls.add_capped(
+            "c1",
+            content="迟到提醒",
+            source="reminder",
+            max_pending=1,
+            fire_at=future,
+        )
+        async with db.session() as s:
+            after_rows = (
+                await s.execute(
+                    select(cb_t.c.payload, cb_t.c.kind, cb_t.c.state).where(
+                        cb_t.c.chat_id == "c1"
+                    )
+                )
+            ).all()
+        assert sorted((kind, state) for _payload, kind, state in after_rows) == [
+            ("reminder", "cancelled"),
+            ("task_completion", "pending"),
+        ]
+        assert all(
+            payload["content"] != "迟到提醒" for payload, _kind, _state in after_rows
+        )
+        assert rejected is None
+
+        r1 = await calls.add("c3", content="r1", source="reminder", fire_at=future)
+        r2 = await calls.add("c3", content="r2", source="reminder", fire_at=future)
+        completion = await calls.add(
+            "c3", content="完成", source="task_completion", fire_at=future
+        )
+        base = datetime(2026, 1, 1, tzinfo=UTC)
+        async with db.transaction() as s:
+            await s.execute(update(cb_t).where(cb_t.c.id == r1).values(created_at=base))
+            await s.execute(
+                update(cb_t)
+                .where(cb_t.c.id == r2)
+                .values(created_at=base + timedelta(seconds=1))
+            )
+            await s.execute(
+                update(cb_t)
+                .where(cb_t.c.id == completion)
+                .values(created_at=base + timedelta(seconds=2))
+            )
+        admitted = await calls.add_capped(
+            "c3",
+            content="r3",
+            source="reminder",
+            max_pending=3,
+            fire_at=future,
+        )
+        assert admitted is not None
+        async with db.session() as s:
+            c3_rows = (
+                await s.execute(
+                    select(cb_t.c.id, cb_t.c.kind, cb_t.c.state).where(
+                        cb_t.c.chat_id == "c3"
+                    )
+                )
+            ).all()
+        states = {row_id: state for row_id, _kind, state in c3_rows}
+        assert states[r1] == "cancelled"
+        assert states[r2] == "pending"
+        assert states[completion] == "pending"
+        assert states[admitted] == "pending"
+        assert sum(1 for _row_id, _kind, state in c3_rows if state == "pending") == 3
+
+        completions = []
+        for i in range(3):
+            callback_id = await calls.add_capped(
+                "c4",
+                content=f"done-{i}",
+                source="task_completion",
+                max_pending=3,
+                fire_at=future,
+            )
+            assert callback_id is not None
+            completions.append(callback_id)
+        rejected_full = await calls.add_capped(
+            "c4",
+            content="late",
+            source="reminder",
+            max_pending=3,
+            fire_at=future,
+        )
+        async with db.session() as s:
+            c4_rows = (
+                await s.execute(
+                    select(cb_t.c.id, cb_t.c.state).where(cb_t.c.chat_id == "c4")
+                )
+            ).all()
+        assert rejected_full is None
+        assert sorted(c4_rows) == [
+            (callback_id, "pending") for callback_id in completions
+        ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+
+
 async def test_cross_process_all_lease_failures_isolate_stale_execution(
     tmp_path,
 ) -> None:

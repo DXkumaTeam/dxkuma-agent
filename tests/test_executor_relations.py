@@ -913,6 +913,7 @@ async def test_register_callback_rolls_back_trim_when_owner_lost(
         await calls.add(
             chat_id,
             content=f"old-{i}",
+            source="reminder",
             fire_at=datetime.now(UTC) + timedelta(hours=1),
         )
     executor = SdkRoundExecutor(
@@ -986,6 +987,7 @@ async def test_register_callback_trims_and_adds_with_valid_owner(
         await calls.add(
             chat_id,
             content=f"old-{i}",
+            source="reminder",
             fire_at=datetime.now(UTC) + timedelta(hours=1),
         )
     executor = SdkRoundExecutor(
@@ -1031,6 +1033,66 @@ async def test_register_callback_trims_and_adds_with_valid_owner(
     )
     assert sum(state == "pending" for _payload, state in rows) == 1
     assert sum(state == "cancelled" for _payload, state in rows) == 2
+
+
+async def test_register_callback_rejected_when_slots_hold_completions(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    chat_id = str(CHAT)
+    completion_id = await calls.add(
+        chat_id,
+        content="委托完成",
+        source="task_completion",
+        fire_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(
+            cc_bin="claude",
+            model=None,
+            wall_seconds=5,
+            max_turns=2,
+            callback_max_pending=1,
+        ),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+
+    async def check_owner_in(_session) -> bool:
+        return True
+
+    tx = RoundTransaction(
+        r,
+        InMemorySentLog(),
+        MemoryAudit(),
+        owner_check=lambda: asyncio.sleep(0, True),
+        owner_check_in=check_owner_in,
+    )
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["register_callback"].handler(
+        {"delay_seconds": 1, "content": "late reminder"}
+    )
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(cb_t.c.id, cb_t.c.kind, cb_t.c.state).where(
+                    cb_t.c.chat_id == chat_id
+                )
+            )
+        ).all()
+    assert result.get("is_error")
+    assert rows == [(completion_id, "task_completion", "pending")]
 
 
 async def test_cancel_delegate_request_rechecks_owner_at_update(

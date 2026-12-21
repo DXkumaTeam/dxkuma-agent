@@ -160,7 +160,7 @@ class ExecutorConfig:
     search_chars: int = 200
     recall_unlock_threshold: float = 0.25
     recall_window_seconds: float = 120.0
-    callback_max_pending: int = 3  # 每 chat 最终待发总数上限；0 表示不限
+    callback_max_pending: int = 3  # 每 chat 待发总数上限；委托完成优先于提醒；0 不限
     self_recall_per_minute: int = 10
     edit_per_minute: int = 10
     edit_max_per_message: int = 3
@@ -778,6 +778,8 @@ class SdkRoundExecutor:
                     session=s,
                     guard=guard,
                 )
+            if callback_id is None:
+                return fail("待发送的 Callback 已达上限")
             await tx.audit.write(
                 "callback_registered",
                 round_id=round.id,

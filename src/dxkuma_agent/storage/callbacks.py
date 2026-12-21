@@ -18,6 +18,14 @@ from dxkuma_agent.storage.tables import callback as cb_t
 
 Guard = Callable[[AsyncSession], Awaitable[None]]
 
+_TASK_COMPLETION = "task_completion"
+_REMINDER = "reminder"
+_SOURCE_PRIORITY = {_REMINDER: 1, _TASK_COMPLETION: 2}
+
+
+def _source_priority(source: str) -> int:
+    return _SOURCE_PRIORITY.get(source, 1)
+
 
 class SqlCallbacks:
     def __init__(self, db: Database) -> None:
@@ -33,7 +41,7 @@ class SqlCallbacks:
         chat_id: str,
         *,
         content: str,
-        source: str = "task_completion",
+        source: str = _TASK_COMPLETION,
         fire_at: datetime | None = None,
         meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
@@ -65,22 +73,25 @@ class SqlCallbacks:
         *,
         content: str,
         max_pending: int = 0,
-        source: str = "task_completion",
+        source: str = _TASK_COMPLETION,
         fire_at: datetime | None = None,
         meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
-    ) -> str:
-        """按会话待发上限裁剪并登记；所有 Callback 来源共用同一保留策略。"""
+    ) -> str | None:
+        """按来源优先级与会话待发上限腾位并登记；无法腾位时返回 None。"""
 
-        async def run(s: AsyncSession) -> str:
+        async def run(s: AsyncSession) -> str | None:
             if max_pending > 0:
-                await self.trim(
+                admitted = await self.trim(
                     chat_id,
                     keep=max_pending - 1,
+                    incoming_source=source,
                     session=s,
                     guard=guard,
                 )
+                if admitted is False:
+                    return None
             return await self.add(
                 chat_id,
                 content=content,
@@ -101,47 +112,82 @@ class SqlCallbacks:
         chat_id: str,
         *,
         keep: int,
+        incoming_source: str | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
-    ) -> None:
-        """只保留本会话最新的 keep 条待发，其余置 cancelled；keep<=0 清空待发。"""
+    ) -> bool:
+        """按保留数裁剪待发；有 incoming_source 时按来源优先级腾位或拒绝。
 
-        async def run(s: AsyncSession) -> None:
-            if keep <= 0:
+        incoming_source 为空时只保留本会话最新的 keep 条待发（keep<=0 清空）。
+        指定 incoming_source 时，把待发压到至多 keep 条以容纳新登记：优先取消
+        不高于该来源优先级的最早记录；若可取消记录不足则不改动并返回 False。
+        """
+
+        async def run(s: AsyncSession) -> bool:
+            if incoming_source is None:
+                if keep <= 0:
+                    await s.execute(
+                        update(cb_t)
+                        .where(cb_t.c.chat_id == chat_id)
+                        .where(cb_t.c.state == "pending")
+                        .values(state="cancelled")
+                    )
+                    return True
+                kept = (
+                    select(cb_t.c.id)
+                    .where(cb_t.c.chat_id == chat_id)
+                    .where(cb_t.c.state == "pending")
+                    .order_by(cb_t.c.created_at.desc())
+                    .limit(keep)
+                )
                 await s.execute(
                     update(cb_t)
                     .where(cb_t.c.chat_id == chat_id)
                     .where(cb_t.c.state == "pending")
+                    .where(cb_t.c.id.not_in(kept))
                     .values(state="cancelled")
                 )
-                return
-            kept = (
-                select(cb_t.c.id)
-                .where(cb_t.c.chat_id == chat_id)
-                .where(cb_t.c.state == "pending")
-                .order_by(cb_t.c.created_at.desc())
-                .limit(keep)
+                return True
+            rows = (
+                (
+                    await s.execute(
+                        select(cb_t.c.id, cb_t.c.kind)
+                        .where(cb_t.c.chat_id == chat_id)
+                        .where(cb_t.c.state == "pending")
+                        .order_by(cb_t.c.created_at.asc(), cb_t.c.id.asc())
+                    )
+                )
+                .mappings()
+                .all()
             )
+            needed = len(rows) - max(0, keep)
+            if needed <= 0:
+                return True
+            priority = _source_priority(incoming_source)
+            evictable = [
+                row["id"] for row in rows if _source_priority(row["kind"]) <= priority
+            ]
+            if len(evictable) < needed:
+                return False
             await s.execute(
                 update(cb_t)
-                .where(cb_t.c.chat_id == chat_id)
+                .where(cb_t.c.id.in_(evictable[:needed]))
                 .where(cb_t.c.state == "pending")
-                .where(cb_t.c.id.not_in(kept))
                 .values(state="cancelled")
             )
+            return True
 
-        async def locked(s: AsyncSession) -> None:
+        async def locked(s: AsyncSession) -> bool:
             # 以会话遗忘版本行作为按 chat 的稳定操作锁，使裁剪和登记与并发的
             # 另一登记事务串行，最终待发数量不能越过配置上限。
             await lock_forget_version(self._db, s, chat_id)
             await self._db.guard_write(s, guard)
-            await run(s)
+            return await run(s)
 
         if session is not None:
-            await locked(session)
-            return
+            return await locked(session)
         async with self._db.transaction() as s:
-            await locked(s)
+            return await locked(s)
 
     async def cancel(
         self,
