@@ -752,6 +752,8 @@ class RoundService:
                     if current_version != completion.forget_version:
                         return None
                 await self._db.guard_write(s, require_owner)
+                if await self._job_outcomes.uncertain_marked(completion.job_id, s):
+                    final = "uncertain"
                 await write_commit(
                     self._db,
                     payload,

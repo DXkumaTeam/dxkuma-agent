@@ -570,6 +570,39 @@ class SqlJobOutcomes:
             forget_version=stored_version,
         )
 
+    async def uncertain_marked(self, job_id: str, session: AsyncSession) -> bool:
+        """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
+        completion = (
+            (
+                await session.execute(
+                    select(jc_t.c.outcome, jc_t.c.pending_outcome)
+                    .where(jc_t.c.job_id == job_id)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if completion is not None and (
+            completion["outcome"] == "uncertain"
+            or completion["pending_outcome"] == "uncertain"
+        ):
+            return True
+        journal = (
+            (
+                await session.execute(
+                    select(jr_t.c.journal_pending_outcome)
+                    .where(jr_t.c.job_id == job_id)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return bool(
+            journal is not None and journal["journal_pending_outcome"] == "uncertain"
+        )
+
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:
         if round_id is None:
