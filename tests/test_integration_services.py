@@ -574,3 +574,47 @@ async def test_postgres_job_recovery_roundtrip() -> None:
                     {"chat_id": chat_id},
                 )
         await db.dispose()
+
+
+async def test_postgres_concurrent_forget_versions() -> None:
+    import asyncio
+
+    from sqlalchemy import delete
+
+    from dxkuma_agent.storage.cleanup import forget_chat, forget_version
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import chat_forget as chat_forget_t
+
+    class Vec:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    alembic("upgrade", "head")
+    db_a = Database(PG_DSN)
+    db_b = Database(PG_DSN)
+    fresh_chat = f"pg-forget-fresh-{uuid.uuid4().hex[:8]}"
+    existing_chat = f"pg-forget-existing-{uuid.uuid4().hex[:8]}"
+    try:
+        await asyncio.gather(
+            forget_chat(db_a, Vec(), fresh_chat),
+            forget_chat(db_b, Vec(), fresh_chat),
+        )
+        assert await forget_version(db_a, fresh_chat) == 2
+
+        async with db_a.session() as s:
+            await s.execute(
+                chat_forget_t.insert().values(chat_id=existing_chat, version=5)
+            )
+        await asyncio.gather(
+            forget_chat(db_a, Vec(), existing_chat),
+            forget_chat(db_b, Vec(), existing_chat),
+        )
+        assert await forget_version(db_a, existing_chat) == 7
+    finally:
+        async with db_a.session() as s:
+            await s.execute(
+                delete(chat_forget_t).where(
+                    chat_forget_t.c.chat_id.in_([fresh_chat, existing_chat])
+                )
+            )
+        await db_a.dispose()
+        await db_b.dispose()
