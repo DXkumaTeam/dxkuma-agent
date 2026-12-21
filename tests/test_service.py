@@ -191,6 +191,50 @@ async def test_committed_round_archives() -> None:
     assert kinds[-1] == "round_archived"
 
 
+async def test_inflight_ordinary_round_after_forget_skips_old_event_write() -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class InFlight:
+        async def execute(
+            self,
+            round: Round,
+            events: list[InboundEvent],
+            tx: RoundTransaction,
+            note: str | None = None,
+            preamble: str = "",
+            energy: float = 0.0,
+            unlock: float = 1.0,
+        ) -> None:
+            started.set()
+            await release.wait()
+            await Committer().execute(
+                round, events, tx, note, preamble, energy, unlock
+            )
+
+    svc, _ = service(InFlight(), db=db)
+    try:
+        await svc.submit(event())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await forget_chat(db, FakeVectors(), str(event().chat))
+        release.set()
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).all()
+            archived = (await s.execute(select(archive_t))).all()
+    finally:
+        release.set()
+        await svc.close()
+        await db.dispose()
+    assert events == []
+    assert archived == []
+
+
 async def test_callback_round_does_not_archive_synthetic_turn() -> None:
     from dxkuma_agent.storage.tables import archive as archive_t
 

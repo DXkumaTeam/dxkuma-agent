@@ -1430,7 +1430,7 @@ class RoundService:
         await tx.ack()
         forget_version_start = (
             await forget_version(self._db, rnd.chat_id)
-            if self._db is not None and idempotency_scope is not None
+            if self._db is not None
             else None
         )
         rnd.start(self._wall_seconds)
@@ -1574,6 +1574,7 @@ class RoundService:
         )
         recorded_completion = False
         ownership_lost = False
+        forgotten = False
         pending_recovery = (
             JobRecovery(
                 job_id=idempotency_scope,
@@ -1633,41 +1634,52 @@ class RoundService:
             try:
                 async with self._db.transaction() as s:
                     await self._db.guard_write(s, tx.check_owner_in)
-                    await write_commit(
-                        self._db,
-                        tx.payload,
-                        rnd.chat_id,
-                        round_id=rnd.id,
-                        senders=[(e.sender_id, e.sender_name) for e in batch.events],
-                        promotion_days=self._cfg.profile_promotion_days,
-                        session=s,
-                    )
-                    for profile in tx.profiles:
-                        await write_profile(self._db, session=s, **profile)
-                    if (
-                        completion_needed
-                        and idempotency_scope is not None
-                        and self._job_outcomes is not None
-                    ):
-                        applied = await self._job_outcomes.record(
-                            JobRecovery(
-                                job_id=idempotency_scope,
-                                chat_id=rnd.chat_id,
-                                round_id=rnd.id,
-                                outcome=pre_outcome.kind,
-                            ),
-                            session=s,
-                            guard=(
-                                owner_guard.check_in
-                                if owner_guard is not None
-                                else None
-                            ),
+                    if idempotency_scope is None and forget_version_start is not None:
+                        current_forget = await lock_forget_version(
+                            self._db, s, rnd.chat_id
                         )
-                        if applied is False:
-                            raise JobInvalidated(idempotency_scope)
-                        recorded_completion = True
+                        if current_forget != forget_version_start:
+                            # 在途普通回合取输入后发生 /forget：不把旧输入的新记忆
+                            # 写回已清空的会话。
+                            forgotten = True
+                    if not forgotten:
+                        await write_commit(
+                            self._db,
+                            tx.payload,
+                            rnd.chat_id,
+                            round_id=rnd.id,
+                            senders=[
+                                (e.sender_id, e.sender_name) for e in batch.events
+                            ],
+                            promotion_days=self._cfg.profile_promotion_days,
+                            session=s,
+                        )
+                        for profile in tx.profiles:
+                            await write_profile(self._db, session=s, **profile)
+                        if (
+                            completion_needed
+                            and idempotency_scope is not None
+                            and self._job_outcomes is not None
+                        ):
+                            applied = await self._job_outcomes.record(
+                                JobRecovery(
+                                    job_id=idempotency_scope,
+                                    chat_id=rnd.chat_id,
+                                    round_id=rnd.id,
+                                    outcome=pre_outcome.kind,
+                                ),
+                                session=s,
+                                guard=(
+                                    owner_guard.check_in
+                                    if owner_guard is not None
+                                    else None
+                                ),
+                            )
+                            if applied is False:
+                                raise JobInvalidated(idempotency_scope)
+                            recorded_completion = True
                     await tx.check_owner_in(s)
-                written = True
+                written = not forgotten
             except JobInvalidated:
                 ownership_lost = True
                 if (
@@ -1761,7 +1773,7 @@ class RoundService:
                 except Exception as exc:
                     await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
-        if self._db and not ephemeral and not ownership_lost:
+        if self._db and not ephemeral and not ownership_lost and not forgotten:
             chat = batch.events[0].chat
             can_embed = self._vectors is not None and self._embedder is not None
             embed_archive = can_embed and not await self._embed_over()
@@ -1836,7 +1848,7 @@ class RoundService:
                     base_seconds=self._cfg.reconnect_base,
                     ratio=self._cfg.reconnect_partial_ratio,
                 )
-        if self._decisions and not ownership_lost:
+        if self._decisions and not ownership_lost and not forgotten:
             await self._decisions.write(
                 str(chat),
                 kind="outcome",
