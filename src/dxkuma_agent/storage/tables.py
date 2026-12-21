@@ -428,6 +428,7 @@ cost = Table(
     Column("input_tokens", Integer, nullable=False, server_default="0"),
     Column("cache_read_tokens", Integer, nullable=False, server_default="0"),
     Column("cache_creation_tokens", Integer, nullable=False, server_default="0"),
+    Column("task_id", String(64), index=True),
     _chat(),
     _created(),
 )

@@ -71,6 +71,49 @@ async def test_old_sqlite_file_upgrades_columns_and_delivered(tmp_path: Path) ->
         await db.dispose()
 
 
+async def test_sqlite_upgrade_adds_cost_task_id(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-cost.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE cost (
+            id VARCHAR(32) PRIMARY KEY,
+            pool VARCHAR(16) NOT NULL,
+            amount FLOAT NOT NULL,
+            tokens INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            chat_id VARCHAR(128) NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO cost(id, pool, amount, tokens) VALUES ('old', 'reply', 1.0, 5);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            await s.execute(sent_t.select())
+    finally:
+        await db.dispose()
+    conn = sqlite3.connect(path)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(cost)")}
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(cost)").fetchall()}
+        row = conn.execute(
+            "SELECT pool, tokens, task_id FROM cost WHERE id = 'old'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert "task_id" in cols
+    assert "ix_cost_task_id" in indexes
+    assert row == ("reply", 5, None)
+
+
 async def test_sqlite_upgrade_repairs_unbackfilled_delivered(
     tmp_path: Path,
 ) -> None:

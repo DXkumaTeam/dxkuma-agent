@@ -35,6 +35,7 @@ class SqlCost:
         cache_read: int = 0,
         cache_creation: int = 0,
         chat_id: str = "",
+        task_id: str | None = None,
     ) -> None:
         async with self._db.session() as s:
             await s.execute(
@@ -47,6 +48,7 @@ class SqlCost:
                     cache_read_tokens=max(0, cache_read),
                     cache_creation_tokens=max(0, cache_creation),
                     chat_id=chat_id,
+                    task_id=task_id,
                 )
             )
 

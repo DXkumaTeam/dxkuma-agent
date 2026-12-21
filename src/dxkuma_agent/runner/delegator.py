@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.ops.audit import AuditSink
 from dxkuma_agent.runner.sdk_opts import BASE_EXTRA_ARGS
-from dxkuma_agent.runner.sdk_text import collect_text
+from dxkuma_agent.runner.sdk_text import Usage, collect_text
 from dxkuma_agent.runner.workspace import ensure as ensure_workspace
 from dxkuma_agent.runner.workspace import ensure_delegate as ensure_delegate_workspace
 from dxkuma_agent.storage import delegate as delegate_store
@@ -65,6 +65,13 @@ SUBAGENT_PROMPT = """你是后台深挖子智能体。只钻研任务并产出�
 不带人设、不对用户说话。可用工具：Bash/Read/Write/Glob/Grep。结论用简洁中文给出，重要数据附出处。"""
 
 
+def _attach_usage(exc: BaseException, usage: Usage) -> None:
+    target = cast("Any", exc)
+    target.tokens = usage.total
+    target.cache_read = usage.cache_read
+    target.cache_creation = usage.cache_creation
+
+
 def sdk_runner(
     *,
     cc_bin: str,
@@ -97,15 +104,20 @@ def sdk_runner(
             sandbox=cast("SandboxSettings | None", sandbox),
             cwd=cwd,
         )
+        usage = Usage()
         async with ClaudeSDKClient(options=options) as client:
             try:
                 await client.query(prompt)
-                return await collect_text(client.receive_response())
-            except asyncio.CancelledError:
+                return await collect_text(client.receive_response(), usage=usage)
+            except asyncio.CancelledError as exc:
                 # 取消时显式通知 CLI 中断在途模型调用，不只丢弃接收结果。
                 with suppress(Exception):
                     async with asyncio.timeout(2.0):
                         await client.interrupt()
+                _attach_usage(exc, usage)
+                raise
+            except Exception as exc:
+                _attach_usage(exc, usage)
                 raise
         raise AssertionError("unreachable")
 
@@ -200,7 +212,7 @@ class Delegator:
             delegate_store.register_delegate_execution(task_id, self._instance_id)
             try:
                 if self._cost is not None:
-                    await self._cost.add("delegate", chat_id=chat_id)
+                    await self._cost.add("delegate", chat_id=chat_id, task_id=task_id)
                 task = asyncio.create_task(self._work(chat_id, task_id, prompt))
             except BaseException as exc:
                 delegate_store.unregister_delegate_execution(task_id)
@@ -627,6 +639,31 @@ class Delegator:
                                 task_id=task_id,
                             )
 
+    async def _charge_tokens(self, chat_id: str, task_id: str, source: Any) -> None:
+        if self._cost is None:
+            return
+        tokens = int(getattr(source, "tokens", 0) or 0)
+        if tokens <= 0:
+            return
+        operation = asyncio.create_task(
+            self._cost.add(
+                "delegate",
+                amount=0.0,
+                tokens=tokens,
+                cache_read=int(getattr(source, "cache_read", 0) or 0),
+                cache_creation=int(getattr(source, "cache_creation", 0) or 0),
+                chat_id=chat_id,
+                task_id=task_id,
+            )
+        )
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            # 取消到达时也要等已产生的 token 记账落库再继续传播取消。
+            with suppress(Exception):
+                await operation
+            raise
+
     async def _work_inner(
         self,
         chat_id: str,
@@ -648,6 +685,8 @@ class Delegator:
                     finally:
                         _current_generation.reset(token)
                 except Exception as exc:
+                    with suppress(Exception):
+                        await self._charge_tokens(chat_id, task_id, exc)
                     await self._finalize(
                         chat_id,
                         task_id,
@@ -659,6 +698,8 @@ class Delegator:
                         stop_decided=stop_decided,
                     )
                     return
+                with suppress(Exception):
+                    await self._charge_tokens(chat_id, task_id, result)
                 if stop_decided.is_set():
                     await self._finalize(
                         chat_id,
@@ -672,13 +713,6 @@ class Delegator:
                     )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
-                if self._cost is not None and getattr(result, "tokens", 0):
-                    await self._cost.add(
-                        "delegate",
-                        amount=0.0,
-                        tokens=getattr(result, "tokens", 0),
-                        chat_id=chat_id,
-                    )
                 await self._finalize(
                     chat_id,
                     task_id,
@@ -688,7 +722,9 @@ class Delegator:
                     finalizing=finalizing,
                     stop_decided=stop_decided,
                 )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            with suppress(Exception):
+                await self._charge_tokens(chat_id, task_id, exc)
             await self._db.finish(
                 task_id,
                 state="cancelled",

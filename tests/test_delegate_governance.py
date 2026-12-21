@@ -2159,3 +2159,152 @@ async def test_lost_lease_cancels_local_runner_before_stop_request_finishes(
                 *list(delegator._tasks.values()), return_exceptions=True
             )
         await db.dispose()
+
+
+async def test_delegate_cancel_records_runner_tokens_with_task_id(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-cancel.db'}")
+    await db.create_all()
+    started = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            return "unexpected"
+        except asyncio.CancelledError as exc:
+            vars(exc).update(tokens=17, cache_read=3, cache_creation=2)
+            raise
+
+    cost = SqlCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(started.wait(), timeout=5)
+        status = await delegator.cancel("c")
+        row = await SqlDelegate(db).by_id(task_id)
+        used = await cost.used_tokens("delegate")
+        async with db.session() as s:
+            rows = [
+                dict(item)
+                for item in (await s.execute(select(cost_t))).mappings().all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert status == "cancelled"
+    assert row is not None and row["state"] == "cancelled"
+    assert used == 17
+    assert len(rows) == 2
+    assert all(item.get("task_id") == task_id for item in rows)
+    assert all(item["chat_id"] == "c" for item in rows)
+    usage = [item for item in rows if item["tokens"]]
+    assert len(usage) == 1
+    assert (usage[0]["tokens"], usage[0]["cache_read_tokens"]) == (17, 3)
+    assert usage[0]["cache_creation_tokens"] == 2
+
+
+async def test_delegate_stop_after_result_records_tokens_with_task_id(
+    monkeypatch, tmp_path
+) -> None:
+    from sqlalchemy import select
+
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage import delegate as delegate_mod
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.3)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-stop.db'}")
+    await db.create_all()
+
+    class FailingRenewAndStop(SqlDelegate):
+        async def renew(self, *args, **kwargs) -> bool:
+            raise RuntimeError("renew down")
+
+        async def request_cancel(self, *args, **kwargs) -> bool:
+            raise RuntimeError("stop write down")
+
+    started = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return RunText("partial", 23)
+        return "unexpected"
+
+    cost = SqlCost(db)
+    delegator = Delegator(FailingRenewAndStop(db), SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        row = await SqlDelegate(db).by_id(task_id)
+        used = await cost.used_tokens("delegate")
+        async with db.session() as s:
+            rows = [
+                dict(item)
+                for item in (await s.execute(select(cost_t))).mappings().all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None and row["state"] == "cancelled"
+    assert used == 23
+    assert len(rows) == 2
+    assert all(item.get("task_id") == task_id for item in rows)
+    usage = [item for item in rows if item["tokens"]]
+    assert len(usage) == 1
+    assert usage[0]["tokens"] == 23
+
+
+async def test_delegate_done_cost_records_task_id(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-done.db'}")
+    await db.create_all()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("完成", 9)
+
+    cost = SqlCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await delegator._tasks["c"]
+        used = await cost.used_tokens("delegate")
+        async with db.session() as s:
+            rows = [
+                dict(item)
+                for item in (await s.execute(select(cost_t))).mappings().all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert used == 9
+    assert len(rows) == 2
+    assert all(item.get("task_id") == task_id for item in rows)

@@ -72,18 +72,20 @@ def usage_tokens(message: Any) -> int:
     return usage_split(message).total
 
 
-async def collect_text(messages: AsyncIterator[Any]) -> RunText:
+async def collect_text(
+    messages: AsyncIterator[Any], *, usage: Usage | None = None
+) -> RunText:
     parts: list[str] = []
-    usage = Usage()
+    totals = usage if usage is not None else Usage()
     async for message in messages:
-        usage.add(usage_split(message))
+        totals.add(usage_split(message))
         for block in getattr(message, "content", None) or []:
             text = getattr(block, "text", None)
             if text:
                 parts.append(text)
     return RunText(
         "".join(parts),
-        usage.total,
-        cache_read=usage.cache_read,
-        cache_creation=usage.cache_creation,
+        totals.total,
+        cache_read=totals.cache_read,
+        cache_creation=totals.cache_creation,
     )

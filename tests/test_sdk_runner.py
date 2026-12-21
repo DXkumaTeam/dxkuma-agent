@@ -70,3 +70,65 @@ async def test_sdk_runner_interrupts_inflight_call_on_cancel(
     assert (
         client.options.cwd == path_for(workspace, chat) / "delegates" / "generation-one"
     )
+
+
+async def test_sdk_runner_attaches_received_usage_to_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 1,
+            }
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.started = asyncio.Event()
+            self.after_message = asyncio.Event()
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            pass
+
+        def receive_response(self):
+            async def stream():
+                self.started.set()
+                yield FakeMessage()
+                self.after_message.set()
+                await asyncio.Event().wait()
+                if False:
+                    yield None
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.started.wait(), timeout=5)
+    await asyncio.wait_for(client.after_message.wait(), timeout=5)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    assert getattr(caught.value, "tokens", 0) == 8
+    assert getattr(caught.value, "cache_read", 0) == 1
+    assert getattr(caught.value, "cache_creation", 0) == 0
