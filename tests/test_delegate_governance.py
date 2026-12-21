@@ -970,9 +970,11 @@ async def main() -> None:
             cutoff_file = out_dir / "cutoff"
             now = kwargs.get("now")
             if ok and now is not None and cutoff_file.exists():
-                cutoff = datetime.fromisoformat(cutoff_file.read_text())
-                if now >= cutoff:
-                    (out_dir / "stop_lease_kept").write_text("1")
+                raw = cutoff_file.read_text().strip()
+                if raw:
+                    cutoff = datetime.fromisoformat(raw)
+                    if now >= cutoff:
+                        (out_dir / "stop_lease_kept").write_text("1")
             return ok
 
     async def run(prompt: str, chat_id: str) -> str:
@@ -1046,6 +1048,16 @@ asyncio.run(main())
             await asyncio.sleep(0.02)
         raise TimeoutError(f"scheduling timeout waiting for {name}")
 
+    async def wait_text(name: str) -> str:
+        for _ in range(600):
+            path = tmp_path / name
+            if path.exists():
+                text = path.read_text().strip()
+                if text:
+                    return text
+            await asyncio.sleep(0.02)
+        raise TimeoutError(f"scheduling timeout waiting for {name}")
+
     async def run_new(*args: str) -> dict:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -1072,8 +1084,7 @@ asyncio.run(main())
     db_parent = Database(dsn)
     store = SqlDelegate(db_parent)
     try:
-        await wait_file("task_id")
-        task_id = (tmp_path / "task_id").read_text()
+        task_id = await wait_text("task_id")
         await wait_file("old_started")
         assert await store.request_cancel(task_id)
         await wait_file("cleanup_entered")
@@ -1083,7 +1094,8 @@ asyncio.run(main())
         lease_until = row["lease_until"]
         if lease_until.tzinfo is None:
             lease_until = lease_until.replace(tzinfo=UTC)
-        (tmp_path / "cutoff").write_text(lease_until.isoformat())
+        (tmp_path / "cutoff.tmp").write_text(lease_until.isoformat())
+        (tmp_path / "cutoff.tmp").replace(tmp_path / "cutoff")
         await wait_file("stop_lease_kept")
         during = await run_new(dsn)
         assert during == {"recovered": 0, "new_id": None}
@@ -1982,6 +1994,16 @@ asyncio.run(main())
             await asyncio.sleep(0.02)
         raise AssertionError(f"missing {name}")
 
+    async def wait_text(name: str) -> str:
+        for _ in range(600):
+            path = tmp_path / name
+            if path.exists():
+                text = path.read_text().strip()
+                if text:
+                    return text
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"missing {name}")
+
     async def run_new() -> dict:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -2005,8 +2027,7 @@ asyncio.run(main())
     db_parent = Database(dsn)
     store = SqlDelegate(db_parent)
     try:
-        await wait_file("task_id")
-        task_id = (tmp_path / "task_id").read_text()
+        task_id = await wait_text("task_id")
         await wait_file("old_started")
         for name in ("fail_renew", "fail_extend", "fail_stop"):
             (tmp_path / name).write_text("1")
@@ -2160,6 +2181,16 @@ asyncio.run(main())
             await asyncio.sleep(0.02)
         raise AssertionError(f"missing {name}")
 
+    async def wait_text(name: str) -> str:
+        for _ in range(600):
+            path = tmp_path / name
+            if path.exists():
+                text = path.read_text().strip()
+                if text:
+                    return text
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"missing {name}")
+
     old_proc = await asyncio.create_subprocess_exec(
         sys.executable,
         str(old_script),
@@ -2171,8 +2202,7 @@ asyncio.run(main())
     db_parent = Database(dsn)
     store = SqlDelegate(db_parent)
     try:
-        await wait_file("task_id")
-        task_id = (tmp_path / "task_id").read_text()
+        task_id = await wait_text("task_id")
         await wait_file("old_started")
         old_proc.kill()
         await asyncio.wait_for(old_proc.wait(), timeout=10)
