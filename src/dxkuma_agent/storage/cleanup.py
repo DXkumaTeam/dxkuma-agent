@@ -306,7 +306,7 @@ async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) 
             )
             removed += result.rowcount or 0
         # 及时回收上一批 SQLAlchemy 异步会话循环引用持有的键列表，保持峰值有界。
-        gc.collect(0)
+        gc.collect()
     return removed
 
 
