@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, cast
@@ -19,6 +20,7 @@ from dxkuma_agent.ops.audit import AuditSink
 from dxkuma_agent.runner.sdk_opts import BASE_EXTRA_ARGS
 from dxkuma_agent.runner.sdk_text import collect_text
 from dxkuma_agent.runner.workspace import ensure as ensure_workspace
+from dxkuma_agent.runner.workspace import ensure_delegate as ensure_delegate_workspace
 from dxkuma_agent.storage import delegate as delegate_store
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
@@ -27,6 +29,16 @@ Runner = Callable[[str, str], Awaitable[str]]
 
 DELEGATE_POLL_SECONDS = 0.05
 DELEGATE_CANCEL_WAIT_SECONDS = 5.0
+
+# 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
+# 工作目录与 Callback 元数据据此区分不同代次。
+_current_generation: ContextVar[str | None] = ContextVar(
+    "dxkuma_delegate_generation", default=None
+)
+
+
+def current_delegate_generation() -> str | None:
+    return _current_generation.get()
 
 
 class CancelStatus(StrEnum):
@@ -64,11 +76,15 @@ def sdk_runner(
     workspace_root: str | None = None,
 ) -> Runner:
     async def run(prompt: str, chat_id: str) -> str:
-        cwd = (
-            ensure_workspace(workspace_root, ChatKey.parse(chat_id))
-            if workspace_root
-            else None
-        )
+        generation = current_delegate_generation()
+        cwd = None
+        if workspace_root:
+            chat = ChatKey.parse(chat_id)
+            cwd = (
+                ensure_delegate_workspace(workspace_root, chat, generation)
+                if generation
+                else ensure_workspace(workspace_root, chat)
+            )
         options = ClaudeAgentOptions(
             cli_path=cc_bin,
             setting_sources=[],
@@ -230,6 +246,7 @@ class Delegator:
                             chat_id,
                             content=content,
                             max_pending=self._callback_max_pending,
+                            meta={"execution_generation": row["id"]},
                             session=session,
                         )
                         delivered += 1
@@ -536,6 +553,7 @@ class Delegator:
                             chat_id,
                             content=content,
                             max_pending=self._callback_max_pending,
+                            meta={"execution_generation": task_id},
                             session=session,
                         )
                     else:
@@ -606,8 +624,12 @@ class Delegator:
             async with self._sem:
                 if not await self._admit(task_id):
                     return
+                token = _current_generation.set(task_id)
                 try:
-                    result = await self._run(prompt, chat_id)
+                    try:
+                        result = await self._run(prompt, chat_id)
+                    finally:
+                        _current_generation.reset(token)
                 except Exception as exc:
                     await self._finalize(
                         chat_id,

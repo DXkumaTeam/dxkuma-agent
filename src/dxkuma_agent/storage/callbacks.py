@@ -35,15 +35,19 @@ class SqlCallbacks:
         content: str,
         source: str = "task_completion",
         fire_at: datetime | None = None,
+        meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
     ) -> str:
         callback_id = uuid.uuid4().hex
+        payload: dict[str, Any] = {"content": content}
+        if meta:
+            payload.update(meta)
         stmt = cb_t.insert().values(
             id=callback_id,
             chat_id=chat_id,
             kind=source,
-            payload={"content": content},
+            payload=payload,
             fire_at=fire_at or datetime.now(UTC),
         )
         if session is not None:
@@ -63,6 +67,7 @@ class SqlCallbacks:
         max_pending: int = 0,
         source: str = "task_completion",
         fire_at: datetime | None = None,
+        meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
     ) -> str:
@@ -81,6 +86,7 @@ class SqlCallbacks:
                 content=content,
                 source=source,
                 fire_at=fire_at,
+                meta=meta,
                 session=s,
                 guard=guard,
             )

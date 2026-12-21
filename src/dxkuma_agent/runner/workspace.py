@@ -24,6 +24,13 @@ def ensure(root: str | Path, chat: ChatKey) -> Path:
     return path
 
 
+def ensure_delegate(root: str | Path, chat: ChatKey, generation: str) -> Path:
+    """委托执行代次独立工作目录，防止失租后新旧执行器相对路径写入相撞。"""
+    path = ensure(root, chat) / "delegates" / generation
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def remove(root: str | Path, chat: ChatKey) -> None:
     shutil.rmtree(path_for(root, chat), ignore_errors=True)
 

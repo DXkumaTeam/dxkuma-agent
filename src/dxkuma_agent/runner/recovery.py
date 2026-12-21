@@ -67,6 +67,7 @@ async def recover_delegates(
                         row["chat_id"],
                         content=content,
                         max_pending=max_pending,
+                        meta={"execution_generation": row["id"]},
                         session=session,
                     )
         except Exception:
