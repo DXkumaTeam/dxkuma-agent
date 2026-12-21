@@ -1732,7 +1732,7 @@ class SdkRoundExecutor:
         options = ClaudeAgentOptions(
             cli_path=self._cfg.cc_bin,
             setting_sources=[],
-            system_prompt=build_system_prompt(self._persona, failure_note=note),
+            system_prompt=build_system_prompt(self._persona),
             tools=MAIN_TOOLS,
             allowed_tools=allowed,
             mcp_servers=cast("dict[str, Any]", servers),

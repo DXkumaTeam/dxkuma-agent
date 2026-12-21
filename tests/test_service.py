@@ -945,6 +945,38 @@ async def test_gate_applies_reflection_offset() -> None:
     assert verdict.value == "silent_level1"
 
 
+async def test_failure_note_rendered_in_round_preamble() -> None:
+    seen = []
+
+    class C(Committer):
+        async def execute(
+            self, round, events, tx, note=None, preamble="", energy=0.0, unlock=1.0
+        ) -> None:
+            seen.append((note, preamble))
+            await super().execute(round, events, tx, note, preamble, energy, unlock)
+
+    async def note_for(chat_id: str) -> str:
+        return "上回合异常中断，部分记忆可能缺失"
+
+    svc = RoundService(
+        C(),
+        InMemorySentLog(),
+        MemoryAudit(),
+        max_sends=4,
+        wall_seconds=5,
+        concurrency=2,
+        queue_limit=10,
+        debounce_seconds=0,
+        note_for=note_for,
+        config=RoundConfig(),
+    )
+    await svc.submit(event())
+    await svc._dispatcher.join()
+    assert seen
+    assert seen[0][0] == "上回合异常中断，部分记忆可能缺失"
+    assert "上回合异常：上回合异常中断，部分记忆可能缺失" in seen[0][1]
+
+
 async def test_callback_tick_injects_result_and_full_context() -> None:
     seen = []
 

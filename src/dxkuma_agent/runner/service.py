@@ -246,10 +246,18 @@ class RoundService:
         *,
         unlock: float,
         affect: AffectState,
+        note: str | None = None,
     ) -> tuple[str, _Injected]:
         memory = self._memory
         if memory is None:
-            return "", _Injected()
+            text = (
+                render_snapshot(
+                    SnapshotData(failure_note=note), self._cfg.snapshot_chars
+                )
+                if note
+                else ""
+            )
+            return text, _Injected()
         meta = _Injected()
         senders = list(dict.fromkeys(e.sender_id for e in batch.events))
         show_relations = unlock >= self._cfg.relations_unlock_threshold
@@ -265,6 +273,7 @@ class RoundService:
                 actor_id, ttl_seconds=self._cfg.typing_ttl
             )
         data = SnapshotData(
+            failure_note=note,
             affective=render_affective_state(affect),
             time_since=since or None,
             typing=typing,
@@ -371,6 +380,7 @@ class RoundService:
         unlock: float,
         affect: AffectState,
         intents: list | None = None,
+        note: str | None = None,
     ) -> str:
         """Drive Tick 的 isolated/light context：不背全量历史。"""
         memory = self._memory
@@ -379,6 +389,7 @@ class RoundService:
         if chat.scope is Scope.PRIVATE and self._status:
             typing = await self._status.active(actor, ttl_seconds=self._cfg.typing_ttl)
         data = SnapshotData(
+            failure_note=note,
             affective=render_affective_state(affect),
             period=day_period(now.hour),
             light=True,
@@ -1422,12 +1433,12 @@ class RoundService:
         note = await self._note_for(batch.chat_id) if self._note_for else None
         if light:
             preamble = await self._assemble_light(
-                chat, actor, unlock=unlock, affect=affect, intents=intents
+                chat, actor, unlock=unlock, affect=affect, intents=intents, note=note
             )
             injected = _Injected(intents=[str(i["id"]) for i in intents or []])
         else:
             preamble, injected = await self._assemble(
-                batch, chat, actor, unlock=unlock, affect=affect
+                batch, chat, actor, unlock=unlock, affect=affect, note=note
             )
         if decision_id is not None and self._decisions is not None:
             await self._decisions.merge_payload(

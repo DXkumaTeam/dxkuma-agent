@@ -128,6 +128,25 @@ async def test_main_round_has_builtin_tools(
     assert "Write" in options.allowed_tools
 
 
+async def test_system_prompt_stays_stable_with_failure_note(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(executor_sdk, "ClaudeSDKClient", FakeClient)
+    executor = _executor(db, None)
+    FakeClient.seen.clear()
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    for note in (None, "上回合异常中断，部分记忆可能缺失"):
+        r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+        tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit())
+        await executor.execute(r, [e], tx, note=note)
+    prompts = [options.system_prompt for options in FakeClient.seen]
+    assert len(prompts) == 2
+    assert prompts[0] == prompts[1]
+    assert "上回合异常" not in prompts[0]
+
+
 async def test_lookup_relation_needs_memory(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

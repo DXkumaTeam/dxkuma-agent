@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from dxkuma_agent.domain import ChatKey, InboundEvent, Scope
 from dxkuma_agent.memory.commit import Sensitivity
 from dxkuma_agent.memory.commit_parse import parse_payload
+from dxkuma_agent.memory.snapshot import SnapshotData, render_snapshot
 from dxkuma_agent.runner.context import (
     DEFAULT_PERSONA,
     build_system_prompt,
@@ -39,7 +40,7 @@ def test_persona_override(tmp_path) -> None:
 def test_system_prompt_note() -> None:
     prompt = build_system_prompt("p")
     assert prompt.startswith("【安全基线】") and prompt.endswith("p")
-    assert "上回合异常" in build_system_prompt("p", failure_note="崩溃")
+    assert "上回合异常" in render_snapshot(SnapshotData(failure_note="崩溃"))
 
 
 def test_render_batch_ordered_and_annotated() -> None:

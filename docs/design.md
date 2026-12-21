@@ -60,7 +60,7 @@ flowchart TD
 - **记录类型**：`event`（参与者/时间/描述/选择性原话引用/importance 1-10/敏感桶/情绪标签）、`fact`（画像键值/置信度/敏感桶）、`relation`（四轴/知情/证据）、`knowledge`（关键词/内容/per-chat）、`skill`、`affect`、`intent`、`callback`、`action`（工具名/参数蒸馏/结果摘要）、`sent`（助理原话/句柄）、`round`（触发/参与者/结果/决策引用）。
 - **无 message 表、无摘要块。** 引用是处理过的证据；`sent` 必须留原话，否则接不上自己。
 - **Commit**：模型在回合内调 `commit_memory`，负载含 importance、情绪、`resolved_subject`（回指解析，二元，`null` fail-closed，可带 0-1 自评置信度）、敏感分桶；可多次，以最后一次为准，必须覆盖本轮全部发送。校验失败回错误让它重试。
-- **注入**：人格系统提示固定不变；本轮快照按序渲染画像/关系/情感态/距上次交互/未结 intent/提醒 → 近期 event（recency×importance，含引用）→ 最近 10 条 `sent` → 召回命中 → 触发注入；上限 `DXKUMA_SNAPSHOT_MAX_CHARS`（默认 6000 字）。批次消息附在最后。
+- **注入**：人格系统提示固定不变（安全基线＋人格，不随回合变化）；本轮快照按序渲染画像/关系/情感态/距上次交互/未结 intent/提醒 → 近期 event（recency×importance，含引用）→ 最近 10 条 `sent` → 召回命中 → 触发注入；上回合异常注记随本轮快照前导注入，不拼进系统提示；上限 `DXKUMA_SNAPSHOT_MAX_CHARS`（默认 6000 字）。批次消息附在最后。
 - **召回**：四因子 `recency×importance×relevance×mood_congruence`；向量必备；`search_memory` 可绕过快照。
 - **敏感**：fail-closed 打标＋类目硬覆盖；敏感条目封 source_ctx＋用户私聊；关系边带 `knowing`。
 - **遗忘**：低 importance＋高 age 自然降权；`/forget` 清短期记录；长期走曲线。

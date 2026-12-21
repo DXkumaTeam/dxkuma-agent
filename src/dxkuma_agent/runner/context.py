@@ -17,11 +17,8 @@ def load_persona(path: Path | None = None) -> str:
     return (path or DEFAULT_PERSONA).read_text(encoding="utf-8")
 
 
-def build_system_prompt(persona: str, *, failure_note: str | None = None) -> str:
-    parts = [SECURITY_BASELINE, persona.strip()]
-    if failure_note:
-        parts.append(f"上回合异常：{failure_note}。本回合注意收尾并 commit。")
-    return "\n\n".join(parts)
+def build_system_prompt(persona: str) -> str:
+    return "\n\n".join([SECURITY_BASELINE, persona.strip()])
 
 
 def render_batch(events: list[InboundEvent]) -> str:
