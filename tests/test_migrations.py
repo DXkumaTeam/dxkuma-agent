@@ -912,6 +912,189 @@ async def test_backfill_current_forget_version_evidence_stays_readable(
     assert journal.forget_version == 2
 
 
+async def test_backfill_filters_current_version_and_replaces_stale_side_across_batches(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import metadata
+
+    def seed(conn) -> None:
+        metadata.create_all(conn)
+        conn.execute(cf_t.insert().values(chat_id="c1", version=2))
+        old_payload = {"events": [{"description": "旧正文"}]}
+        new_payload = {"events": [{"description": "新正文"}]}
+        old_senders = [["u1", "旧"]]
+        new_senders = [["u1", "新"]]
+        conn.execute(
+            audit_t.insert(),
+            [
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-cross",
+                        "round_id": "r1",
+                        "pending_outcome": "memory_failed",
+                        "payload": old_payload,
+                        "senders": old_senders,
+                        "profiles": [{"key": "k", "value": "old"}],
+                        "owner_token": "tok-old",
+                        "forget_version": 1,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-cross",
+                        "round_id": "r2",
+                        "pending_outcome": "silent",
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-mixed",
+                        "round_id": "round-new",
+                        "pending_outcome": "silent",
+                        "payload": new_payload,
+                        "senders": new_senders,
+                        "profiles": [{"key": "k", "value": "new"}],
+                        "owner_token": "tok-new",
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 3, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-mixed",
+                        "round_id": "bad-missing-version",
+                        "pending_outcome": "memory_failed",
+                        "payload": old_payload,
+                        "senders": old_senders,
+                        "profiles": [],
+                        "owner_token": "tok-bad",
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 4, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-mixed",
+                        "round_id": "bad-text-version",
+                        "pending_outcome": "memory_failed",
+                        "payload": old_payload,
+                        "senders": old_senders,
+                        "profiles": [],
+                        "owner_token": "tok-bad",
+                        "forget_version": "oops",
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-missing-only",
+                        "round_id": "round-lone",
+                        "pending_outcome": "silent",
+                        "payload": old_payload,
+                        "senders": old_senders,
+                        "profiles": [],
+                        "owner_token": "tok-lone",
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-bad-only",
+                        "round_id": "round-bad",
+                        "pending_outcome": "silent",
+                        "payload": old_payload,
+                        "senders": old_senders,
+                        "profiles": [],
+                        "owner_token": "tok-bad",
+                        "forget_version": None,
+                    },
+                },
+            ],
+        )
+
+    patterns: tuple[tuple[int, ...], ...] = ((1,), (1000,), (1, 1000), (1000, 1))
+    for index, batches in enumerate(patterns):
+        path = tmp_path / f"cross-batch-{index}.db"
+        sync_engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
+        with sync_engine.begin() as conn:
+            seed(conn)
+            for size in batches:
+                backfill_job_recovery(conn, batch_size=size)
+            raw_cross = (
+                conn.execute(
+                    sa.text(
+                        "SELECT journal_round_id, journal_pending_outcome, "
+                        "journal_payload, journal_senders, journal_profiles, "
+                        "journal_owner_token, journal_forget_version "
+                        "FROM job_recovery WHERE job_id = 'j-cross'"
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            missing_rows = conn.execute(
+                sa.text(
+                    "SELECT COUNT(*) FROM job_recovery "
+                    "WHERE job_id IN ('j-missing-only', 'j-bad-only')"
+                )
+            ).scalar_one()
+        sync_engine.dispose()
+
+        assert raw_cross["journal_round_id"] == "r2", batches
+        assert raw_cross["journal_pending_outcome"] == "silent", batches
+        assert raw_cross["journal_payload"] is None, batches
+        assert raw_cross["journal_senders"] is None, batches
+        assert raw_cross["journal_profiles"] is None, batches
+        assert raw_cross["journal_owner_token"] is None, batches
+        assert raw_cross["journal_forget_version"] == 2, batches
+        assert missing_rows == 0, batches
+
+        db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+        try:
+            outcomes = SqlJobOutcomes(db)
+            cross = await outcomes.journaled_pending("j-cross")
+            mixed = await outcomes.journaled_pending("j-mixed")
+        finally:
+            await db.dispose()
+        assert cross is not None, batches
+        assert cross.round_id == "r2", batches
+        assert cross.pending_outcome == "silent", batches
+        assert cross.payload is None, batches
+        assert cross.senders is None, batches
+        assert cross.profiles is None, batches
+        assert cross.forget_version == 2, batches
+        assert mixed is not None, batches
+        assert mixed.round_id == "round-new", batches
+        assert mixed.payload == {"events": [{"description": "新正文"}]}, batches
+        assert mixed.senders == [["u1", "新"]], batches
+        assert mixed.profiles == [{"key": "k", "value": "new"}], batches
+        assert mixed.forget_version == 2, batches
+
+
 def _load_migrations_env(monkeypatch):
     from alembic.config import Config
     from alembic.runtime.environment import EnvironmentContext

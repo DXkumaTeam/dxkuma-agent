@@ -156,18 +156,26 @@ def _current_forget_versions(conn: Connection, chat_ids: set[str]) -> dict[str, 
     return versions
 
 
-def _effective_forget_version(fields: dict[str, Any], current_version: int) -> int:
-    version = fields.get("forget_version")
+def _parsed_forget_version(payload: dict[str, Any]) -> int | None:
+    version = payload.get("forget_version")
     if isinstance(version, bool):
-        return current_version
+        return None
     if isinstance(version, int):
         return version
     if isinstance(version, str):
         try:
             return int(version)
         except ValueError:
-            return current_version
-    return current_version
+            return None
+    return None
+
+
+def _version_rank(fields: dict[str, Any], current_version: int) -> tuple[int, int]:
+    parsed = _parsed_forget_version(fields)
+    if parsed is None:
+        # 缺/坏版本低于任何显式版本，仍保留旧数据之间按当前版本比较的顺序。
+        return (0, current_version)
+    return (1, parsed)
 
 
 def _record_order(
@@ -176,9 +184,9 @@ def _record_order(
     fields: dict[str, Any],
     *,
     current_version: int,
-) -> tuple[int, int, float, str]:
+) -> tuple[tuple[int, int], int, float, str]:
     complete = _is_complete(spec, fields)
-    version = _effective_forget_version(fields, current_version)
+    version = _version_rank(fields, current_version)
     return (version, 1 if complete else 0, _ts_key(ts), _canonical(fields))
 
 
@@ -223,6 +231,10 @@ def _merge_incoming(
     entry["created_at"] = _earlier(entry["created_at"], ts)
     entry["updated_at"] = _later(entry["updated_at"], ts)
     fields = _field_view(spec, payload)
+    if "forget_version" in fields:
+        parsed_version = _parsed_forget_version(fields)
+        if parsed_version is not None:
+            fields["forget_version"] = parsed_version
     record = {
         "at": ts,
         "fields": fields,
@@ -280,8 +292,11 @@ def _apply_side(
         return
     if incoming_order > existing_order:
         incoming_complete = _is_complete(spec, incoming_fields)
+        # 版本变化时必须整侧替换：新版本若显式缺失旧字段，也不能把旧版正文
+        # 保留下来并随新版本一起被读取为当前证据。
+        replace_side = incoming_complete or incoming_order[0] != existing_order[0]
         for source, column in spec.fields.items():
-            if incoming_complete:
+            if replace_side:
                 value = incoming_fields.get(source)
             elif source in incoming_fields:
                 value = incoming_fields[source]
@@ -295,9 +310,9 @@ def _apply_side(
                 changes[spec.at_column] = incoming_side["at"]
                 current[spec.at_column] = incoming_side["at"]
         return
-    if not complete and _effective_forget_version(
+    if not complete and _version_rank(
         _existing_fields, current_version
-    ) == _effective_forget_version(incoming_fields, current_version):
+    ) == _version_rank(incoming_fields, current_version):
         # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次，
         # 也不把旧遗忘版本的字段拼进当前版本行。
         for source, column in spec.fields.items():
@@ -437,6 +452,16 @@ def backfill_job_recovery(
             if not isinstance(job_id, str) or not job_id:
                 continue
             ts = _as_datetime(raw_ts)
+            summary = _summary(kind, job_id, payload)
+            if payload != summary:
+                audit_updates.append(
+                    {"target_audit_id": row_id, "target_audit_payload": summary}
+                )
+            current_version = current_versions.get(chat_id, 0)
+            if has_chat_forget and _parsed_forget_version(payload) != current_version:
+                # 有当前会话版本表时先严格筛出等于当前版本的记录，再参与排序；
+                # 缺版本或无法解析版本的旧审计不进入候选。
+                continue
             _merge_incoming(
                 entries,
                 job_id,
@@ -444,13 +469,8 @@ def backfill_job_recovery(
                 kind=kind,
                 ts=ts,
                 payload=payload,
-                current_version=current_versions.get(chat_id, 0),
+                current_version=current_version,
             )
-            summary = _summary(kind, job_id, payload)
-            if payload != summary:
-                audit_updates.append(
-                    {"target_audit_id": row_id, "target_audit_payload": summary}
-                )
         if not entries:
             if audit_updates:
                 conn.execute(update_audit, audit_updates)

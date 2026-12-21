@@ -308,6 +308,148 @@ async def test_postgres_backfill_prefers_current_forget_version_evidence() -> No
             await admin.close()
 
 
+async def test_postgres_backfill_cross_batch_current_version_filtering() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r13_backfill_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        alembic("upgrade", "0038", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 2)"
+            )
+            await conn.execute(
+                """
+                INSERT INTO audit (kind, chat_id, ts, payload)
+                VALUES
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-cross", "round_id": "r1", '
+                     '"pending_outcome": "memory_failed", '
+                     '"payload": {"events": [{"description": "旧正文"}]}, '
+                     '"senders": [["u1", "旧"]], '
+                     '"profiles": [{"key": "k", "value": "old"}], '
+                     '"owner_token": "tok-old", "forget_version": 1}'::jsonb)
+                """
+            )
+            await conn.execute(
+                """
+                INSERT INTO audit (kind, chat_id, ts, payload)
+                SELECT 'job_execution_started', 'c1',
+                       '2026-01-01T00:00:00+00:00'::timestamptz,
+                       jsonb_build_object(
+                           'job_id', 'filler-' || g,
+                           'round_id', 'rf',
+                           'forget_version', 2)
+                FROM generate_series(1, 1000) AS g
+                """
+            )
+            await conn.execute(
+                """
+                INSERT INTO audit (kind, chat_id, ts, payload)
+                VALUES
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-02T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-cross", "round_id": "r2", '
+                     '"pending_outcome": "silent", "forget_version": 2}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-mixed", "round_id": "round-new", '
+                     '"pending_outcome": "silent", '
+                     '"payload": {"events": [{"description": "新正文"}]}, '
+                     '"senders": [["u1", "新"]], '
+                     '"profiles": [{"key": "k", "value": "new"}], '
+                     '"owner_token": "tok-new", "forget_version": 2}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-03T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-mixed", "round_id": "bad-missing", '
+                     '"pending_outcome": "memory_failed", '
+                     '"payload": {"events": [{"description": "旧正文"}]}, '
+                     '"senders": [["u1", "旧"]], "profiles": [], '
+                     '"owner_token": "tok-bad"}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-04T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-mixed", "round_id": "bad-text", '
+                     '"pending_outcome": "memory_failed", '
+                     '"payload": {"events": [{"description": "旧正文"}]}, '
+                     '"senders": [["u1", "旧"]], "profiles": [], '
+                     '"owner_token": "tok-bad", "forget_version": "oops"}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-missing-only", "round_id": "round-lone", '
+                     '"pending_outcome": "silent", '
+                     '"payload": {"events": []}, "senders": [], '
+                     '"profiles": []}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-bad-only", "round_id": "round-bad", '
+                     '"pending_outcome": "silent", '
+                     '"payload": {"events": []}, "senders": [], "profiles": [], '
+                     '"forget_version": null}'::jsonb)
+                """
+            )
+        finally:
+            await conn.close()
+        alembic("upgrade", "0039", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            cross = await conn.fetchrow(
+                "SELECT journal_round_id, journal_pending_outcome, "
+                "journal_payload, journal_senders, journal_profiles, "
+                "journal_owner_token, journal_forget_version "
+                "FROM job_recovery WHERE job_id = 'j-cross'"
+            )
+            mixed = await conn.fetchrow(
+                "SELECT journal_round_id, journal_payload, journal_senders, "
+                "journal_profiles, journal_owner_token, journal_forget_version "
+                "FROM job_recovery WHERE job_id = 'j-mixed'"
+            )
+            missing_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM job_recovery "
+                "WHERE job_id IN ('j-missing-only', 'j-bad-only')"
+            )
+        finally:
+            await conn.close()
+        assert cross is not None
+        assert cross["journal_round_id"] == "r2"
+        assert cross["journal_pending_outcome"] == "silent"
+        assert cross["journal_payload"] is None
+        assert cross["journal_senders"] is None
+        assert cross["journal_profiles"] is None
+        assert cross["journal_owner_token"] is None
+        assert cross["journal_forget_version"] == 2
+        assert mixed is not None
+        assert mixed["journal_round_id"] == "round-new"
+        mixed_payload = mixed["journal_payload"]
+        mixed_senders = mixed["journal_senders"]
+        mixed_profiles = mixed["journal_profiles"]
+        if isinstance(mixed_payload, str):
+            mixed_payload = json.loads(mixed_payload)
+        if isinstance(mixed_senders, str):
+            mixed_senders = json.loads(mixed_senders)
+        if isinstance(mixed_profiles, str):
+            mixed_profiles = json.loads(mixed_profiles)
+        assert mixed_payload == {"events": [{"description": "新正文"}]}
+        assert mixed_senders == [["u1", "新"]]
+        assert mixed_profiles == [{"key": "k", "value": "new"}]
+        assert mixed["journal_owner_token"] == "tok-new"
+        assert mixed["journal_forget_version"] == 2
+        assert missing_count == 0
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
 async def test_qdrant_collections() -> None:
     suffix = uuid.uuid4().hex[:8]
     episodic = f"test_epi_{suffix}"
