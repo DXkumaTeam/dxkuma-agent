@@ -647,7 +647,11 @@ async def test_renew_failure_without_cancel_request_blocks_overlap_until_stopped
         first_task = first._tasks["c"]
         await started_a.wait()
         await cleanup_entered.wait()
-        row = await store_b.by_id(task_a)
+        for _ in range(200):
+            row = await store_b.by_id(task_a)
+            if row is not None and row["cancel_requested"]:
+                break
+            await asyncio.sleep(0.01)
         await asyncio.sleep(0.6)
         second_id = await second.start("c", "b")
         overlapped = active > 1
