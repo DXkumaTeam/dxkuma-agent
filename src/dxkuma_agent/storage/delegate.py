@@ -247,7 +247,8 @@ class SqlDelegate:
     async def complete_pending_callback(
         self, task_id: str, *, session: AsyncSession | None = None
     ) -> bool:
-        target = func.coalesce(t.c.pending_state, "done")
+        # 历史行没有原始终态：回投成功不把未知执行结果当作 done。
+        target = func.coalesce(t.c.pending_state, "uncertain")
         stmt = (
             update(t)
             .where(t.c.id == task_id)

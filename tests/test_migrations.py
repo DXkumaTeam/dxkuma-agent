@@ -129,3 +129,30 @@ def test_0035_resolves_duplicates_and_clears_old_claim_before_index() -> None:
         else:
             raise AssertionError("active duplicate was accepted")
         conn.rollback()
+
+
+def test_0038_marks_legacy_pending_callback_state_unknown() -> None:
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE delegate_task ("
+            "id VARCHAR(32) PRIMARY KEY, state VARCHAR(16) NOT NULL, "
+            "pending_state VARCHAR(16))"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO delegate_task (id, state, pending_state) VALUES "
+            "('legacy', 'callback_pending', NULL), "
+            "('known', 'callback_pending', 'failed'), "
+            "('done', 'done', NULL)"
+        )
+        migration = _load("0038_delegate_legacy_pending_state")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+        rows = dict(
+            conn.execute(sa.text("SELECT id, pending_state FROM delegate_task")).all()
+        )
+        assert rows == {
+            "legacy": "uncertain",
+            "known": "failed",
+            "done": None,
+        }

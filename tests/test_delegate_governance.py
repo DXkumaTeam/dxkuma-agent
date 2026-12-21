@@ -880,3 +880,35 @@ async def test_late_stopping_runner_keeps_lease_and_blocks_overlap(
         if first._tasks:
             await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
         await db.dispose()
+
+
+async def test_historical_pending_callback_without_state_recovers_uncertain(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.tables import delegate_task as t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    async with db.session() as s:
+        await s.execute(
+            t.insert().values(
+                id="hist",
+                chat_id="c",
+                prompt="p",
+                state="callback_pending",
+                pending_state=None,
+                preemptible=False,
+                cancel_requested=False,
+                result="失败通知",
+            )
+        )
+    recovered = await recover_delegates(db, MemoryAudit())
+    row = await store.by_id("hist")
+    due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+    await db.dispose()
+    assert recovered == 1
+    assert row is not None and row["state"] == "uncertain"
+    assert [r["payload"]["content"] for r in due] == ["失败通知"]

@@ -171,7 +171,7 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
         assert row is not None
         assert row["state"] == "callback_pending"
         assert row["result"] == "失败通知"
-        assert row["pending_state"] is None
+        assert row["pending_state"] == "uncertain"
     finally:
         admin = await asyncpg.connect(admin_url)
         try:
