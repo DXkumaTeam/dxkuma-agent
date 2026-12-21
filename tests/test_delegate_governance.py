@@ -1310,3 +1310,57 @@ async def test_stop_request_failure_keeps_stopping_lease_for_other_process(
         if second._tasks:
             await asyncio.gather(*list(second._tasks.values()), return_exceptions=True)
         await db.dispose()
+
+
+async def test_stop_request_failure_swallowed_cancel_does_not_complete_callback(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.3)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+
+    class FailingRenewAndStop(SqlDelegate):
+        async def renew(self, *args, **kwargs) -> bool:
+            raise RuntimeError("renew down")
+
+        async def request_cancel(self, *args, **kwargs) -> bool:
+            raise RuntimeError("stop write down")
+
+    started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancel_seen.set()
+            return "partial"
+        return "unexpected"
+
+    calls = SqlCallbacks(db)
+    audit = MemoryAudit()
+    delegator = Delegator(FailingRenewAndStop(db), calls, run, audit=audit)
+    try:
+        task_id = await delegator.start("c", "a")
+        assert task_id is not None
+        await started.wait()
+        await asyncio.wait_for(cancel_seen.wait(), timeout=5)
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        row = await delegator._db.by_id(task_id)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None
+    assert row["state"] == "cancelled"
+    assert row["result"] is None
+    assert due == []
+    assert any(row_["kind"] == "delegate_stop_request_failed" for row_ in audit.rows)

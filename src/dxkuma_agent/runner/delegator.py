@@ -450,15 +450,17 @@ class Delegator:
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
         lost = asyncio.Event()
         finalizing = asyncio.Event()
+        stop_decided = asyncio.Event()
         heartbeat = asyncio.create_task(self._keep_lease(task_id, lost, finalizing))
         inner = asyncio.create_task(
-            self._work_inner(chat_id, task_id, prompt, finalizing)
+            self._work_inner(chat_id, task_id, prompt, finalizing, stop_decided)
         )
         lost_wait = asyncio.create_task(lost.wait())
         try:
             await asyncio.wait({inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
             if lost.is_set():
                 if not inner.done():
+                    stop_decided.set()
                     await self._request_stop(task_id)
                     inner.cancel()
                 with suppress(BaseException):
@@ -470,6 +472,7 @@ class Delegator:
             with suppress(asyncio.CancelledError):
                 await lost_wait
             if not inner.done():
+                stop_decided.set()
                 await self._request_stop(task_id)
                 inner.cancel()
                 with suppress(BaseException):
@@ -506,43 +509,38 @@ class Delegator:
         result: str | None,
         content: str,
         finalizing: asyncio.Event,
+        force_cancel: bool = False,
     ) -> None:
         finalizing.set()
         async with self._lock(chat_id):
             try:
                 async with self._db.transaction() as session:
-                    changed = await self._db.finish(
-                        task_id,
-                        state=state,
-                        result=result,
-                        owner_id=self._instance_id,
-                        require_lease=True,
-                        require_no_cancel=True,
-                        session=session,
-                    )
+                    changed = False
+                    if not force_cancel:
+                        changed = await self._db.finish(
+                            task_id,
+                            state=state,
+                            result=result,
+                            owner_id=self._instance_id,
+                            require_lease=True,
+                            require_no_cancel=True,
+                            session=session,
+                        )
                     if changed:
                         await self._callbacks.add(
                             chat_id, content=content, session=session
                         )
                     else:
-                        cancelled = await self._db.finish(
+                        # 取消请求落库失败、本地已决定停止或租约已失时，
+                        # 仍由本执行者确认取消，不写 Callback；由 owner_id +
+                        # running 守卫持有权/终态。
+                        await self._db.finish(
                             task_id,
                             state="cancelled",
                             result=None,
                             owner_id=self._instance_id,
-                            require_cancel=True,
                             session=session,
                         )
-                        if not cancelled:
-                            # 取消请求落库失败且租约已失时，仍由本执行者确认取消，
-                            # 不写 Callback；持有权/终态由 owner_id + running 守卫。
-                            await self._db.finish(
-                                task_id,
-                                state="cancelled",
-                                result=None,
-                                owner_id=self._instance_id,
-                                session=session,
-                            )
             except Exception:
                 if self._audit is not None:
                     with suppress(Exception):
@@ -552,22 +550,16 @@ class Delegator:
                             task_id=task_id,
                         )
                 try:
-                    compensated = await self._db.finish(
-                        task_id,
-                        state="callback_pending",
-                        result=content,
-                        owner_id=self._instance_id,
-                        require_lease=True,
-                        require_no_cancel=True,
-                        pending_state=state,
-                    )
-                    if not compensated:
+                    compensated = False
+                    if not force_cancel:
                         compensated = await self._db.finish(
                             task_id,
-                            state="cancelled",
-                            result=None,
+                            state="callback_pending",
+                            result=content,
                             owner_id=self._instance_id,
-                            require_cancel=True,
+                            require_lease=True,
+                            require_no_cancel=True,
+                            pending_state=state,
                         )
                     if not compensated:
                         compensated = await self._db.finish(
@@ -598,6 +590,7 @@ class Delegator:
         task_id: str,
         prompt: str,
         finalizing: asyncio.Event,
+        stop_decided: asyncio.Event,
     ) -> None:
         try:
             if not await self._admit(task_id):
@@ -615,6 +608,18 @@ class Delegator:
                         result=None,
                         content=f"（深挖失败：{type(exc).__name__}）",
                         finalizing=finalizing,
+                        force_cancel=stop_decided.is_set(),
+                    )
+                    return
+                if stop_decided.is_set():
+                    await self._finalize(
+                        chat_id,
+                        task_id,
+                        state="cancelled",
+                        result=None,
+                        content="",
+                        finalizing=finalizing,
+                        force_cancel=True,
                     )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
