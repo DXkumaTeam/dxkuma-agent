@@ -10,6 +10,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
+from dxkuma_agent.storage.tables import audit as audit_t
 from dxkuma_agent.storage.tables import job_recovery as jr_t
 
 _STARTED = "job_execution_started"
@@ -52,6 +53,21 @@ def _decode_json(value: Any) -> Any:
 def _chunks(items: list[str], size: int = 400) -> Iterable[list[str]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def _summary(kind: str, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if kind == _STARTED:
+        return {
+            "job_id": job_id,
+            "round_id": payload.get("round_id"),
+            "forget_version": payload.get("forget_version"),
+        }
+    return {
+        "job_id": job_id,
+        "round_id": payload.get("round_id"),
+        "pending_outcome": payload.get("pending_outcome"),
+        "forget_version": payload.get("forget_version"),
+    }
 
 
 def _merge_incoming(
@@ -205,6 +221,11 @@ def backfill_job_recovery(
 ) -> int:
     inserted = 0
     last_id: Any = None
+    update_audit = (
+        audit_t.update()
+        .where(audit_t.c.id == sa.bindparam("target_audit_id"))
+        .values(payload=sa.bindparam("target_audit_payload"))
+    )
     while True:
         params: dict[str, Any] = {"limit": batch_size}
         sql = (
@@ -220,7 +241,8 @@ def backfill_job_recovery(
             break
         last_id = rows[-1][0]
         entries: dict[str, dict[str, Any]] = {}
-        for _row_id, kind, chat_id, raw_ts, raw_payload in rows:
+        audit_updates: list[dict[str, Any]] = []
+        for row_id, kind, chat_id, raw_ts, raw_payload in rows:
             payload = _decode_json(raw_payload)
             if not isinstance(payload, dict):
                 continue
@@ -236,7 +258,14 @@ def backfill_job_recovery(
                 ts=ts,
                 payload=payload,
             )
+            summary = _summary(kind, job_id, payload)
+            if payload != summary:
+                audit_updates.append(
+                    {"target_audit_id": row_id, "target_audit_payload": summary}
+                )
         if not entries:
+            if audit_updates:
+                conn.execute(update_audit, audit_updates)
             continue
         existing: dict[str, dict[str, Any]] = {}
         for chunk in _chunks(list(entries)):
@@ -255,4 +284,6 @@ def backfill_job_recovery(
                 conn.execute(
                     jr_t.update().where(jr_t.c.job_id == job_id).values(**changes)
                 )
+        if audit_updates:
+            conn.execute(update_audit, audit_updates)
     return inserted

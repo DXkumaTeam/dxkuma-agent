@@ -410,3 +410,114 @@ async def test_sqlite_upgrade_fills_missing_job_recovery_without_duplicates(
     assert missing is not None and missing.payload == {
         "events": [{"description": "缺失记录"}]
     }
+
+
+async def test_sqlite_upgrade_summarizes_legacy_recovery_audit_before_cleanup(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import text
+
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    class Vecs:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    path = tmp_path / "legacy-recovery-cleanup.db"
+    old_ts = (datetime.now(UTC) - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind VARCHAR(64) NOT NULL,
+            chat_id VARCHAR(128),
+            ts DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            payload JSON NOT NULL
+        );
+        """
+    )
+    for kind, body in (
+        (
+            "job_execution_started",
+            {
+                "job_id": "active",
+                "round_id": "r-start",
+                "owner_token": "old-token",
+                "forget_version": 0,
+            },
+        ),
+        (
+            "job_pending_recovery",
+            {
+                "job_id": "active",
+                "round_id": "r-journal",
+                "pending_outcome": "silent",
+                "payload": {"events": [{"description": "不丢失"}]},
+                "senders": [["u1", "甲"]],
+                "profiles": [{"key": "k", "value": "v"}],
+                "owner_token": "old-token",
+                "forget_version": 0,
+            },
+        ),
+    ):
+        conn.execute(
+            "INSERT INTO audit (kind, chat_id, ts, payload) VALUES (?, ?, ?, ?)",
+            (
+                kind,
+                "chat-old",
+                old_ts,
+                json.dumps(body, ensure_ascii=False),
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+        now = datetime.now(UTC)
+        async with db.session() as s:
+            await s.execute(
+                job_t.insert().values(
+                    id="active",
+                    kind="linger",
+                    chat_id="chat-old",
+                    fire_at=now + timedelta(hours=1),
+                    payload={},
+                    state="pending",
+                )
+            )
+        await cleanup(db, Vecs(), days=30)
+        async with db.session() as s:
+            traces = [
+                (kind, json.loads(body) if isinstance(body, str) else body)
+                for kind, body in (
+                    await s.execute(text("SELECT kind, payload FROM audit ORDER BY id"))
+                ).all()
+            ]
+            token = (
+                await s.execute(
+                    text(
+                        "SELECT journal_owner_token FROM job_recovery "
+                        "WHERE job_id = 'active'"
+                    )
+                )
+            ).scalar_one()
+        journal = await SqlJobOutcomes(db).journaled_pending("active")
+    finally:
+        await db.dispose()
+    assert len(traces) == 2
+    for _kind, body in traces:
+        assert "old-token" not in body
+        assert "payload" not in body
+        assert "senders" not in body
+        assert "profiles" not in body
+        assert body["job_id"] == "active"
+    assert token == "old-token"
+    assert journal is not None
+    assert journal.payload == {"events": [{"description": "不丢失"}]}

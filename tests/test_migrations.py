@@ -231,6 +231,26 @@ def test_0039_backfills_job_recovery_from_old_audit() -> None:
         assert json.loads(row["journal_profiles"]) == journal["profiles"]
         assert row["journal_owner_token"] == "tok-2"
         assert row["journal_forget_version"] == 2
+        traces = [
+            (kind, json.loads(body))
+            for kind, body in conn.execute(
+                sa.text("SELECT kind, payload FROM audit ORDER BY id")
+            ).all()
+        ]
+        assert traces[0][0] == "job_execution_started"
+        assert traces[1][0] == "job_pending_recovery"
+        assert set(traces[0][1]) == {"job_id", "round_id", "forget_version"}
+        assert set(traces[1][1]) == {
+            "job_id",
+            "round_id",
+            "pending_outcome",
+            "forget_version",
+        }
+        for _kind, body in traces:
+            assert "owner_token" not in body
+            assert "payload" not in body
+            assert "senders" not in body
+            assert "profiles" not in body
         with Operations.context(MigrationContext.configure(conn)):
             migration.downgrade()
         assert "job_recovery" not in sa.inspect(conn).get_table_names()
