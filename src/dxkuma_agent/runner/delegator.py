@@ -692,30 +692,77 @@ class Delegator:
                                 task_id=task_id,
                             )
 
-    async def _charge_tokens(self, chat_id: str, task_id: str, source: Any) -> None:
-        if self._cost is None:
+    async def _report_cost_failure(
+        self,
+        chat_id: str,
+        task_id: str,
+        *,
+        tokens: int,
+        cache_read: int,
+        cache_creation: int,
+        exc: BaseException,
+    ) -> None:
+        if self._audit is None:
             return
+        with suppress(Exception):
+            await self._audit.write(
+                "delegate_cost_failed",
+                chat_id=chat_id,
+                task_id=task_id,
+                tokens=tokens,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+            )
+
+    async def _charge_tokens(self, chat_id: str, task_id: str, source: Any) -> bool:
+        if self._cost is None:
+            return True
         tokens = int(getattr(source, "tokens", 0) or 0)
         if tokens <= 0:
-            return
+            return True
+        cache_read = int(getattr(source, "cache_read", 0) or 0)
+        cache_creation = int(getattr(source, "cache_creation", 0) or 0)
         operation = asyncio.create_task(
             self._cost.add(
                 "delegate",
                 amount=0.0,
                 tokens=tokens,
-                cache_read=int(getattr(source, "cache_read", 0) or 0),
-                cache_creation=int(getattr(source, "cache_creation", 0) or 0),
+                cache_read=cache_read,
+                cache_creation=cache_creation,
                 chat_id=chat_id,
                 task_id=task_id,
             )
         )
         try:
             await asyncio.shield(operation)
+            return True
         except asyncio.CancelledError:
             # 取消到达时也要等已产生的 token 记账落库再继续传播取消。
-            with suppress(Exception):
+            try:
                 await operation
+            except Exception as exc:
+                await self._report_cost_failure(
+                    chat_id,
+                    task_id,
+                    tokens=tokens,
+                    cache_read=cache_read,
+                    cache_creation=cache_creation,
+                    exc=exc,
+                )
+            except asyncio.CancelledError:
+                pass
             raise
+        except Exception as exc:
+            await self._report_cost_failure(
+                chat_id,
+                task_id,
+                tokens=tokens,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                exc=exc,
+            )
+            return False
 
     async def _work_inner(
         self,

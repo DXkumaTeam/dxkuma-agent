@@ -401,6 +401,7 @@ async def _on_cost(bot: Bot, event: Event) -> None:
             month=await er._cost.summary(days=30),
             tokens=await er._cost.token_summary(),
             cache=await er._cost.cache_summary(),
+            delegate_generations=await er._cost.delegate_generations(),
         )
     )
 

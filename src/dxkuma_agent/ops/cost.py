@@ -21,6 +21,7 @@ def render(
     month: dict[str, float] | None = None,
     tokens: dict[str, int] | None = None,
     cache: tuple[int, int, int] | None = None,
+    delegate_generations: list[dict[str, object]] | None = None,
 ) -> str:
     tokens = tokens or {}
     lines = ["今日各池用量（次 / tokens）："]
@@ -43,4 +44,13 @@ def render(
         lines.append("近 30 天各池用量（次）：")
         for pool in POOLS:
             lines.append(f"- {LABELS[pool]}：{int(month.get(pool, 0))}")
+    if delegate_generations:
+        lines.append("今日委托执行代次用量：")
+        for row in delegate_generations:
+            lines.append(
+                f"- {row['task_id']}：{float(row.get('amount', 0) or 0):g} 次 / "
+                f"{int(row.get('tokens', 0) or 0)} tokens / "
+                f"缓存读 {int(row.get('cache_read', 0) or 0)} / "
+                f"写 {int(row.get('cache_creation', 0) or 0)}"
+            )
     return "\n".join(lines)

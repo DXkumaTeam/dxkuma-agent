@@ -2466,6 +2466,51 @@ async def test_delegate_stop_after_result_records_tokens_with_task_id(
     assert usage[0]["tokens"] == 23
 
 
+async def test_delegate_cost_write_failure_is_audited(tmp_path) -> None:
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-fail.db'}")
+    await db.create_all()
+
+    class FailingTokenCost(SqlCost):
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens"):
+                raise RuntimeError("cost db down")
+            await super().add(pool, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42, cache_read=5, cache_creation=3)
+
+    audit = MemoryAudit()
+    cost = FailingTokenCost(db)
+    delegator = Delegator(
+        SqlDelegate(db), SqlCallbacks(db), run, cost=cost, audit=audit
+    )
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        row = await SqlDelegate(db).by_id(task_id)
+        used = await cost.used_tokens("delegate")
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None and row["state"] == "done"
+    assert used == 0
+    failures = [item for item in audit.rows if item["kind"] == "delegate_cost_failed"]
+    assert len(failures) == 1
+    assert failures[0]["task_id"] == task_id
+    assert failures[0]["chat_id"] == "c"
+    assert failures[0]["tokens"] == 42
+    assert failures[0]["cache_read"] == 5
+    assert failures[0]["cache_creation"] == 3
+    assert "cost db down" in failures[0]["reason"]
+
+
 async def test_delegate_done_cost_records_task_id(tmp_path) -> None:
     from sqlalchemy import select
 

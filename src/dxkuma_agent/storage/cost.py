@@ -104,5 +104,40 @@ class SqlCost:
             ).one()
         return int(row[0]), int(row[1]), int(row[2])
 
+    async def delegate_generations(
+        self, *, days: float = 1.0, limit: int = 20
+    ) -> list[dict[str, object]]:
+        """近窗口按执行代次聚合的委托用量，供 /cost 展示代次维度。"""
+        since = datetime.now(UTC) - timedelta(days=days)
+        async with self._db.session() as s:
+            rows = (
+                await s.execute(
+                    select(
+                        cost_t.c.task_id,
+                        func.coalesce(func.sum(cost_t.c.amount), 0.0),
+                        func.coalesce(func.sum(cost_t.c.tokens), 0),
+                        func.coalesce(func.sum(cost_t.c.cache_read_tokens), 0),
+                        func.coalesce(func.sum(cost_t.c.cache_creation_tokens), 0),
+                        func.max(cost_t.c.created_at).label("last_at"),
+                    )
+                    .where(cost_t.c.pool == "delegate")
+                    .where(cost_t.c.task_id.is_not(None))
+                    .where(cost_t.c.created_at >= since)
+                    .group_by(cost_t.c.task_id)
+                    .order_by(func.max(cost_t.c.created_at).desc())
+                    .limit(max(1, limit))
+                )
+            ).all()
+        return [
+            {
+                "task_id": row[0],
+                "amount": float(row[1]),
+                "tokens": int(row[2]),
+                "cache_read": int(row[3]),
+                "cache_creation": int(row[4]),
+            }
+            for row in rows
+        ]
+
     async def over(self, pool: str, cap: int) -> bool:
         return cap > 0 and await self.weighted(pool) >= cap
