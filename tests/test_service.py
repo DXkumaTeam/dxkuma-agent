@@ -5516,3 +5516,48 @@ async def test_cached_completion_checks_forget_version_in_write_transaction(
     assert loaded is None
     assert completion is None
     assert not cached
+
+
+async def test_linger_legacy_uncertain_send_reaches_terminal_state() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    sch = SqlSchedule(db)
+    job_id = await sch.schedule_linger(
+        chat_id,
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    sent_log = SqlSentLog(db)
+    await sent_log.reserve(
+        idempotency_key(chat_id, job_id, 0),
+        round_id="old-round",
+        chat_id=chat_id,
+        content="结果",
+    )
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log, schedule=sch)
+    try:
+        jobs = await sch.due(now)
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "done"

@@ -1116,7 +1116,7 @@ class RoundService:
                         job_id=job_id,
                         send_state=state,
                     )
-                    if state == "sent":
+                    if state in {"sent", "uncertain"}:
                         await schedule.finish(job_id, token=token)
                     elif state == "missing":
                         await schedule.finish(job_id, state="pending", token=token)
