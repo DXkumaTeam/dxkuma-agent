@@ -1629,9 +1629,9 @@ async def test_reminder_cannot_displace_pending_delegate_completion(
                 )
             ).all()
         assert rejected_full is None
-        assert sorted(c4_rows) == [
+        assert sorted(c4_rows) == sorted(
             (callback_id, "pending") for callback_id in completions
-        ]
+        )
     finally:
         if delegator._tasks:
             await asyncio.gather(
