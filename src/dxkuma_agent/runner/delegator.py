@@ -533,14 +533,19 @@ class Delegator:
         content: str,
         finalizing: asyncio.Event,
         force_cancel: bool = False,
+        stop_decided: asyncio.Event | None = None,
     ) -> None:
         finalizing.set()
+        cancel_now = force_cancel
         async with self._lock(chat_id):
             try:
                 async with self._db.transaction() as session:
                     await self._db.lock_chat_forget(chat_id, session=session)
+                    cancel_now = cancel_now or (
+                        stop_decided is not None and stop_decided.is_set()
+                    )
                     changed = False
-                    if not force_cancel:
+                    if not cancel_now:
                         changed = await self._db.finish(
                             task_id,
                             state=state,
@@ -570,6 +575,9 @@ class Delegator:
                             session=session,
                         )
             except Exception:
+                cancel_now = cancel_now or (
+                    stop_decided is not None and stop_decided.is_set()
+                )
                 if self._audit is not None:
                     with suppress(Exception):
                         await self._audit.write(
@@ -579,7 +587,7 @@ class Delegator:
                         )
                 try:
                     compensated = False
-                    if not force_cancel:
+                    if not cancel_now:
                         compensated = await self._db.finish(
                             task_id,
                             state="callback_pending",
@@ -641,6 +649,7 @@ class Delegator:
                         content=f"（深挖失败：{type(exc).__name__}）",
                         finalizing=finalizing,
                         force_cancel=stop_decided.is_set(),
+                        stop_decided=stop_decided,
                     )
                     return
                 if stop_decided.is_set():
@@ -652,6 +661,7 @@ class Delegator:
                         content="",
                         finalizing=finalizing,
                         force_cancel=True,
+                        stop_decided=stop_decided,
                     )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
@@ -669,6 +679,7 @@ class Delegator:
                     result=text,
                     content=text,
                     finalizing=finalizing,
+                    stop_decided=stop_decided,
                 )
         except asyncio.CancelledError:
             await self._db.finish(

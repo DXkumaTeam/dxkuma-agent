@@ -1864,3 +1864,92 @@ asyncio.run(main())
     assert result["new_id"] is not None
     assert result["new_id"] != task_id
     assert old_row is not None and old_row["state"] == "interrupted"
+
+
+async def test_stop_during_cost_accounting_does_not_complete_callback(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 2.0)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+
+    class BlockingStop(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.stop_entered = asyncio.Event()
+            self.stop_release = asyncio.Event()
+
+        async def renew(self, *args, **kwargs) -> bool:
+            raise RuntimeError("renew down")
+
+        async def request_cancel(self, *args, **kwargs) -> bool:
+            self.stop_entered.set()
+            await self.stop_release.wait()
+            raise RuntimeError("stop write down")
+
+    class BlockingCost:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls: list[tuple] = []
+
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs) -> None:
+            self.calls.append((pool, kwargs))
+            if kwargs.get("tokens"):
+                self.entered.set()
+                await self.release.wait()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("partial", 42)
+
+    store = BlockingStop(db)
+    calls = SqlCallbacks(db)
+    cost = BlockingCost()
+    audit = MemoryAudit()
+    delegator = Delegator(store, calls, run, cost=cost, audit=audit)
+    task = None
+    try:
+        task_id = await delegator.start("c", "a")
+        assert task_id is not None
+        task = delegator._tasks["c"]
+        try:
+            await asyncio.wait_for(cost.entered.wait(), timeout=5)
+            await asyncio.wait_for(store.stop_entered.wait(), timeout=5)
+        except TimeoutError as exc:
+            raise TimeoutError("scheduling timeout waiting for stop") from exc
+        cost.release.set()
+        for _ in range(500):
+            row = await SqlDelegate(db).by_id(task_id)
+            if row is not None and row["state"] != "running":
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise TimeoutError("scheduling timeout waiting for finalize")
+        store.stop_release.set()
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except TimeoutError as exc:
+            raise TimeoutError("scheduling timeout waiting for task") from exc
+        row = await SqlDelegate(db).by_id(task_id)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+    finally:
+        cost.release.set()
+        store.stop_release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None
+    assert row["state"] == "cancelled"
+    assert row["result"] is None
+    assert due == []
+    assert any(call[1].get("tokens") == 42 for call in cost.calls)
