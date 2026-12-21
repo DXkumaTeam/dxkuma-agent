@@ -321,3 +321,94 @@ def test_backfill_job_recovery_batches_and_merges_partial_rows() -> None:
     if isinstance(payload, str):
         payload = json.loads(payload)
     assert payload == {"events": [{"description": "负载-0"}]}
+
+
+def test_0040_downgrade_restores_full_audit_payload_for_0039() -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.tables import (
+        audit as audit_t,
+    )
+    from dxkuma_agent.storage.tables import (
+        job_recovery as jr_t,
+    )
+
+    engine = sa.create_engine("sqlite://")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    with engine.begin() as conn:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        conn.execute(
+            jr_t.insert().values(
+                job_id="j1",
+                chat_id="c1",
+                started_round_id="r-start",
+                started_owner_token="tok-1",
+                started_forget_version=2,
+                started_at=now,
+                journal_round_id="r-journal",
+                journal_pending_outcome="silent",
+                journal_payload={"events": [{"description": "旧"}]},
+                journal_senders=[["u1", "甲"]],
+                journal_profiles=[{"key": "k", "value": "v"}],
+                journal_owner_token="tok-2",
+                journal_forget_version=2,
+                journal_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    migration_40 = _load("0040_job_recovery_downgrade_restore")
+    migration_39 = _load("0039_job_recovery_table")
+    with engine.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            migration_40.upgrade()
+            migration_40.downgrade()
+        rows = conn.execute(
+            sa.text("SELECT kind, payload FROM audit ORDER BY id")
+        ).all()
+        by_kind = {kind: json.loads(body) for kind, body in rows}
+        assert by_kind["job_execution_started"] == {
+            "job_id": "j1",
+            "round_id": "r-start",
+            "owner_token": "tok-1",
+            "forget_version": 2,
+        }
+        journal = by_kind["job_pending_recovery"]
+        assert journal["job_id"] == "j1"
+        assert journal["round_id"] == "r-journal"
+        assert journal["pending_outcome"] == "silent"
+        assert journal["payload"] == {"events": [{"description": "旧"}]}
+        assert journal["senders"] == [["u1", "甲"]]
+        assert journal["profiles"] == [{"key": "k", "value": "v"}]
+        assert journal["owner_token"] == "tok-2"
+        assert journal["forget_version"] == 2
+        with Operations.context(MigrationContext.configure(conn)):
+            migration_39.downgrade()
+            migration_39.upgrade()
+        restored = (
+            conn.execute(
+                sa.text(
+                    "SELECT started_round_id, started_owner_token, "
+                    "started_forget_version, journal_round_id, "
+                    "journal_pending_outcome, journal_payload, journal_senders, "
+                    "journal_profiles, journal_owner_token, journal_forget_version "
+                    "FROM job_recovery WHERE job_id = 'j1'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert restored["started_round_id"] == "r-start"
+        assert restored["started_owner_token"] == "tok-1"
+        assert restored["started_forget_version"] == 2
+        assert restored["journal_round_id"] == "r-journal"
+        assert restored["journal_pending_outcome"] == "silent"
+        assert json.loads(restored["journal_payload"]) == {
+            "events": [{"description": "旧"}]
+        }
+        assert json.loads(restored["journal_senders"]) == [["u1", "甲"]]
+        assert json.loads(restored["journal_profiles"]) == [{"key": "k", "value": "v"}]
+        assert restored["journal_owner_token"] == "tok-2"
+        assert restored["journal_forget_version"] == 2

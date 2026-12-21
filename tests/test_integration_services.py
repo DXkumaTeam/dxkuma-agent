@@ -618,3 +618,62 @@ async def test_postgres_concurrent_forget_versions() -> None:
             )
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_postgres_job_recovery_downgrade_roundtrip_preserves_payload() -> None:
+    from sqlalchemy import delete
+
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    outcomes = SqlJobOutcomes(db)
+    chat_id = f"pg-downgrade-{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    payload = {"events": [{"description": "降级前负载"}]}
+    try:
+        assert await outcomes.mark_started(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-start",
+            owner_token="token-start",
+            forget_version=0,
+        )
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-journal",
+            pending_outcome="memory_failed",
+            payload=payload,
+            senders=[["u1", "甲"]],
+            profiles=[{"key": "k", "value": "v"}],
+            owner_token="token-journal",
+            forget_version=0,
+        )
+    finally:
+        await db.dispose()
+
+    alembic("downgrade", "0038")
+    alembic("upgrade", "head")
+
+    db = Database(PG_DSN)
+    outcomes = SqlJobOutcomes(db)
+    try:
+        marker = await outcomes.started(job_id)
+        journal = await outcomes.journaled_pending(job_id)
+    finally:
+        async with db.session() as s:
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
+            await s.execute(delete(jr_t).where(jr_t.c.chat_id == chat_id))
+        await db.dispose()
+    assert marker is not None
+    assert (marker.outcome, marker.round_id) == ("uncertain", "round-start")
+    assert journal is not None
+    assert journal.round_id == "round-journal"
+    assert journal.pending_outcome == "memory_failed"
+    assert journal.payload == payload
+    assert journal.senders == [["u1", "甲"]]
+    assert journal.profiles == [{"key": "k", "value": "v"}]
