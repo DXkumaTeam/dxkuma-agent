@@ -147,6 +147,34 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
     return counts
 
 
+def _journal_fill_changes(
+    completion: dict[str, Any], recovery: dict[str, Any]
+) -> dict[str, Any]:
+    """从 journal 补正文时保持执行身份与正文来自同一来源。"""
+    completed_round = completion.get("round_id")
+    journal_round = recovery.get("journal_round_id")
+    completed_version = completion.get("forget_version")
+    journal_version = recovery.get("journal_forget_version")
+    same_round = completed_round is None or completed_round == journal_round
+    same_version = completed_version is None or completed_version == journal_version
+    if same_round and same_version:
+        round_id = completed_round if completed_round is not None else journal_round
+        forget_version = (
+            completed_version if completed_version is not None else journal_version
+        )
+    else:
+        # 身份不一致时整体采用 journal 来源，避免轮次或版本与正文张冠李戴。
+        round_id = journal_round
+        forget_version = journal_version
+    return {
+        "round_id": round_id,
+        "payload": recovery.get("journal_payload"),
+        "senders": recovery.get("journal_senders"),
+        "profiles": recovery.get("journal_profiles"),
+        "forget_version": forget_version,
+    }
+
+
 async def _mark_job_uncertain(
     db: Database, session: AsyncSession, job_id: str, chat_id: str
 ) -> None:
@@ -177,38 +205,15 @@ async def _mark_job_uncertain(
                 and has_journal
                 and recovery is not None
             ):
-                changes["round_id"] = completion.get("round_id") or recovery.get(
-                    "journal_round_id"
-                )
-                changes["payload"] = recovery.get("journal_payload")
-                changes["senders"] = recovery.get("journal_senders")
-                changes["profiles"] = recovery.get("journal_profiles")
-                if (
-                    completion.get("forget_version") is None
-                    and recovery.get("journal_forget_version") is not None
-                ):
-                    changes["forget_version"] = recovery.get("journal_forget_version")
+                changes.update(_journal_fill_changes(completion, recovery))
         elif outcome == "uncertain":
             if (
                 completion.get("payload") is None
                 and has_journal
                 and recovery is not None
             ):
-                changes.update(
-                    outcome="pending",
-                    pending_outcome="uncertain",
-                    round_id=(
-                        completion.get("round_id") or recovery.get("journal_round_id")
-                    ),
-                    payload=recovery.get("journal_payload"),
-                    senders=recovery.get("journal_senders"),
-                    profiles=recovery.get("journal_profiles"),
-                )
-                if (
-                    completion.get("forget_version") is None
-                    and recovery.get("journal_forget_version") is not None
-                ):
-                    changes["forget_version"] = recovery.get("journal_forget_version")
+                changes.update(outcome="pending", pending_outcome="uncertain")
+                changes.update(_journal_fill_changes(completion, recovery))
         else:
             changes["outcome"] = "uncertain"
             changes["pending_outcome"] = "uncertain"

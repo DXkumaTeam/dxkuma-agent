@@ -6928,3 +6928,92 @@ async def test_cleanup_uncertain_survives_old_recovery_snapshot(monkeypatch) -> 
                 await svc2.close()
             await svc1.close()
             await db.dispose()
+
+
+async def test_cleanup_journal_fill_keeps_consistent_execution_identity(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.storage.cleanup as cleanup_mod
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 32)
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    payload = CommitPayload(
+        events=[
+            EventEntry(participants=["u1"], description="journal 正文", occurred_at=now)
+        ]
+    )
+    for mismatch in ("round", "version"):
+        db = Database("sqlite+aiosqlite://")
+        await db.create_all()
+        sch = SqlSchedule(db)
+        chat = event().chat
+        chat_id = str(chat)
+        job_id = await sch.schedule_linger(
+            chat_id, fire_at=now + timedelta(hours=1), payload={}
+        )
+        sent_log = SqlSentLog(db)
+        matched = idempotency_key(chat_id, job_id, 0)
+        await sent_log.reserve(
+            matched, round_id="r0", chat_id=chat_id, content="已确认"
+        )
+        await sent_log.commit(matched, "out-0")
+        over_cap = idempotency_key(chat_id, job_id, 33)
+        await sent_log.reserve(
+            over_cap, round_id="r-over", chat_id=chat_id, content="未确认"
+        )
+        async with db.session() as s:
+            await s.execute(
+                sent_t.update().where(sent_t.c.key == over_cap).values(created_at=old)
+            )
+        outcomes = SqlJobOutcomes(db)
+        completion_round = "correct-round"
+        journal_round = "wrong-round" if mismatch == "round" else "correct-round"
+        completion_version = 0
+        journal_version = 1 if mismatch == "version" else 0
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            round_id=completion_round,
+            payload=None,
+            pending_outcome="silent",
+            forget_version=completion_version,
+        )
+        if journal_version != completion_version:
+            from dxkuma_agent.storage.tables import chat_forget as cf_t
+
+            async with db.transaction() as s:
+                await s.execute(
+                    cf_t.insert().values(chat_id=chat_id, version=journal_version)
+                )
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id=journal_round,
+            pending_outcome="silent",
+            payload=payload_to_json(payload),
+            senders=[["u1", "u"]],
+            profiles=None,
+            forget_version=journal_version,
+        )
+        try:
+            await cleanup(db, FakeVectors(), days=30)
+            completion = await outcomes.get(job_id)
+        finally:
+            await db.dispose()
+        assert completion is not None
+        assert completion.round_id == journal_round, mismatch
+        assert completion.payload == payload_to_json(payload), mismatch
+        assert completion.senders == [["u1", "u"]], mismatch
+        assert completion.forget_version == journal_version, mismatch
+        assert completion.pending_outcome == "uncertain", mismatch
