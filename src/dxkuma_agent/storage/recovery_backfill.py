@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from dxkuma_agent.storage.tables import audit as audit_t
+from dxkuma_agent.storage.tables import chat_forget as cf_t
 from dxkuma_agent.storage.tables import job_recovery as jr_t
 
 _STARTED = "job_execution_started"
@@ -143,11 +144,42 @@ def _ts_key(ts: Any) -> float:
     return value.timestamp()
 
 
+def _current_forget_versions(conn: Connection, chat_ids: set[str]) -> dict[str, int]:
+    if not chat_ids or "chat_forget" not in sa.inspect(conn).get_table_names():
+        return {}
+    versions: dict[str, int] = {}
+    for chunk in _chunks(sorted(chat_ids)):
+        for chat_id, version in conn.execute(
+            sa.select(cf_t.c.chat_id, cf_t.c.version).where(cf_t.c.chat_id.in_(chunk))
+        ).all():
+            versions[chat_id] = int(version or 0)
+    return versions
+
+
+def _effective_forget_version(fields: dict[str, Any], current_version: int) -> int:
+    version = fields.get("forget_version")
+    if isinstance(version, bool):
+        return current_version
+    if isinstance(version, int):
+        return version
+    if isinstance(version, str):
+        try:
+            return int(version)
+        except ValueError:
+            return current_version
+    return current_version
+
+
 def _record_order(
-    spec: _SideSpec, ts: Any, fields: dict[str, Any]
-) -> tuple[int, float, str]:
+    spec: _SideSpec,
+    ts: Any,
+    fields: dict[str, Any],
+    *,
+    current_version: int,
+) -> tuple[int, int, float, str]:
     complete = _is_complete(spec, fields)
-    return (1 if complete else 0, _ts_key(ts), _canonical(fields))
+    version = _effective_forget_version(fields, current_version)
+    return (version, 1 if complete else 0, _ts_key(ts), _canonical(fields))
 
 
 def _earlier(current: Any, incoming: Any) -> Any:
@@ -174,6 +206,7 @@ def _merge_incoming(
     kind: str,
     ts: Any,
     payload: dict[str, Any],
+    current_version: int,
 ) -> None:
     spec = _SIDE_SPECS[kind]
     entry = entries.setdefault(
@@ -193,7 +226,7 @@ def _merge_incoming(
     record = {
         "at": ts,
         "fields": fields,
-        "order": _record_order(spec, ts, fields),
+        "order": _record_order(spec, ts, fields, current_version=current_version),
     }
     current = entry[spec.side]
     if current is None or record["order"] > current["order"]:
@@ -228,9 +261,12 @@ def _apply_side(
     *,
     incoming_side: dict[str, Any],
     changes: dict[str, Any],
+    current_version: int,
 ) -> None:
     _existing_fields, at, complete, present = _existing_side(spec, current)
-    existing_order = _record_order(spec, at, _existing_fields)
+    existing_order = _record_order(
+        spec, at, _existing_fields, current_version=current_version
+    )
     incoming_fields = incoming_side["fields"]
     incoming_order = incoming_side["order"]
     if not present:
@@ -259,8 +295,11 @@ def _apply_side(
                 changes[spec.at_column] = incoming_side["at"]
                 current[spec.at_column] = incoming_side["at"]
         return
-    if not complete:
-        # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次。
+    if not complete and _effective_forget_version(
+        _existing_fields, current_version
+    ) == _effective_forget_version(incoming_fields, current_version):
+        # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次，
+        # 也不把旧遗忘版本的字段拼进当前版本行。
         for source, column in spec.fields.items():
             if source in incoming_fields and current.get(column) is None:
                 value = incoming_fields[source]
@@ -273,7 +312,11 @@ def _apply_side(
 
 
 def _merge_existing(
-    existing: dict[str, Any], incoming: dict[str, Any], job_id: str
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+    job_id: str,
+    *,
+    current_version: int,
 ) -> dict[str, Any]:
     current = dict(existing)
     restored_columns = (
@@ -316,6 +359,7 @@ def _merge_existing(
             current,
             incoming_side=incoming["started"],
             changes=changes,
+            current_version=current_version,
         )
     if incoming.get("journal") is not None:
         _apply_side(
@@ -323,6 +367,7 @@ def _merge_existing(
             current,
             incoming_side=incoming["journal"],
             changes=changes,
+            current_version=current_version,
         )
     return changes
 
@@ -352,6 +397,8 @@ def backfill_job_recovery(
 ) -> int:
     inserted = 0
     last_id: Any = None
+    current_versions: dict[str, int] = {}
+    has_chat_forget: bool | None = None
     update_audit = (
         audit_t.update()
         .where(audit_t.c.id == sa.bindparam("target_audit_id"))
@@ -371,6 +418,15 @@ def backfill_job_recovery(
         if not rows:
             break
         last_id = rows[-1][0]
+        if has_chat_forget is None:
+            has_chat_forget = "chat_forget" in sa.inspect(conn).get_table_names()
+        if has_chat_forget:
+            missing_chats = {
+                chat_id
+                for _row_id, _kind, chat_id, _ts, _payload in rows
+                if chat_id is not None and chat_id not in current_versions
+            }
+            current_versions.update(_current_forget_versions(conn, missing_chats))
         entries: dict[str, dict[str, Any]] = {}
         audit_updates: list[dict[str, Any]] = []
         for row_id, kind, chat_id, raw_ts, raw_payload in rows:
@@ -388,6 +444,7 @@ def backfill_job_recovery(
                 kind=kind,
                 ts=ts,
                 payload=payload,
+                current_version=current_versions.get(chat_id, 0),
             )
             summary = _summary(kind, job_id, payload)
             if payload != summary:
@@ -410,7 +467,12 @@ def backfill_job_recovery(
                 conn.execute(jr_t.insert().values(**_insert_values(incoming, job_id)))
                 inserted += 1
                 continue
-            changes = _merge_existing(current, incoming, job_id)
+            changes = _merge_existing(
+                current,
+                incoming,
+                job_id,
+                current_version=current_versions.get(incoming["chat_id"], 0),
+            )
             if changes:
                 conn.execute(
                     jr_t.update().where(jr_t.c.job_id == job_id).values(**changes)

@@ -225,6 +225,89 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
             await admin.close()
 
 
+async def test_postgres_backfill_prefers_current_forget_version_evidence() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_mig_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        alembic("upgrade", "0038", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 2)"
+            )
+            await conn.execute(
+                """
+                INSERT INTO audit (kind, chat_id, ts, payload)
+                VALUES
+                    ('job_execution_started', 'c1',
+                     '2026-01-02T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-started", "round_id": "round-new", '
+                     '"owner_token": null, "forget_version": 2}'::jsonb),
+                    ('job_execution_started', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-started", "round_id": "round-old", '
+                     '"owner_token": "tok-old", "forget_version": 1}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-04T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-journal", "round_id": "new-null", '
+                     '"pending_outcome": "silent", "payload": null, '
+                     '"senders": null, "profiles": null, '
+                     '"owner_token": null, "forget_version": 2}'::jsonb),
+                    ('job_pending_recovery', 'c1',
+                     '2026-01-01T00:00:00+00:00'::timestamptz,
+                     '{"job_id": "j-journal", "round_id": "old-full", '
+                     '"pending_outcome": "memory_failed", '
+                     '"payload": {"events": [{"description": "旧正文"}]}, '
+                     '"senders": [["u1", "旧"]], '
+                     '"profiles": [{"key": "k", "value": "old"}], '
+                     '"owner_token": "tok-old-journal", '
+                     '"forget_version": 1}'::jsonb)
+                """
+            )
+        finally:
+            await conn.close()
+        alembic("upgrade", "0039", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            started = await conn.fetchrow(
+                "SELECT started_round_id, started_owner_token, "
+                "started_forget_version FROM job_recovery "
+                "WHERE job_id = 'j-started'"
+            )
+            journal = await conn.fetchrow(
+                "SELECT journal_round_id, journal_pending_outcome, "
+                "journal_payload, journal_forget_version FROM job_recovery "
+                "WHERE job_id = 'j-journal'"
+            )
+        finally:
+            await conn.close()
+        assert started is not None
+        assert started["started_round_id"] == "round-new"
+        assert started["started_owner_token"] is None
+        assert started["started_forget_version"] == 2
+        assert journal is not None
+        assert journal["journal_round_id"] == "new-null"
+        assert journal["journal_pending_outcome"] == "silent"
+        journal_payload = journal["journal_payload"]
+        if isinstance(journal_payload, str):
+            journal_payload = json.loads(journal_payload)
+        assert journal_payload is None
+        assert journal["journal_forget_version"] == 2
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
 async def test_qdrant_collections() -> None:
     suffix = uuid.uuid4().hex[:8]
     episodic = f"test_epi_{suffix}"

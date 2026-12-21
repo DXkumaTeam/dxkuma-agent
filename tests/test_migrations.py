@@ -625,8 +625,14 @@ def test_backfill_explicit_null_fields_keep_execution_identity_across_batches() 
     from dxkuma_agent.storage.tables import job_recovery as jr_t
 
     def seed(conn) -> None:
+        from dxkuma_agent.storage.tables import chat_forget as cf_t
+
         audit_t.create(conn)
         jr_t.create(conn)
+        cf_t.create(conn)
+        conn.execute(
+            cf_t.insert().values(chat_id="c1", version=2),
+        )
         conn.execute(
             audit_t.insert(),
             [
@@ -746,18 +752,112 @@ def test_backfill_explicit_null_fields_keep_execution_identity_across_batches() 
             assert backfill_job_recovery(conn) == 0, batches
             repeated_started, repeated_journal = read(conn)
         expected_started = {
-            "started_round_id": "round-old",
-            "started_owner_token": "tok-old",
-            "started_forget_version": 1,
+            "started_round_id": "round-new",
+            "started_owner_token": None,
+            "started_forget_version": 2,
         }
         expected_journal = {
-            "journal_round_id": "old-full",
-            "journal_pending_outcome": "memory_failed",
-            "journal_payload": {"events": [{"description": "旧正文"}]},
-            "journal_senders": [["u1", "旧"]],
-            "journal_profiles": [{"key": "k", "value": "old"}],
-            "journal_owner_token": "tok-old-journal",
-            "journal_forget_version": 1,
+            "journal_round_id": "new-null",
+            "journal_pending_outcome": "silent",
+            "journal_payload": None,
+            "journal_senders": None,
+            "journal_profiles": None,
+            "journal_owner_token": None,
+            "journal_forget_version": 2,
         }
         assert first_started == repeated_started == expected_started, batches
         assert first_journal == repeated_journal == expected_journal, batches
+
+
+async def test_backfill_current_forget_version_evidence_stays_readable(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import metadata
+
+    path = tmp_path / "backfill.db"
+    sync_engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
+    with sync_engine.begin() as conn:
+        metadata.create_all(conn)
+        conn.execute(cf_t.insert().values(chat_id="c1", version=2))
+        conn.execute(
+            audit_t.insert(),
+            [
+                {
+                    "kind": "job_execution_started",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-started",
+                        "round_id": "round-new",
+                        "owner_token": None,
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_execution_started",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-started",
+                        "round_id": "round-old",
+                        "owner_token": "tok-old",
+                        "forget_version": 1,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 4, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-journal",
+                        "round_id": "new-null",
+                        "pending_outcome": "silent",
+                        "payload": None,
+                        "senders": None,
+                        "profiles": None,
+                        "owner_token": None,
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-journal",
+                        "round_id": "old-full",
+                        "pending_outcome": "memory_failed",
+                        "payload": {"events": [{"description": "旧正文"}]},
+                        "senders": [["u1", "旧"]],
+                        "profiles": [{"key": "k", "value": "old"}],
+                        "owner_token": "tok-old-journal",
+                        "forget_version": 1,
+                    },
+                },
+            ],
+        )
+        assert backfill_job_recovery(conn, batch_size=1) == 2
+        assert backfill_job_recovery(conn, batch_size=1000) == 0
+    sync_engine.dispose()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        outcomes = SqlJobOutcomes(db)
+        started = await outcomes.started("j-started")
+        journal = await outcomes.journaled_pending("j-journal")
+    finally:
+        await db.dispose()
+    assert started is not None
+    assert started.round_id == "round-new"
+    assert started.forget_version == 2
+    assert journal is not None
+    assert journal.round_id == "new-null"
+    assert journal.pending_outcome == "silent"
+    assert journal.forget_version == 2
