@@ -784,6 +784,10 @@ class RoundService:
         自身 round_id 识别并排除，再按序号匹配当前作业。遗留记录无法可靠
         归因时保守返回 uncertain，防止重复发送。
         """
+        if self._job_outcomes is not None:
+            completion = await self._job_outcomes.get(job_id)
+            if completion is not None and completion.outcome == "uncertain":
+                return "uncertain"
         records = await self._sent_log.by_job(job_id)
         seen = {rec.key for rec in records}
         remaining: dict = {}

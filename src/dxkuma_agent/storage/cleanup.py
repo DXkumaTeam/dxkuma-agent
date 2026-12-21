@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, exists, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.memory.sent_log import (
@@ -147,7 +149,13 @@ async def _legacy_sent_pages(
     after: str | None = None
     while True:
         stmt = (
-            select(sent_t.c.key, sent_t.c.chat_id, sent_t.c.round_id)
+            select(
+                sent_t.c.key,
+                sent_t.c.chat_id,
+                sent_t.c.round_id,
+                sent_t.c.message_id,
+                sent_t.c.delivered,
+            )
             .where(sent_t.c.job_id.is_(None))
             .where(sent_t.c.created_at < cutoff)
         )
@@ -194,21 +202,25 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         )
         legacy_delete_keys: list[str] = []
         if active_chat_jobs:
-            active_legacy: dict[str, list[tuple[str, str]]] = {}
+            active_legacy: dict[str, list[tuple[str, str, bool]]] = {}
             async for page in _legacy_sent_pages(s, cutoff):
                 for row in page:
                     chat_id = row["chat_id"]
+                    confirmed = bool(row["delivered"]) or row["message_id"] is not None
                     if chat_id in active_chat_jobs:
                         active_legacy.setdefault(chat_id, []).append(
-                            (row["key"], row["round_id"])
+                            (row["key"], row["round_id"], confirmed)
                         )
                     else:
                         legacy_delete_keys.append(row["key"])
+            uncertain_jobs: list[tuple[str, str]] = []
             for chat_id, rows in active_legacy.items():
                 jobs = active_chat_jobs[chat_id]
                 wanted: set[str] = set()
                 keep: set[str] = set()
-                for key, round_id in rows:
+                confirmed_by_key: dict[str, bool] = {}
+                for key, round_id, confirmed in rows:
+                    confirmed_by_key[key] = confirmed
                     if round_id in jobs:
                         keep.add(key)
                     elif is_ordinary_legacy_key(
@@ -217,10 +229,12 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                         legacy_delete_keys.append(key)
                     else:
                         wanted.add(key)
+                matched_by_job: dict[str, set[str]] = {}
                 if wanted:
                     for job_id in jobs:
                         if not wanted:
                             break
+                        matched = matched_by_job.setdefault(job_id, set())
                         for start in range(0, LEGACY_INDEX_SEARCH_CAP + 1, 4096):
                             end = min(start + 4096, LEGACY_INDEX_SEARCH_CAP + 1)
                             for index in range(start, end):
@@ -228,10 +242,27 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                                 if candidate in wanted:
                                     wanted.discard(candidate)
                                     keep.add(candidate)
+                                    matched.add(candidate)
                             await asyncio.sleep(0)
                             if not wanted:
                                 break
+                if wanted and any(not confirmed_by_key[key] for key in wanted):
+                    for job_id, matched in matched_by_job.items():
+                        if matched:
+                            uncertain_jobs.append((job_id, chat_id))
                 legacy_delete_keys.extend(sorted(wanted))
+            if uncertain_jobs:
+                insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
+                for job_id, chat_id in uncertain_jobs:
+                    await s.execute(
+                        insert_cls(completion_t)
+                        .values(
+                            job_id=job_id,
+                            chat_id=chat_id,
+                            outcome="uncertain",
+                        )
+                        .on_conflict_do_nothing(index_elements=[completion_t.c.job_id])
+                    )
         removed = 0
         for table in CLEAN_TABLES:
             if table.name == "sent":
