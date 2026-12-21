@@ -54,6 +54,15 @@ class JobRecovery:
     forget_version: int | None = None
 
 
+@dataclass(slots=True, frozen=True)
+class RecoveryState:
+    """当前持久化恢复身份：用于识别旧恢复对象是否已被新轮次取代。"""
+
+    uncertain: bool
+    present: bool
+    round_id: str | None = None
+
+
 class SqlJobOutcomes:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -570,12 +579,12 @@ class SqlJobOutcomes:
             forget_version=stored_version,
         )
 
-    async def uncertain_marked(self, job_id: str, session: AsyncSession) -> bool:
-        """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
+    async def recovery_state(self, job_id: str, session: AsyncSession) -> RecoveryState:
+        """锁定并读取当前有效恢复身份及 uncertain 标记。"""
         completion = (
             (
                 await session.execute(
-                    select(jc_t.c.outcome, jc_t.c.pending_outcome)
+                    select(jc_t.c.outcome, jc_t.c.pending_outcome, jc_t.c.round_id)
                     .where(jc_t.c.job_id == job_id)
                     .with_for_update()
                 )
@@ -583,15 +592,14 @@ class SqlJobOutcomes:
             .mappings()
             .first()
         )
-        if completion is not None and (
-            completion["outcome"] == "uncertain"
-            or completion["pending_outcome"] == "uncertain"
-        ):
-            return True
         journal = (
             (
                 await session.execute(
-                    select(jr_t.c.journal_pending_outcome)
+                    select(
+                        jr_t.c.journal_pending_outcome,
+                        jr_t.c.journal_round_id,
+                        jr_t.c.journal_at,
+                    )
                     .where(jr_t.c.job_id == job_id)
                     .with_for_update()
                 )
@@ -599,9 +607,28 @@ class SqlJobOutcomes:
             .mappings()
             .first()
         )
-        return bool(
+        journal_uncertain = bool(
             journal is not None and journal["journal_pending_outcome"] == "uncertain"
         )
+        if completion is not None:
+            return RecoveryState(
+                uncertain=completion["outcome"] == "uncertain"
+                or completion["pending_outcome"] == "uncertain"
+                or journal_uncertain,
+                present=True,
+                round_id=completion["round_id"],
+            )
+        if journal is not None and journal["journal_at"] is not None:
+            return RecoveryState(
+                uncertain=journal_uncertain,
+                present=True,
+                round_id=journal["journal_round_id"],
+            )
+        return RecoveryState(uncertain=journal_uncertain, present=False)
+
+    async def uncertain_marked(self, job_id: str, session: AsyncSession) -> bool:
+        """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
+        return (await self.recovery_state(job_id, session)).uncertain
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:

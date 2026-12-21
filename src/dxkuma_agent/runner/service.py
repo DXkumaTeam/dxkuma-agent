@@ -763,7 +763,11 @@ class RoundService:
                     if current_version != completion.forget_version:
                         return None
                 await self._db.guard_write(s, require_owner)
-                if await self._job_outcomes.uncertain_marked(completion.job_id, s):
+                state = await self._job_outcomes.recovery_state(completion.job_id, s)
+                if state.present and state.round_id != completion.round_id:
+                    # 旧恢复对象读到后同作业已有新轮次恢复事实，不再写入旧上下文。
+                    return None
+                if state.uncertain:
                     final = "uncertain"
                 await write_commit(
                     self._db,
