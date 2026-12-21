@@ -952,9 +952,11 @@ def _load_migrations_env(monkeypatch):
 
 
 def _revision_step(revision: str, *, is_upgrade: bool = False):
+    from typing import Any, cast
+
     from alembic.runtime.migration import RevisionStep
 
-    step = object.__new__(RevisionStep)
+    step = cast("Any", object.__new__(RevisionStep))
     step.revision = SimpleNamespace(revision=revision)
     step.is_upgrade = is_upgrade
     return step

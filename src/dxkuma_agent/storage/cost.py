@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import TypedDict
 
 from sqlalchemy import func, select
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import cost as cost_t
+
+
+class DelegateGeneration(TypedDict):
+    task_id: str
+    amount: float
+    tokens: int
+    cache_read: int
+    cache_creation: int
+
 
 POOLS = (
     "reply",
@@ -106,7 +116,7 @@ class SqlCost:
 
     async def delegate_generations(
         self, *, days: float = 1.0, limit: int = 20
-    ) -> list[dict[str, object]]:
+    ) -> list[DelegateGeneration]:
         """近窗口按执行代次聚合的委托用量，供 /cost 展示代次维度。"""
         since = datetime.now(UTC) - timedelta(days=days)
         async with self._db.session() as s:
@@ -130,7 +140,7 @@ class SqlCost:
             ).all()
         return [
             {
-                "task_id": row[0],
+                "task_id": str(row[0]),
                 "amount": float(row[1]),
                 "tokens": int(row[2]),
                 "cache_read": int(row[3]),

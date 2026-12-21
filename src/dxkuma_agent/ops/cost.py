@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dxkuma_agent.storage.cost import POOLS
+from dxkuma_agent.storage.cost import POOLS, DelegateGeneration
 
 LABELS = {
     "reply": "回复",
@@ -21,7 +21,7 @@ def render(
     month: dict[str, float] | None = None,
     tokens: dict[str, int] | None = None,
     cache: tuple[int, int, int] | None = None,
-    delegate_generations: list[dict[str, object]] | None = None,
+    delegate_generations: list[DelegateGeneration] | None = None,
 ) -> str:
     tokens = tokens or {}
     lines = ["今日各池用量（次 / tokens）："]
@@ -48,9 +48,8 @@ def render(
         lines.append("今日委托执行代次用量：")
         for row in delegate_generations:
             lines.append(
-                f"- {row['task_id']}：{float(row.get('amount', 0) or 0):g} 次 / "
-                f"{int(row.get('tokens', 0) or 0)} tokens / "
-                f"缓存读 {int(row.get('cache_read', 0) or 0)} / "
-                f"写 {int(row.get('cache_creation', 0) or 0)}"
+                f"- {row['task_id']}：{row['amount']:g} 次 / "
+                f"{row['tokens']} tokens / "
+                f"缓存读 {row['cache_read']} / 写 {row['cache_creation']}"
             )
     return "\n".join(lines)

@@ -267,11 +267,13 @@ async def test_sdk_runner_cancel_reports_interrupt_failure(
     assert getattr(exc, "interrupt_error", None) is not None
     assert getattr(exc, "result_drained", None) is False
     assert getattr(exc, "result_error", None) is not None
+    interrupt_error = getattr(exc, "interrupt_error", "")
+    result_error = getattr(exc, "result_error", "")
     if mode == "error":
-        assert "RuntimeError: interrupt down" in exc.interrupt_error
+        assert "RuntimeError: interrupt down" in interrupt_error
     else:
-        assert "Timeout" in exc.interrupt_error
-    assert "Timeout" in exc.result_error
+        assert "Timeout" in interrupt_error
+    assert "Timeout" in result_error
 
 
 async def test_sdk_runner_interrupts_even_if_client_swallows_cancel(
