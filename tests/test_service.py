@@ -6321,3 +6321,124 @@ async def test_cleanup_direct_round_attribution_counts_as_matched_evidence() -> 
     assert after == "uncertain"
     assert completion is not None and completion.outcome == "uncertain"
     assert remaining == {direct}
+
+
+async def test_cleanup_preserves_recoverable_state_when_marking_uncertain(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.storage.cleanup as cleanup_mod
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 32)
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="待恢复", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": "k",
+        "value": "v",
+        "chat_id": "test:private:c1",
+        "round_id": "r-journal",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    for state in ("completion", "journal", "started"):
+        db = Database("sqlite+aiosqlite://")
+        await db.create_all()
+        sch = SqlSchedule(db)
+        chat = event().chat
+        chat_id = str(chat)
+        job_id = await sch.schedule_linger(
+            chat_id, fire_at=now + timedelta(hours=1), payload={}
+        )
+        sent_log = SqlSentLog(db)
+        matched = idempotency_key(chat_id, job_id, 0)
+        await sent_log.reserve(
+            matched, round_id="r0", chat_id=chat_id, content="已确认"
+        )
+        await sent_log.commit(matched, "out-0")
+        over_cap = idempotency_key(chat_id, job_id, 33)
+        await sent_log.reserve(
+            over_cap, round_id="r-over", chat_id=chat_id, content="未确认"
+        )
+        async with db.session() as s:
+            await s.execute(sent_t.update().values(created_at=old))
+        outcomes = SqlJobOutcomes(db)
+        if state == "completion":
+            assert await outcomes.record(
+                job_id,
+                chat_id=chat_id,
+                outcome="pending",
+                round_id="r-completion",
+                payload=payload_to_json(payload),
+                senders=[["u1", "u"]],
+                profiles=[profile],
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        elif state == "journal":
+            assert await outcomes.journal_pending(
+                job_id,
+                chat_id=chat_id,
+                round_id="r-journal",
+                pending_outcome="silent",
+                payload=payload_to_json(payload),
+                senders=[["u1", "u"]],
+                profiles=[profile],
+                forget_version=0,
+            )
+        else:
+            assert await outcomes.mark_started(
+                job_id,
+                chat_id=chat_id,
+                round_id="r-started",
+                owner_token="tok",
+                forget_version=0,
+            )
+        try:
+            await cleanup(db, FakeVectors(), days=30)
+            completion = await outcomes.get(job_id)
+            journal = await outcomes.journaled_pending(job_id)
+            if state == "journal":
+                assert completion is None
+                assert journal is not None
+                assert journal.pending_outcome == "uncertain"
+                assert journal.payload == payload_to_json(payload)
+                svc, _ = service(Committer(), db=db, sent_log=sent_log, schedule=sch)
+                try:
+                    loaded = await svc._load_completion(job_id)
+                    assert loaded is not None
+                    assert loaded.round_id == "r-journal"
+                    assert loaded.payload == payload_to_json(payload)
+                    assert loaded.pending_outcome == "uncertain"
+                    final = await svc._recover_job_memory(loaded)
+                    async with db.session() as s:
+                        events = len((await s.execute(select(event_t))).all())
+                finally:
+                    await svc.close()
+                assert final == "uncertain"
+                assert events == 1
+            elif state == "completion":
+                assert completion is not None
+                assert completion.outcome == "pending"
+                assert completion.pending_outcome == "uncertain"
+                assert completion.payload == payload_to_json(payload)
+                assert completion.round_id == "r-completion"
+            else:
+                assert completion is not None
+                assert completion.outcome == "uncertain"
+                assert completion.round_id == "r-started"
+                assert completion.forget_version == 0
+        finally:
+            await db.dispose()

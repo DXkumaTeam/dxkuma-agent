@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, delete, exists, or_, select
+from sqlalchemy import CursorResult, and_, delete, exists, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +22,11 @@ from dxkuma_agent.storage.forget import (
     bump_forget_version,
     read_forget_version,
 )
-from dxkuma_agent.storage.job_outcomes import JOB_STARTED_KIND, JOURNAL_KIND
+from dxkuma_agent.storage.job_outcomes import (
+    JOB_STARTED_KIND,
+    JOURNAL_KIND,
+    RECOVERABLE_OUTCOMES,
+)
 from dxkuma_agent.storage.tables import (
     action as action_t,
 )
@@ -180,6 +184,109 @@ async def _legacy_sent_pages(
         await asyncio.sleep(0)
 
 
+async def _mark_job_uncertain(
+    db: Database, session: AsyncSession, job_id: str, chat_id: str
+) -> None:
+    """清理删除未确认残留证据前，保守持久化作业不确定结论并保留待恢复正文。"""
+    now = datetime.now(UTC)
+    completion = (
+        (
+            await session.execute(
+                select(completion_t).where(completion_t.c.job_id == job_id)
+            )
+        )
+        .mappings()
+        .first()
+    )
+    recovery = (
+        (await session.execute(select(recovery_t).where(recovery_t.c.job_id == job_id)))
+        .mappings()
+        .first()
+    )
+    has_journal = recovery is not None and recovery.get("journal_at") is not None
+    if completion is not None:
+        changes: dict[str, Any] = {}
+        outcome = completion["outcome"]
+        if outcome in RECOVERABLE_OUTCOMES:
+            changes["pending_outcome"] = "uncertain"
+            if (
+                completion.get("payload") is None
+                and has_journal
+                and recovery is not None
+            ):
+                changes["round_id"] = completion.get("round_id") or recovery.get(
+                    "journal_round_id"
+                )
+                changes["payload"] = recovery.get("journal_payload")
+                changes["senders"] = recovery.get("journal_senders")
+                changes["profiles"] = recovery.get("journal_profiles")
+                if (
+                    completion.get("forget_version") is None
+                    and recovery.get("journal_forget_version") is not None
+                ):
+                    changes["forget_version"] = recovery.get("journal_forget_version")
+        elif outcome == "uncertain":
+            if (
+                completion.get("payload") is None
+                and has_journal
+                and recovery is not None
+            ):
+                changes.update(
+                    outcome="pending",
+                    pending_outcome="uncertain",
+                    round_id=(
+                        completion.get("round_id") or recovery.get("journal_round_id")
+                    ),
+                    payload=recovery.get("journal_payload"),
+                    senders=recovery.get("journal_senders"),
+                    profiles=recovery.get("journal_profiles"),
+                )
+                if (
+                    completion.get("forget_version") is None
+                    and recovery.get("journal_forget_version") is not None
+                ):
+                    changes["forget_version"] = recovery.get("journal_forget_version")
+        else:
+            changes["outcome"] = "uncertain"
+            changes["pending_outcome"] = "uncertain"
+        if changes:
+            changes["updated_at"] = now
+            await session.execute(
+                update(completion_t)
+                .where(completion_t.c.job_id == job_id)
+                .values(**changes)
+            )
+        if has_journal:
+            await session.execute(
+                update(recovery_t)
+                .where(recovery_t.c.job_id == job_id)
+                .values(journal_pending_outcome="uncertain", updated_at=now)
+            )
+        return
+    if has_journal:
+        await session.execute(
+            update(recovery_t)
+            .where(recovery_t.c.job_id == job_id)
+            .values(journal_pending_outcome="uncertain", updated_at=now)
+        )
+        return
+    insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
+    values: dict[str, Any] = {
+        "job_id": job_id,
+        "chat_id": chat_id,
+        "outcome": "uncertain",
+    }
+    if recovery is not None and recovery.get("started_at") is not None:
+        values["round_id"] = recovery.get("started_round_id")
+        if recovery.get("started_forget_version") is not None:
+            values["forget_version"] = recovery.get("started_forget_version")
+    await session.execute(
+        insert_cls(completion_t)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=[completion_t.c.job_id])
+    )
+
+
 async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=days)
     held = exists(
@@ -289,19 +396,10 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                         if not wanted:
                             break
             if unconfirmed_expired_wanted and any(matched_by_job.values()):
-                insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
                 for job_id, matched in matched_by_job.items():
                     if not matched:
                         continue
-                    await s.execute(
-                        insert_cls(completion_t)
-                        .values(
-                            job_id=job_id,
-                            chat_id=chat_id,
-                            outcome="uncertain",
-                        )
-                        .on_conflict_do_nothing(index_elements=[completion_t.c.job_id])
-                    )
+                    await _mark_job_uncertain(db, s, job_id, chat_id)
             delete_keys = ordinary_delete + sorted(expired_wanted)
             if delete_keys:
                 await delete_legacy_keys(delete_keys)
