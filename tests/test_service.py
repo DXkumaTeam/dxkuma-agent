@@ -6217,3 +6217,107 @@ async def test_recover_legacy_null_forget_version_completion_skips_after_forget(
     assert events == 0
     assert facts == 0
     assert completion_after is None
+
+
+async def test_cleanup_keeps_uncertain_across_expiry_boundary() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import (
+        LEGACY_INDEX_SEARCH_CAP,
+        idempotency_key,
+    )
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        chat_id, fire_at=now + timedelta(hours=1), payload={}
+    )
+    sent_log = SqlSentLog(db)
+    first = idempotency_key(chat_id, job_id, 0)
+    await sent_log.reserve(first, round_id="r0", chat_id=chat_id, content="已确认")
+    await sent_log.commit(first, "out-0")
+    over_cap = idempotency_key(chat_id, job_id, LEGACY_INDEX_SEARCH_CAP + 1)
+    await sent_log.reserve(
+        over_cap, round_id="r-over", chat_id=chat_id, content="未确认"
+    )
+    old = now - timedelta(days=40)
+    async with db.session() as s:
+        await s.execute(
+            sent_t.update().where(sent_t.c.key == over_cap).values(created_at=old)
+        )
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log, schedule=sch)
+    try:
+        before = await svc._job_send_state(chat_id, job_id)
+        await cleanup(db, FakeVectors(), days=30)
+        after = await svc._job_send_state(chat_id, job_id)
+        completion = await SqlJobOutcomes(db).get(job_id)
+        async with db.session() as s:
+            remaining = {
+                row[0] for row in (await s.execute(select(sent_t.c.key))).all()
+            }
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert before == "uncertain"
+    assert after == "uncertain"
+    assert completion is not None and completion.outcome == "uncertain"
+    assert remaining == {first}
+
+
+async def test_cleanup_direct_round_attribution_counts_as_matched_evidence() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import (
+        LEGACY_INDEX_SEARCH_CAP,
+        idempotency_key,
+    )
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        chat_id, fire_at=now + timedelta(hours=1), payload={}
+    )
+    sent_log = SqlSentLog(db)
+    direct = idempotency_key(chat_id, "direct-round", 0)
+    await sent_log.reserve(direct, round_id=job_id, chat_id=chat_id, content="直接归属")
+    await sent_log.commit(direct, "out-direct")
+    over_cap = idempotency_key(chat_id, job_id, LEGACY_INDEX_SEARCH_CAP + 1)
+    await sent_log.reserve(
+        over_cap, round_id="r-over", chat_id=chat_id, content="超界未确认"
+    )
+    old = now - timedelta(days=40)
+    async with db.session() as s:
+        await s.execute(sent_t.update().values(created_at=old))
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log, schedule=sch)
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+        after = await svc._job_send_state(chat_id, job_id)
+        completion = await SqlJobOutcomes(db).get(job_id)
+        async with db.session() as s:
+            remaining = {
+                row[0] for row in (await s.execute(select(sent_t.c.key))).all()
+            }
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert after == "uncertain"
+    assert completion is not None and completion.outcome == "uncertain"
+    assert remaining == {direct}

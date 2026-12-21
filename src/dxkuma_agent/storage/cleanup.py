@@ -232,21 +232,45 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         ) -> None:
             nonlocal removed
             jobs = active_chat_jobs[chat_id]
+            all_rows = (
+                (
+                    await s.execute(
+                        select(
+                            sent_t.c.key,
+                            sent_t.c.round_id,
+                            sent_t.c.message_id,
+                            sent_t.c.delivered,
+                            (sent_t.c.created_at < cutoff).label("expired"),
+                        )
+                        .where(sent_t.c.chat_id == chat_id)
+                        .where(sent_t.c.job_id.is_(None))
+                    )
+                )
+                .mappings()
+                .all()
+            )
             wanted: set[str] = set()
-            keep: set[str] = set()
-            confirmed_by_key: dict[str, bool] = {}
-            delete_keys: list[str] = []
-            for key, round_id, confirmed in rows:
-                confirmed_by_key[key] = confirmed
-                if round_id in jobs:
-                    keep.add(key)
-                elif is_ordinary_legacy_key(
-                    chat_id, round_id, key, max_sends=max_sends
-                ):
-                    delete_keys.append(key)
-                else:
-                    wanted.add(key)
+            expired_wanted: set[str] = set()
+            unconfirmed_expired_wanted: set[str] = set()
+            ordinary_delete: list[str] = []
             matched_by_job: dict[str, set[str]] = {}
+            for row in all_rows:
+                key = row["key"]
+                round_id = row["round_id"]
+                expired = bool(row["expired"])
+                confirmed = bool(row["delivered"]) or row["message_id"] is not None
+                if round_id in jobs:
+                    matched_by_job.setdefault(round_id, set()).add(key)
+                    continue
+                if is_ordinary_legacy_key(chat_id, round_id, key, max_sends=max_sends):
+                    if expired:
+                        ordinary_delete.append(key)
+                    continue
+                wanted.add(key)
+                if expired:
+                    expired_wanted.add(key)
+                    if not confirmed:
+                        unconfirmed_expired_wanted.add(key)
             if wanted:
                 for job_id in jobs:
                     if not wanted:
@@ -258,12 +282,13 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                             candidate = idempotency_key(chat_id, job_id, index)
                             if candidate in wanted:
                                 wanted.discard(candidate)
-                                keep.add(candidate)
+                                expired_wanted.discard(candidate)
+                                unconfirmed_expired_wanted.discard(candidate)
                                 matched.add(candidate)
                         await asyncio.sleep(0)
                         if not wanted:
                             break
-            if wanted and any(not confirmed_by_key[key] for key in wanted):
+            if unconfirmed_expired_wanted and any(matched_by_job.values()):
                 insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
                 for job_id, matched in matched_by_job.items():
                     if not matched:
@@ -277,7 +302,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                         )
                         .on_conflict_do_nothing(index_elements=[completion_t.c.job_id])
                     )
-            delete_keys.extend(sorted(wanted))
+            delete_keys = ordinary_delete + sorted(expired_wanted)
             if delete_keys:
                 await delete_legacy_keys(delete_keys)
 
