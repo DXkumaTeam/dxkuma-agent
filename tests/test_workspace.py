@@ -53,6 +53,53 @@ def test_delegate_generation_refreshes_chat_activity_before_prune(tmp_path) -> N
     assert previous.is_dir()
 
 
+async def test_cleanup_before_prune_active_keeps_running_delegate(
+    tmp_path,
+) -> None:
+    from sqlalchemy import update
+
+    from dxkuma_agent.runner.workspace import ensure_delegate, prune_active
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db_path = tmp_path / "workspace-cleanup-active.db"
+    db_a = Database(f"sqlite+aiosqlite:///{db_path}")
+    db_b = Database(f"sqlite+aiosqlite:///{db_path}")
+    await db_a.create_all()
+    try:
+        chat = ChatKey("onebot12", Scope.GROUP, "delegate-cleanup-running")
+        now = datetime.now(UTC)
+        task_id = await SqlDelegate(db_a).create(
+            str(chat),
+            "后台任务",
+            lease_until=now + timedelta(hours=1),
+        )
+        generation = ensure_delegate(tmp_path, chat, task_id)
+        stamp = (now - timedelta(days=40)).timestamp()
+        os.utime(path_for(tmp_path, chat), (stamp, stamp))
+        async with db_a.session() as s:
+            await s.execute(
+                update(dt_t)
+                .where(dt_t.c.id == task_id)
+                .values(created_at=now - timedelta(days=40))
+            )
+        before = now - timedelta(days=30)
+
+        await cleanup(db_b, NoopVectors(), days=30)
+        assert await SqlDelegate(db_a).by_id(task_id) is not None
+        assert await prune_active(db_b, tmp_path, before) == 0
+        assert generation.is_dir()
+        assert path_for(tmp_path, chat).is_dir()
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()
+
+
 async def test_prune_active_excludes_running_delegate_from_other_instance(
     tmp_path,
 ) -> None:

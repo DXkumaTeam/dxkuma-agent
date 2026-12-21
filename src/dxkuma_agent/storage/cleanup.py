@@ -608,6 +608,9 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     removed += result.rowcount or 0
                     continue
                 stmt = delete(table).where(table.c.created_at < cutoff)
+                if table.name == "delegate_task":
+                    # 仍在运行的委托行由工作目录保护依赖；定期清理只删终态旧行。
+                    stmt = stmt.where(table.c.state != "running")
                 if table.name in {"job_completion", "job_recovery"}:
                     stmt = stmt.where(
                         ~and_(
