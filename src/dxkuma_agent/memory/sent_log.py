@@ -85,6 +85,14 @@ class SentLog(Protocol):
 
     async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]: ...
 
+    async def legacy_mark_page(
+        self,
+        chat_id: str,
+        *,
+        after_key: str | None = None,
+        limit: int = 512,
+    ) -> list[SentMark]: ...
+
     async def by_message(self, message_id: str) -> SentRecord | None: ...
 
     async def by_key(self, key: str) -> SentRecord | None: ...
@@ -149,11 +157,33 @@ class InMemorySentLog:
         ]
 
     async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]:
-        return [
-            SentMark(key=r.key, round_id=r.round_id, confirmed=r.confirmed)
-            for r in self._rows.values()
-            if r.chat_id == chat_id and r.job_id is None
-        ]
+        marks = []
+        after: str | None = None
+        while True:
+            page = await self.legacy_mark_page(chat_id, after_key=after, limit=512)
+            if not page:
+                return marks
+            marks.extend(page)
+            after = page[-1].key
+
+    async def legacy_mark_page(
+        self,
+        chat_id: str,
+        *,
+        after_key: str | None = None,
+        limit: int = 512,
+    ) -> list[SentMark]:
+        marks = sorted(
+            (
+                SentMark(key=r.key, round_id=r.round_id, confirmed=r.confirmed)
+                for r in self._rows.values()
+                if r.chat_id == chat_id and r.job_id is None
+            ),
+            key=lambda mark: mark.key,
+        )
+        if after_key is not None:
+            marks = [mark for mark in marks if mark.key > after_key]
+        return marks[:limit]
 
     async def by_message(self, message_id: str) -> SentRecord | None:
         return next(

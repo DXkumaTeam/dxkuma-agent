@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from sqlalchemy import RowMapping, delete, select
 from sqlalchemy.exc import IntegrityError
 
@@ -88,27 +90,46 @@ class SqlSentLog:
             return [self._record(r) for r in rows]
 
     async def legacy_marks_by_chat(self, chat_id: str) -> list[SentMark]:
+        marks: list[SentMark] = []
+        after: str | None = None
+        while True:
+            page = await self.legacy_mark_page(chat_id, after_key=after, limit=512)
+            if not page:
+                return marks
+            marks.extend(page)
+            after = page[-1].key
+            await asyncio.sleep(0)
+
+    async def legacy_mark_page(
+        self,
+        chat_id: str,
+        *,
+        after_key: str | None = None,
+        limit: int = 512,
+    ) -> list[SentMark]:
+        stmt = (
+            select(
+                sent.c.key,
+                sent.c.round_id,
+                sent.c.message_id,
+                sent.c.delivered,
+            )
+            .where(sent.c.chat_id == chat_id)
+            .where(sent.c.job_id.is_(None))
+        )
+        if after_key is not None:
+            stmt = stmt.where(sent.c.key > after_key)
+        stmt = stmt.order_by(sent.c.key).limit(limit)
         async with self._db.session() as s:
-            rows = (
-                await s.execute(
-                    select(
-                        sent.c.key,
-                        sent.c.round_id,
-                        sent.c.message_id,
-                        sent.c.delivered,
-                    )
-                    .where(sent.c.chat_id == chat_id)
-                    .where(sent.c.job_id.is_(None))
-                )
-            ).mappings()
-            return [
-                SentMark(
-                    key=r["key"],
-                    round_id=r["round_id"],
-                    confirmed=bool(r["delivered"]) or r["message_id"] is not None,
-                )
-                for r in rows
-            ]
+            rows = (await s.execute(stmt)).mappings().all()
+        return [
+            SentMark(
+                key=r["key"],
+                round_id=r["round_id"],
+                confirmed=bool(r["delivered"]) or r["message_id"] is not None,
+            )
+            for r in rows
+        ]
 
     async def latest_message(self, chat_id: str) -> str | None:
         async with self._db.session() as s:

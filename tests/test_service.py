@@ -5697,3 +5697,53 @@ async def test_cleanup_drops_unrelated_legacy_rows_and_keeps_active_high_index()
     finally:
         await db.dispose()
     assert remaining == [own_key]
+
+
+async def test_sql_legacy_sent_scan_fetches_in_pages() -> None:
+    from sqlalchemy import event as sql_event
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(__import__("datetime").UTC)
+    rows = [
+        {
+            "key": idempotency_key(chat_id, f"other-{i}", 0),
+            "round_id": f"other-round-{i}",
+            "chat_id": chat_id,
+            "job_id": None,
+            "message_id": f"out-{i}",
+            "delivered": True,
+            "content": "旧作业",
+            "expects_reply": False,
+            "recalled": False,
+            "edit_count": 0,
+            "created_at": now,
+        }
+        for i in range(3000)
+    ]
+    async with db.session() as s:
+        await s.execute(sent_t.insert(), rows)
+    selects: list[str] = []
+
+    def track(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "FROM sent" in (
+            statement
+        ):
+            selects.append(statement)
+
+    sql_event.listen(db._engine.sync_engine, "after_cursor_execute", track)
+    svc, _ = service(JobSender(), db=db, sent_log=SqlSentLog(db))
+    try:
+        state = await svc._job_send_state(chat_id, "fresh-paged")
+    finally:
+        sql_event.remove(db._engine.sync_engine, "after_cursor_execute", track)
+        await svc.close()
+        await db.dispose()
+    assert state is None
+    assert len(selects) >= 5
