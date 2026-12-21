@@ -432,3 +432,106 @@ def test_0040_downgrade_restores_full_audit_payload_for_0039() -> None:
         assert json.loads(restored["journal_profiles"]) == [{"key": "k", "value": "v"}]
         assert restored["journal_owner_token"] == "tok-2"
         assert restored["journal_forget_version"] == 2
+
+
+def test_backfill_job_recovery_keeps_one_execution_identity_across_batches() -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    def seed(conn) -> None:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        newer = {
+            "job_id": "j1",
+            "round_id": "round-new",
+            "pending_outcome": "silent",
+            "payload": {"events": [{"description": "新正文"}]},
+            "senders": [["u1", "新"]],
+            "profiles": [{"key": "k", "value": "new"}],
+            "owner_token": "tok-new",
+            "forget_version": 1,
+        }
+        older = {
+            "job_id": "j1",
+            "round_id": "round-old",
+            "pending_outcome": "memory_failed",
+            "payload": {"events": [{"description": "旧正文"}]},
+            "senders": [["u1", "旧"]],
+            "profiles": [{"key": "k", "value": "old"}],
+            "owner_token": "tok-old",
+            "forget_version": 0,
+        }
+        conn.execute(
+            audit_t.insert(),
+            [
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                    "payload": newer,
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": older,
+                },
+            ],
+        )
+
+    def read(conn) -> dict:
+        row = (
+            conn.execute(
+                sa.text(
+                    "SELECT journal_round_id, journal_pending_outcome, "
+                    "journal_payload, journal_senders, journal_profiles, "
+                    "journal_owner_token, journal_forget_version, journal_at "
+                    "FROM job_recovery WHERE job_id = 'j1'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        result = dict(row)
+        for column in (
+            "journal_payload",
+            "journal_senders",
+            "journal_profiles",
+        ):
+            value = result[column]
+            if isinstance(value, str):
+                result[column] = json.loads(value)
+        return result
+
+    for batches in ([1], [1000], [1, 1000, 1]):
+        engine = sa.create_engine("sqlite://")
+        with engine.begin() as conn:
+            seed(conn)
+            for size in batches:
+                backfill_job_recovery(conn, batch_size=size)
+            row = read(conn)
+            traces = conn.execute(
+                sa.text(
+                    "SELECT payload FROM audit WHERE kind = 'job_pending_recovery' "
+                    "ORDER BY id"
+                )
+            ).all()
+        assert row["journal_round_id"] == "round-new", batches
+        assert row["journal_pending_outcome"] == "silent", batches
+        assert row["journal_payload"] == {"events": [{"description": "新正文"}]}, (
+            batches
+        )
+        assert row["journal_senders"] == [["u1", "新"]], batches
+        assert row["journal_profiles"] == [{"key": "k", "value": "new"}], batches
+        assert row["journal_owner_token"] == "tok-new", batches
+        assert row["journal_forget_version"] == 1, batches
+        assert {json.loads(body)["round_id"] for (body,) in traces} == {
+            "round-new",
+            "round-old",
+        }, batches
+        for (body,) in traces:
+            assert "payload" not in json.loads(body)

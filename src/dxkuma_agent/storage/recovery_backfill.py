@@ -70,6 +70,65 @@ def _summary(kind: str, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _mapping(kind: str) -> dict[str, str]:
+    return _STARTED_FIELDS if kind == _STARTED else _JOURNAL_FIELDS
+
+
+def _is_complete(kind: str, payload: dict[str, Any]) -> bool:
+    if kind == _STARTED:
+        return "owner_token" in payload
+    return any(
+        key in payload for key in ("payload", "senders", "profiles", "owner_token")
+    )
+
+
+def _field_view(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    mapping = _mapping(kind)
+    return {source: payload[source] for source in mapping if source in payload}
+
+
+def _canonical(view: dict[str, Any]) -> str:
+    present = {key: value for key, value in view.items() if value is not None}
+    return json.dumps(present, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _ts_key(ts: Any) -> float:
+    value = _as_datetime(ts)
+    if value is None:
+        return float("-inf")
+    if not isinstance(value, datetime):
+        return float("-inf")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    else:
+        value = value.astimezone(UTC)
+    return value.timestamp()
+
+
+def _record_order(
+    kind: str, ts: Any, payload: dict[str, Any], *, complete: bool | None = None
+) -> tuple[int, float, str]:
+    if complete is None:
+        complete = _is_complete(kind, payload)
+    return (1 if complete else 0, _ts_key(ts), _canonical(payload))
+
+
+def _earlier(current: Any, incoming: Any) -> Any:
+    if incoming is None:
+        return current
+    if current is None or _ts_key(incoming) < _ts_key(current):
+        return incoming
+    return current
+
+
+def _later(current: Any, incoming: Any) -> Any:
+    if incoming is None:
+        return current
+    if current is None or _ts_key(incoming) > _ts_key(current):
+        return incoming
+    return current
+
+
 def _merge_incoming(
     entries: dict[str, dict[str, Any]],
     job_id: str,
@@ -83,59 +142,120 @@ def _merge_incoming(
         job_id,
         {
             "chat_id": chat_id,
-            "created_at": ts,
-            "updated_at": ts,
-            "started_at": None,
-            "started": {},
-            "journal_at": None,
-            "journal": {},
+            "created_at": None,
+            "updated_at": None,
+            "started": None,
+            "journal": None,
         },
     )
     entry["chat_id"] = chat_id
-    if ts is not None:
-        created = entry.get("created_at")
-        updated = entry.get("updated_at")
-        if created is None or ts < created:
-            entry["created_at"] = ts
-        if updated is None or ts > updated:
-            entry["updated_at"] = ts
-        if kind == _STARTED:
-            if entry["started_at"] is None or ts > entry["started_at"]:
-                entry["started_at"] = ts
-        else:
-            if entry["journal_at"] is None or ts > entry["journal_at"]:
-                entry["journal_at"] = ts
-    mapping = _STARTED_FIELDS if kind == _STARTED else _JOURNAL_FIELDS
-    target = entry["started" if kind == _STARTED else "journal"]
-    for source, column in mapping.items():
-        if source in payload:
-            target[column] = payload[source]
+    entry["created_at"] = _earlier(entry["created_at"], ts)
+    entry["updated_at"] = _later(entry["updated_at"], ts)
+    fields = _field_view(kind, payload)
+    complete = _is_complete(kind, payload)
+    record = {
+        "at": ts,
+        "fields": fields,
+        "order": _record_order(kind, ts, fields, complete=complete),
+    }
+    side = "started" if kind == _STARTED else "journal"
+    current = entry[side]
+    if current is None or record["order"] > current["order"]:
+        entry[side] = record
+
+
+def _existing_payload(kind: str, row: dict[str, Any]) -> dict[str, Any]:
+    if kind == _STARTED:
+        return {
+            "round_id": row.get("started_round_id"),
+            "owner_token": row.get("started_owner_token"),
+            "forget_version": row.get("started_forget_version"),
+        }
+    return {
+        "round_id": row.get("journal_round_id"),
+        "pending_outcome": row.get("journal_pending_outcome"),
+        "payload": _decode_json(row.get("journal_payload")),
+        "senders": _decode_json(row.get("journal_senders")),
+        "profiles": _decode_json(row.get("journal_profiles")),
+        "owner_token": row.get("journal_owner_token"),
+        "forget_version": row.get("journal_forget_version"),
+    }
+
+
+def _existing_side(
+    kind: str, row: dict[str, Any]
+) -> tuple[dict[str, Any], Any, bool, bool]:
+    payload = _existing_payload(kind, row)
+    mapping = _mapping(kind)
+    columns = {source: mapping[source] for source in mapping}
+    if kind == _STARTED:
+        at_column = "started_at"
+        complete = row.get("started_owner_token") is not None
+    else:
+        at_column = "journal_at"
+        complete = any(
+            row.get(columns[source]) is not None
+            for source in ("payload", "senders", "profiles", "owner_token")
+        )
+    at = _as_datetime(row.get(at_column))
+    present = at is not None or any(
+        row.get(column) is not None for column in columns.values()
+    )
+    return payload, at, complete, present
 
 
 def _apply_side(
-    existing: dict[str, Any],
+    kind: str,
+    current: dict[str, Any],
     *,
-    at_column: str,
-    fields: dict[str, Any],
-    incoming_at: Any,
+    incoming_side: dict[str, Any],
     changes: dict[str, Any],
 ) -> None:
-    previous_at = _as_datetime(existing.get(at_column))
-    incoming_is_newer = (
-        incoming_at is None or previous_at is None or incoming_at >= previous_at
-    )
-    for column, value in fields.items():
-        previous = _decode_json(existing.get(column))
-        if (incoming_is_newer or previous is None) and previous != value:
-            changes[column] = value
-            existing[column] = value
-    if (
-        incoming_at is not None
-        and (previous_at is None or incoming_at >= previous_at)
-        and previous_at != incoming_at
-    ):
-        changes[at_column] = incoming_at
-        existing[at_column] = incoming_at
+    mapping = _mapping(kind)
+    payload, at, complete, present = _existing_side(kind, current)
+    fields = incoming_side["fields"]
+    incoming_order = incoming_side["order"]
+    if not present:
+        for source, column in mapping.items():
+            if source in fields:
+                changes[column] = fields[source]
+                current[column] = fields[source]
+        if incoming_side["at"] is not None:
+            at_column = "started_at" if kind == _STARTED else "journal_at"
+            changes[at_column] = incoming_side["at"]
+            current[at_column] = incoming_side["at"]
+        return
+    existing_order = _record_order(kind, at, payload, complete=complete)
+    if incoming_order > existing_order:
+        incoming_complete = _is_complete(kind, fields)
+        for source, column in mapping.items():
+            if incoming_complete:
+                value = fields.get(source)
+            elif source in fields:
+                value = fields[source]
+            else:
+                continue
+            if current.get(column) != value:
+                changes[column] = value
+                current[column] = value
+        if incoming_side["at"] is not None:
+            at_column = "started_at" if kind == _STARTED else "journal_at"
+            if _as_datetime(current.get(at_column)) != incoming_side["at"]:
+                changes[at_column] = incoming_side["at"]
+                current[at_column] = incoming_side["at"]
+        return
+    if not complete:
+        # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次。
+        for source, column in mapping.items():
+            if source in fields and current.get(column) is None:
+                value = fields[source]
+                if value is not None:
+                    changes[column] = value
+                    current[column] = value
+        if at is None and incoming_side["at"] is not None:
+            at_column = "started_at" if kind == _STARTED else "journal_at"
+            changes[at_column] = incoming_side["at"]
+            current[at_column] = incoming_side["at"]
 
 
 def _merge_existing(
@@ -174,28 +294,32 @@ def _merge_existing(
         current["chat_id"] = incoming["chat_id"]
     created = _as_datetime(current.get("created_at"))
     incoming_created = incoming.get("created_at")
-    if incoming_created is not None and (created is None or incoming_created < created):
+    if incoming_created is not None and (
+        created is None or _ts_key(incoming_created) < _ts_key(created)
+    ):
         changes["created_at"] = incoming_created
         current["created_at"] = incoming_created
     updated = _as_datetime(current.get("updated_at"))
     incoming_updated = incoming.get("updated_at")
-    if incoming_updated is not None and (updated is None or incoming_updated > updated):
+    if incoming_updated is not None and (
+        updated is None or _ts_key(incoming_updated) > _ts_key(updated)
+    ):
         changes["updated_at"] = incoming_updated
         current["updated_at"] = incoming_updated
-    _apply_side(
-        current,
-        at_column="started_at",
-        fields=incoming["started"],
-        incoming_at=incoming.get("started_at"),
-        changes=changes,
-    )
-    _apply_side(
-        current,
-        at_column="journal_at",
-        fields=incoming["journal"],
-        incoming_at=incoming.get("journal_at"),
-        changes=changes,
-    )
+    if incoming.get("started") is not None:
+        _apply_side(
+            _STARTED,
+            current,
+            incoming_side=incoming["started"],
+            changes=changes,
+        )
+    if incoming.get("journal") is not None:
+        _apply_side(
+            _JOURNAL,
+            current,
+            incoming_side=incoming["journal"],
+            changes=changes,
+        )
     return changes
 
 
@@ -207,12 +331,19 @@ def _insert_values(incoming: dict[str, Any], job_id: str) -> dict[str, Any]:
         "created_at": incoming.get("created_at") or now,
         "updated_at": incoming.get("updated_at") or now,
     }
-    if incoming.get("started_at") is not None:
-        values["started_at"] = incoming["started_at"]
-    values.update(incoming["started"])
-    if incoming.get("journal_at") is not None:
-        values["journal_at"] = incoming["journal_at"]
-    values.update(incoming["journal"])
+    for kind, side_name, mapping in (
+        (_STARTED, "started", _STARTED_FIELDS),
+        (_JOURNAL, "journal", _JOURNAL_FIELDS),
+    ):
+        side = incoming.get(side_name)
+        if side is None:
+            continue
+        at_column = "started_at" if kind == _STARTED else "journal_at"
+        if side["at"] is not None:
+            values[at_column] = side["at"]
+        for source, column in mapping.items():
+            if source in side["fields"]:
+                values[column] = side["fields"][source]
     return values
 
 
