@@ -272,3 +272,65 @@ async def test_sdk_runner_cancel_reports_interrupt_failure(
     else:
         assert "Timeout" in exc.interrupt_error
     assert "Timeout" in exc.result_error
+
+
+async def test_sdk_runner_interrupts_even_if_client_swallows_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {"input_tokens": 4, "output_tokens": 5}
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.started = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.swallowed = asyncio.Event()
+            self.interrupt_called = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            self.interrupt_called = True
+            self.interrupted.set()
+
+        def receive_response(self):
+            async def stream():
+                self.started.set()
+                try:
+                    await self.interrupted.wait()
+                except asyncio.CancelledError:
+                    self.swallowed.set()
+                    return
+                yield FakeMessage()
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, timeout=5)
+    assert client.interrupt_called is True
+    assert not client.swallowed.is_set()
+    exc = caught.value
+    assert getattr(exc, "tokens", 0) == 9
+    assert getattr(exc, "interrupt_ok", None) is True
+    assert getattr(exc, "result_drained", None) is True
