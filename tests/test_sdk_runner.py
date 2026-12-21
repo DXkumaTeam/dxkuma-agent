@@ -335,3 +335,71 @@ async def test_sdk_runner_interrupts_even_if_client_swallows_cancel(
     assert getattr(exc, "tokens", 0) == 9
     assert getattr(exc, "interrupt_ok", None) is True
     assert getattr(exc, "result_drained", None) is True
+
+
+async def test_sdk_runner_cancel_finalization_bounded_when_reader_swallows_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+    release = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.started = asyncio.Event()
+            self.swallowed = asyncio.Event()
+            self.interrupt_called = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            self.interrupt_called = True
+
+        def receive_response(self):
+            async def stream():
+                self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.swallowed.set()
+                    await release.wait()
+                if False:
+                    yield None
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_READER_CANCEL_TIMEOUT", 0.05, raising=False)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.started.wait(), timeout=5)
+    task.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        release.set()
+        if not task.done():
+            try:
+                await task
+            except BaseException:
+                pass
+    assert client.interrupt_called is True
+    assert client.swallowed.is_set()
+    exc = caught.value
+    assert getattr(exc, "interrupt_ok", None) is True
+    assert getattr(exc, "result_drained", None) is False
+    assert getattr(exc, "result_error", None) is not None

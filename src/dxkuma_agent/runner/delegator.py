@@ -31,6 +31,7 @@ DELEGATE_POLL_SECONDS = 0.05
 DELEGATE_CANCEL_WAIT_SECONDS = 5.0
 SDK_INTERRUPT_TIMEOUT = 2.0
 SDK_RESULT_DRAIN_TIMEOUT = 2.0
+SDK_READER_CANCEL_TIMEOUT = 0.5
 
 # 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
 # 工作目录与 Callback 元数据据此区分不同代次。
@@ -74,6 +75,27 @@ def _attach_usage(exc: BaseException, usage: Usage) -> None:
     target.cache_creation = usage.cache_creation
 
 
+def _silence_reader(reader: asyncio.Task[Any]) -> None:
+    def done(finished: asyncio.Task[Any]) -> None:
+        if not finished.cancelled():
+            with suppress(BaseException):
+                finished.exception()
+
+    reader.add_done_callback(done)
+
+
+async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
+    if reader.done():
+        return
+    reader.cancel()
+    timeout = min(SDK_READER_CANCEL_TIMEOUT, SDK_RESULT_DRAIN_TIMEOUT)
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.shield(reader)
+    except BaseException:
+        _silence_reader(reader)
+
+
 async def _cancel_sdk_call(
     client: Any,
     reader: asyncio.Task[Any] | None,
@@ -103,9 +125,7 @@ async def _cancel_sdk_call(
                 result_drained = True
             except TimeoutError:
                 result_error = "TimeoutError: interrupt result drain timed out"
-                reader.cancel()
-                with suppress(BaseException):
-                    await reader
+                await _cancel_reader_bounded(reader)
             except BaseException as err:
                 result_error = f"{type(err).__name__}: {err}"[:300]
                 if reader.done() and not reader.cancelled():
@@ -165,9 +185,7 @@ def sdk_runner(
                 raise
             except Exception as exc:
                 if reader is not None and not reader.done():
-                    reader.cancel()
-                    with suppress(BaseException):
-                        await reader
+                    await _cancel_reader_bounded(reader)
                 _attach_usage(exc, usage)
                 raise
         raise AssertionError("unreachable")
