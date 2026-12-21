@@ -1438,6 +1438,7 @@ class RoundService:
             if self._db is not None
             else None
         )
+        tx.forget_version = forget_version_start
         rnd.start(self._wall_seconds)
         note = await self._note_for(batch.chat_id) if self._note_for else None
         if light:
@@ -1778,6 +1779,10 @@ class RoundService:
                 except Exception as exc:
                     await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
+        if self._db is not None and forget_version_start is not None and not forgotten:
+            forgotten = (
+                await forget_version(self._db, rnd.chat_id) != forget_version_start
+            )
         if self._db and not ephemeral and not ownership_lost and not forgotten:
             chat = batch.events[0].chat
             can_embed = self._vectors is not None and self._embedder is not None
@@ -1816,14 +1821,17 @@ class RoundService:
             ]
             try:
                 with embed_meter() as meter:
-                    await write_archive(
+                    archived = await write_archive(
                         self._db,
                         entries,
                         vectors=self._vectors if embed_archive else None,
                         embedder=self._embedder if embed_archive else None,
                         threshold=self._cfg.archive_threshold,
                         model=self._cfg.embed_model,
+                        forget_version=forget_version_start,
                     )
+                if entries and archived == 0:
+                    forgotten = True
                 if meter[0] and self._cost is not None:
                     await self._cost.add(
                         "embedding",

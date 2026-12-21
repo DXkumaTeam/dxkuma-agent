@@ -11,6 +11,7 @@ from sqlalchemy import RowMapping, select
 from dxkuma_agent.memory.embedding import Embedder
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.tables import archive as archive_t
 from dxkuma_agent.storage.tables import archive_failure as fail_t
 from dxkuma_agent.storage.tables import archive_hold as hold_t
@@ -66,6 +67,14 @@ async def _failure(s, chat_id: str, *, ok: bool, threshold: int) -> bool:
     return failed
 
 
+async def _version_current(
+    db: Database, s, chat_id: str, forget_version: int | None
+) -> bool:
+    if forget_version is None:
+        return True
+    return await lock_forget_version(db, s, chat_id) == forget_version
+
+
 async def write_archive(
     db: Database,
     entries: list[ArchiveEntry],
@@ -75,6 +84,7 @@ async def write_archive(
     collection: str = "checkpoint",
     threshold: int = 3,
     model: str = "",
+    forget_version: int | None = None,
 ) -> int:
     if not entries:
         return 0
@@ -82,6 +92,8 @@ async def write_archive(
     try:
         recorded = [(uuid.uuid4().hex, e) for e in entries]
         async with db.session() as s:
+            if not await _version_current(db, s, chat_id, forget_version):
+                return 0
             for row_id, e in recorded:
                 await s.execute(
                     archive_t.insert().values(
@@ -109,6 +121,8 @@ async def write_archive(
             vectors_batch = []
         if vectors and vectors_batch:
             async with db.session() as s:
+                if not await _version_current(db, s, chat_id, forget_version):
+                    return 0
                 for (row_id, e), vector in zip(recorded, vectors_batch, strict=True):
                     await vectors.upsert(
                         collection,
@@ -129,6 +143,8 @@ async def write_archive(
                         .values(embedded=True)
                     )
         async with db.session() as s:
+            if not await _version_current(db, s, chat_id, forget_version):
+                return 0
             await _failure(s, chat_id, ok=True, threshold=threshold)
         return len(entries)
     except Exception:

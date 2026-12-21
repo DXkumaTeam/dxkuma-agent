@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from dxkuma_agent.memory.sent_log import DuplicateSend, SentMark, SentRecord
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version_in
 from dxkuma_agent.storage.tables import sent
 
 
@@ -26,6 +27,7 @@ class SqlSentLog:
         expects_reply: bool = False,
         quote_message_id: str | None = None,
         job_id: str | None = None,
+        forget_version: int | None = None,
     ) -> SentRecord:
         row = sent.insert().values(
             key=key,
@@ -38,6 +40,21 @@ class SqlSentLog:
         )
         try:
             async with self._db.session() as s:
+                if (
+                    forget_version is not None
+                    and await lock_forget_version(self._db, s, chat_id)
+                    != forget_version
+                ):
+                    return SentRecord(
+                        key=key,
+                        round_id=round_id,
+                        chat_id=chat_id,
+                        message_id=None,
+                        content=content,
+                        expects_reply=expects_reply,
+                        quote_message_id=quote_message_id,
+                        job_id=job_id,
+                    )
                 await s.execute(row)
         except IntegrityError as exc:
             raise DuplicateSend(key) from exc
@@ -52,8 +69,22 @@ class SqlSentLog:
             job_id=job_id,
         )
 
-    async def commit(self, key: str, message_id: str | None) -> None:
+    async def commit(
+        self,
+        key: str,
+        message_id: str | None,
+        *,
+        forget_version: int | None = None,
+    ) -> None:
         async with self._db.session() as s:
+            if forget_version is not None:
+                chat_id = (
+                    await s.execute(select(sent.c.chat_id).where(sent.c.key == key))
+                ).scalar_one_or_none()
+                if chat_id is None:
+                    return
+                if await read_forget_version_in(s, chat_id) != forget_version:
+                    return
             await s.execute(
                 sent.update()
                 .where(sent.c.key == key)

@@ -41,6 +41,7 @@ class RoundTransaction:
         self._idempotency_scope = idempotency_scope
         self._owner_check = owner_check
         self._owner_check_in = owner_check_in
+        self.forget_version: int | None = None
         self._index = 0
         self._degraded = False
         self.interrupted = False
@@ -102,6 +103,7 @@ class RoundTransaction:
                     expects_reply=expects_reply,
                     quote_message_id=quote_message_id,
                     job_id=self._idempotency_scope,
+                    forget_version=self.forget_version,
                 )
             except BaseException:
                 self.round.sends = max(0, self.round.sends - 1)
@@ -109,7 +111,9 @@ class RoundTransaction:
         return key
 
     async def sent(self, key: str, message_id: str | None = None) -> None:
-        await self.sent_log.commit(key, message_id)
+        await self.sent_log.commit(
+            key, message_id, forget_version=self.forget_version
+        )
 
     async def _release(self, key: str) -> bool:
         async with self._lock:

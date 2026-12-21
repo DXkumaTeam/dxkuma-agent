@@ -233,6 +233,137 @@ async def test_inflight_ordinary_round_after_forget_skips_old_event_write() -> N
     assert archived == []
 
 
+async def test_inflight_ordinary_forget_without_commit_does_not_archive() -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Raises:
+        async def execute(
+            self,
+            round: Round,
+            events: list[InboundEvent],
+            tx: RoundTransaction,
+            note: str | None = None,
+            preamble: str = "",
+            energy: float = 0.0,
+            unlock: float = 1.0,
+        ) -> None:
+            started.set()
+            await release.wait()
+            raise RuntimeError("sdk died")
+
+    svc, _ = service(Raises(), db=db)
+    try:
+        await svc.submit(event())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await forget_chat(db, FakeVectors(), str(event().chat))
+        release.set()
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            archived = (await s.execute(select(archive_t))).all()
+    finally:
+        release.set()
+        await svc.close()
+        await db.dispose()
+    assert archived == []
+
+
+async def test_inflight_ordinary_forget_then_real_sent_log_keeps_no_sent_row() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class SendAfterForget:
+        async def execute(
+            self,
+            round: Round,
+            events: list[InboundEvent],
+            tx: RoundTransaction,
+            note: str | None = None,
+            preamble: str = "",
+            energy: float = 0.0,
+            unlock: float = 1.0,
+        ) -> None:
+            started.set()
+            await release.wait()
+            key = await tx.send("hey")
+            await tx.sent(key, "out1")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hey",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="out1",
+                            content="hey",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                        )
+                    ],
+                )
+            )
+
+    svc, _ = service(SendAfterForget(), db=db, sent_log=SqlSentLog(db))
+    try:
+        await svc.submit(event())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await forget_chat(db, FakeVectors(), str(event().chat))
+        release.set()
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            sent_rows = (await s.execute(select(sent_t.c.content))).scalars().all()
+    finally:
+        release.set()
+        await svc.close()
+        await db.dispose()
+    assert sent_rows == []
+
+
+async def test_forget_between_core_commit_and_archive_skips_archive(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    original_write = service_mod.write_archive
+
+    async def forget_then_write(db_arg, entries, **kwargs):
+        await forget_chat(db_arg, FakeVectors(), str(event().chat))
+        return await original_write(db_arg, entries, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_archive", forget_then_write)
+    svc, _ = service(Committer(), db=db)
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            archived = (await s.execute(select(archive_t))).all()
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert archived == []
+
+
 async def test_callback_round_does_not_archive_synthetic_turn() -> None:
     from dxkuma_agent.storage.tables import archive as archive_t
 

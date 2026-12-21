@@ -108,9 +108,16 @@ class SentLog(Protocol):
         expects_reply: bool = False,
         quote_message_id: str | None = None,
         job_id: str | None = None,
+        forget_version: int | None = None,
     ) -> SentRecord: ...
 
-    async def commit(self, key: str, message_id: str | None) -> None: ...
+    async def commit(
+        self,
+        key: str,
+        message_id: str | None,
+        *,
+        forget_version: int | None = None,
+    ) -> None: ...
 
     async def release(self, key: str) -> None: ...
 
@@ -159,6 +166,7 @@ class InMemorySentLog:
         expects_reply: bool = False,
         quote_message_id: str | None = None,
         job_id: str | None = None,
+        forget_version: int | None = None,
     ) -> SentRecord:
         if key in self._rows:
             raise DuplicateSend(key)
@@ -175,7 +183,13 @@ class InMemorySentLog:
         self._rows[key] = rec
         return rec
 
-    async def commit(self, key: str, message_id: str | None) -> None:
+    async def commit(
+        self,
+        key: str,
+        message_id: str | None,
+        *,
+        forget_version: int | None = None,
+    ) -> None:
         self._rows[key].message_id = message_id
         self._rows[key].delivered = True
 
