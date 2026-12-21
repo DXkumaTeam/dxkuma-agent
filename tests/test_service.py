@@ -6442,3 +6442,110 @@ async def test_cleanup_preserves_recoverable_state_when_marking_uncertain(
                 assert completion.forget_version == 0
         finally:
             await db.dispose()
+
+
+async def test_cleanup_real_scan_does_not_block_concurrent_lease_renewal(
+    tmp_path,
+) -> None:
+    import time
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    path = tmp_path / "cleanup-lock.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    job_rows = []
+    sent_rows = []
+    for i in range(5):
+        chat_id = f"lock-chat-{i}"
+        job_id = f"lock-job-{i}"
+        job_rows.append(
+            {
+                "id": job_id,
+                "kind": "linger",
+                "chat_id": chat_id,
+                "fire_at": now + timedelta(hours=1),
+                "payload": {},
+                "state": "pending",
+                "attempts": 0,
+            }
+        )
+        sent_rows.append(
+            {
+                "key": idempotency_key(chat_id, job_id, 1 << 20),
+                "round_id": f"over-{i}",
+                "chat_id": chat_id,
+                "job_id": None,
+                "message_id": None,
+                "delivered": False,
+                "content": "超界未确认",
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+    async with db.session() as s:
+        await s.execute(job_t.insert(), job_rows)
+        await s.execute(sent_t.insert(), sent_rows)
+    db_renew = Database(dsn)
+    store = SqlDelegate(db_renew)
+    task_id = await store.create(
+        "renew-chat",
+        "p",
+        owner_id="renew-owner",
+        lease_until=now + timedelta(hours=1),
+    )
+    stop = asyncio.Event()
+    ready = asyncio.Event()
+    errors: list[str] = []
+    attempts = 0
+    max_latency = 0.0
+
+    async def renew_loop() -> None:
+        nonlocal attempts, max_latency
+        while not stop.is_set():
+            started = time.perf_counter()
+            try:
+                ok = await store.renew(
+                    task_id,
+                    "renew-owner",
+                    lease_until=datetime.now(UTC) + timedelta(hours=1),
+                )
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                ok = False
+            else:
+                if not ok:
+                    errors.append("lost")
+            max_latency = max(max_latency, time.perf_counter() - started)
+            attempts += 1
+            ready.set()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=0.02)
+            except TimeoutError:
+                pass
+
+    renew_task = asyncio.create_task(renew_loop())
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    started_cleanup = time.perf_counter()
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+        elapsed = time.perf_counter() - started_cleanup
+    finally:
+        stop.set()
+        await renew_task
+        await db_renew.dispose()
+        await db.dispose()
+    assert errors == []
+    assert attempts >= 2
+    assert max_latency < 2.0
+    assert elapsed < 60

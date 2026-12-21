@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -147,43 +146,6 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
     return counts
 
 
-async def _legacy_sent_pages(
-    session: AsyncSession, cutoff: datetime
-) -> AsyncIterator[list[Any]]:
-    after_chat: str | None = None
-    after_key: str | None = None
-    while True:
-        stmt = (
-            select(
-                sent_t.c.key,
-                sent_t.c.chat_id,
-                sent_t.c.round_id,
-                sent_t.c.message_id,
-                sent_t.c.delivered,
-            )
-            .where(sent_t.c.job_id.is_(None))
-            .where(sent_t.c.created_at < cutoff)
-        )
-        if after_chat is not None and after_key is not None:
-            stmt = stmt.where(
-                or_(
-                    sent_t.c.chat_id > after_chat,
-                    and_(
-                        sent_t.c.chat_id == after_chat,
-                        sent_t.c.key > after_key,
-                    ),
-                )
-            )
-        stmt = stmt.order_by(sent_t.c.chat_id, sent_t.c.key).limit(512)
-        rows = list((await session.execute(stmt)).mappings().all())
-        if not rows:
-            return
-        yield rows
-        after_chat = rows[-1]["chat_id"]
-        after_key = rows[-1]["key"]
-        await asyncio.sleep(0)
-
-
 async def _mark_job_uncertain(
     db: Database, session: AsyncSession, job_id: str, chat_id: str
 ) -> None:
@@ -287,6 +249,147 @@ async def _mark_job_uncertain(
     )
 
 
+async def _legacy_sent_page(
+    db: Database,
+    cutoff: datetime,
+    after_chat: str | None,
+    after_key: str | None,
+    *,
+    limit: int = 512,
+) -> list[Any]:
+    async with db.session() as s:
+        stmt = select(
+            sent_t.c.key,
+            sent_t.c.chat_id,
+            sent_t.c.round_id,
+            sent_t.c.message_id,
+            sent_t.c.delivered,
+            (sent_t.c.created_at < cutoff).label("expired"),
+        ).where(sent_t.c.job_id.is_(None))
+        if after_chat is not None and after_key is not None:
+            stmt = stmt.where(
+                or_(
+                    sent_t.c.chat_id > after_chat,
+                    and_(
+                        sent_t.c.chat_id == after_chat,
+                        sent_t.c.key > after_key,
+                    ),
+                )
+            )
+        stmt = stmt.order_by(sent_t.c.chat_id, sent_t.c.key).limit(limit)
+        return list((await s.execute(stmt)).mappings().all())
+
+
+async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) -> int:
+    removed = 0
+    for start in range(0, len(keys), 500):
+        batch = keys[start : start + 500]
+        async with db.transaction() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(sent_t)
+                    .where(sent_t.c.created_at < cutoff)
+                    .where(sent_t.c.job_id.is_(None))
+                    .where(sent_t.c.key.in_(batch))
+                ),
+            )
+            removed += result.rowcount or 0
+    return removed
+
+
+async def _decide_active_chat(
+    chat_id: str,
+    jobs: set[str],
+    rows: list[Any],
+    *,
+    max_sends: int,
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """按该 chat 全部现存旧发送证据计算删除键与需持久化的不确定作业。"""
+    wanted: set[str] = set()
+    expired_wanted: set[str] = set()
+    unconfirmed_expired_wanted: set[str] = set()
+    delete_keys: list[str] = []
+    anchors: dict[str, str] = {}
+    for row in rows:
+        key = row["key"]
+        round_id = row["round_id"]
+        expired = bool(row["expired"])
+        confirmed = bool(row["delivered"]) or row["message_id"] is not None
+        if round_id in jobs:
+            anchors.setdefault(round_id, key)
+            continue
+        if is_ordinary_legacy_key(chat_id, round_id, key, max_sends=max_sends):
+            if expired:
+                delete_keys.append(key)
+            continue
+        wanted.add(key)
+        if expired:
+            expired_wanted.add(key)
+            if not confirmed:
+                unconfirmed_expired_wanted.add(key)
+    if wanted:
+        for job_id in jobs:
+            if not wanted:
+                break
+            for start in range(0, LEGACY_INDEX_SEARCH_CAP + 1, 4096):
+                end = min(start + 4096, LEGACY_INDEX_SEARCH_CAP + 1)
+                for index in range(start, end):
+                    candidate = idempotency_key(chat_id, job_id, index)
+                    if candidate in wanted:
+                        wanted.discard(candidate)
+                        expired_wanted.discard(candidate)
+                        unconfirmed_expired_wanted.discard(candidate)
+                        anchors.setdefault(job_id, candidate)
+                await asyncio.sleep(0)
+                if not wanted:
+                    break
+    uncertain_jobs = list(anchors) if unconfirmed_expired_wanted and anchors else []
+    delete_keys.extend(sorted(expired_wanted))
+    return delete_keys, uncertain_jobs, anchors
+
+
+async def _commit_active_chat(
+    db: Database,
+    chat_id: str,
+    delete_keys: list[str],
+    uncertain_jobs: list[str],
+    anchors: dict[str, str],
+    cutoff: datetime,
+) -> int:
+    removed = 0
+    if uncertain_jobs:
+        async with db.transaction() as s:
+            active = {
+                row[0]
+                for row in (
+                    await s.execute(
+                        select(scheduled_job_t.c.id)
+                        .where(scheduled_job_t.c.chat_id == chat_id)
+                        .where(scheduled_job_t.c.state.in_(("pending", "claimed")))
+                    )
+                ).all()
+            }
+            jobs = [job_id for job_id in uncertain_jobs if job_id in active]
+            if jobs:
+                keys = [anchors[job_id] for job_id in jobs]
+                present = {
+                    row[0]
+                    for row in (
+                        await s.execute(
+                            select(sent_t.c.key).where(sent_t.c.key.in_(keys))
+                        )
+                    ).all()
+                }
+                for job_id in jobs:
+                    if anchors[job_id] not in present:
+                        continue
+                    await _mark_job_uncertain(db, s, job_id, chat_id)
+    if delete_keys:
+        removed += await _delete_legacy_batch(db, cutoff, delete_keys)
+    return removed
+
+
 async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=days)
     held = exists(
@@ -314,135 +417,69 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         active_chat_jobs: dict[str, set[str]] = {}
         for job_id, chat_id in active_jobs:
             active_chat_jobs.setdefault(chat_id, set()).add(job_id)
+    removed = 0
+
+    after_chat: str | None = None
+    after_key: str | None = None
+    current_chat: str | None = None
+    current_rows: list[Any] = []
+    pending_delete: list[str] = []
+
+    async def flush_delete() -> None:
+        nonlocal pending_delete, removed
+        if pending_delete:
+            removed += await _delete_legacy_batch(db, cutoff, pending_delete)
+            pending_delete = []
+
+    async def flush_current() -> None:
+        nonlocal current_chat, current_rows, removed
+        if current_chat is None:
+            return
+        if current_chat in active_chat_jobs:
+            delete_keys, uncertain_jobs, anchors = await _decide_active_chat(
+                current_chat,
+                active_chat_jobs[current_chat],
+                current_rows,
+                max_sends=max_sends,
+            )
+            removed += await _commit_active_chat(
+                db,
+                current_chat,
+                delete_keys,
+                uncertain_jobs,
+                anchors,
+                cutoff,
+            )
+        current_chat = None
+        current_rows = []
+
+    while True:
+        page = await _legacy_sent_page(db, cutoff, after_chat, after_key)
+        if not page:
+            break
+        after_chat = page[-1]["chat_id"]
+        after_key = page[-1]["key"]
+        for row in page:
+            chat_id = row["chat_id"]
+            if current_chat is None:
+                current_chat = chat_id
+            elif chat_id != current_chat:
+                await flush_current()
+                current_chat = chat_id
+            if current_chat in active_chat_jobs:
+                current_rows.append(row)
+            elif bool(row["expired"]):
+                pending_delete.append(row["key"])
+                if len(pending_delete) >= 500:
+                    await flush_delete()
+        await asyncio.sleep(0)
+    await flush_current()
+    await flush_delete()
+
+    async with db.transaction() as s:
         active_job_subq = select(scheduled_job_t.c.id).where(
             scheduled_job_t.c.state.in_(("pending", "claimed"))
         )
-        removed = 0
-
-        async def delete_legacy_keys(keys: list[str]) -> None:
-            nonlocal removed
-            for start in range(0, len(keys), 500):
-                batch = keys[start : start + 500]
-                result = cast(
-                    "CursorResult[Any]",
-                    await s.execute(
-                        delete(sent_t)
-                        .where(sent_t.c.created_at < cutoff)
-                        .where(sent_t.c.job_id.is_(None))
-                        .where(sent_t.c.key.in_(batch))
-                    ),
-                )
-                removed += result.rowcount or 0
-
-        async def process_active_chat(
-            chat_id: str, rows: list[tuple[str, str, bool]]
-        ) -> None:
-            nonlocal removed
-            jobs = active_chat_jobs[chat_id]
-            all_rows = (
-                (
-                    await s.execute(
-                        select(
-                            sent_t.c.key,
-                            sent_t.c.round_id,
-                            sent_t.c.message_id,
-                            sent_t.c.delivered,
-                            (sent_t.c.created_at < cutoff).label("expired"),
-                        )
-                        .where(sent_t.c.chat_id == chat_id)
-                        .where(sent_t.c.job_id.is_(None))
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            wanted: set[str] = set()
-            expired_wanted: set[str] = set()
-            unconfirmed_expired_wanted: set[str] = set()
-            ordinary_delete: list[str] = []
-            matched_by_job: dict[str, set[str]] = {}
-            for row in all_rows:
-                key = row["key"]
-                round_id = row["round_id"]
-                expired = bool(row["expired"])
-                confirmed = bool(row["delivered"]) or row["message_id"] is not None
-                if round_id in jobs:
-                    matched_by_job.setdefault(round_id, set()).add(key)
-                    continue
-                if is_ordinary_legacy_key(chat_id, round_id, key, max_sends=max_sends):
-                    if expired:
-                        ordinary_delete.append(key)
-                    continue
-                wanted.add(key)
-                if expired:
-                    expired_wanted.add(key)
-                    if not confirmed:
-                        unconfirmed_expired_wanted.add(key)
-            if wanted:
-                for job_id in jobs:
-                    if not wanted:
-                        break
-                    matched = matched_by_job.setdefault(job_id, set())
-                    for start in range(0, LEGACY_INDEX_SEARCH_CAP + 1, 4096):
-                        end = min(start + 4096, LEGACY_INDEX_SEARCH_CAP + 1)
-                        for index in range(start, end):
-                            candidate = idempotency_key(chat_id, job_id, index)
-                            if candidate in wanted:
-                                wanted.discard(candidate)
-                                expired_wanted.discard(candidate)
-                                unconfirmed_expired_wanted.discard(candidate)
-                                matched.add(candidate)
-                        await asyncio.sleep(0)
-                        if not wanted:
-                            break
-            if unconfirmed_expired_wanted and any(matched_by_job.values()):
-                for job_id, matched in matched_by_job.items():
-                    if not matched:
-                        continue
-                    await _mark_job_uncertain(db, s, job_id, chat_id)
-            delete_keys = ordinary_delete + sorted(expired_wanted)
-            if delete_keys:
-                await delete_legacy_keys(delete_keys)
-
-        if active_chat_jobs:
-            pending_delete: list[str] = []
-            current_chat: str | None = None
-            current_rows: list[tuple[str, str, bool]] = []
-
-            async def flush_current() -> None:
-                nonlocal current_chat, current_rows
-                if current_chat is None:
-                    return
-                if current_chat in active_chat_jobs:
-                    await process_active_chat(current_chat, current_rows)
-                else:
-                    await delete_legacy_keys([row[0] for row in current_rows])
-                current_chat = None
-                current_rows = []
-
-            async for page in _legacy_sent_pages(s, cutoff):
-                for row in page:
-                    chat_id = row["chat_id"]
-                    if current_chat is None:
-                        current_chat = chat_id
-                    elif chat_id != current_chat:
-                        await flush_current()
-                        current_chat = chat_id
-                    if current_chat in active_chat_jobs:
-                        confirmed = (
-                            bool(row["delivered"]) or row["message_id"] is not None
-                        )
-                        current_rows.append((row["key"], row["round_id"], confirmed))
-                    else:
-                        pending_delete.append(row["key"])
-                        if len(pending_delete) >= 500:
-                            await delete_legacy_keys(pending_delete)
-                            pending_delete.clear()
-                await asyncio.sleep(0)
-            await flush_current()
-            if pending_delete:
-                await delete_legacy_keys(pending_delete)
-
         for table in CLEAN_TABLES:
             if table.name == "sent":
                 result = cast(
@@ -455,16 +492,6 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     ),
                 )
                 removed += result.rowcount or 0
-                if not active_chat_jobs:
-                    result = cast(
-                        "CursorResult[Any]",
-                        await s.execute(
-                            delete(sent_t)
-                            .where(sent_t.c.created_at < cutoff)
-                            .where(sent_t.c.job_id.is_(None))
-                        ),
-                    )
-                    removed += result.rowcount or 0
                 continue
             stmt = delete(table).where(table.c.created_at < cutoff)
             if table.name in {"job_completion", "job_recovery"}:
