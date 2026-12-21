@@ -983,17 +983,24 @@ async def test_cost_shows_delegate_generation_usage(monkeypatch) -> None:
     db = Database("sqlite+aiosqlite://")
     await db.create_all()
     cost = SqlCost(db)
-    await cost.add("delegate", task_id="gen-1")
+    await cost.add("delegate", chat_id="onebot12:private:u1", task_id="gen-1")
     await cost.add(
         "delegate",
         amount=0,
         tokens=15,
         cache_read=2,
         cache_creation=1,
+        chat_id="onebot12:private:u1",
         task_id="gen-1",
     )
-    await cost.add("delegate", task_id="gen-2")
-    await cost.add("delegate", amount=0, tokens=7, task_id="gen-2")
+    await cost.add("delegate", chat_id="onebot12:group:g1", task_id="gen-2")
+    await cost.add(
+        "delegate",
+        amount=0,
+        tokens=7,
+        chat_id="onebot12:group:g1",
+        task_id="gen-2",
+    )
     await cost.add("delegate", amount=1, tokens=3)
     done = []
 
@@ -1001,8 +1008,12 @@ async def test_cost_shows_delegate_generation_usage(monkeypatch) -> None:
         done.append(msg)
         raise FinishedException
 
+    async def admin(_user: str) -> bool:
+        return True
+
     monkeypatch.setattr(ec.cost_cmd, "finish", finish)
     monkeypatch.setattr(er, "_cost", cost)
+    monkeypatch.setattr(er, "_is_admin", admin)
     raw = {
         "message_id": "m10",
         "user_id": "u1",
@@ -1015,4 +1026,43 @@ async def test_cost_shows_delegate_generation_usage(monkeypatch) -> None:
     assert "gen-1：1 次 / 15 tokens / 缓存读 2 / 写 1" in text
     assert "gen-2：1 次 / 7 tokens / 缓存读 0 / 写 0" in text
     assert "None：" not in text
+    await db.dispose()
+
+
+async def test_cost_scopes_delegate_generations_for_non_admin(monkeypatch) -> None:
+    import pytest
+    from nonebot.exception import FinishedException
+
+    import dxkuma_agent.entry_commands as ec
+    import dxkuma_agent.entry_reactive as er
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    await cost.add("delegate", chat_id="onebot12:private:u1", task_id="gen-own")
+    await cost.add("delegate", chat_id="onebot12:group:g1", task_id="gen-other")
+    done = []
+
+    async def finish(msg: str) -> None:
+        done.append(msg)
+        raise FinishedException
+
+    async def not_admin(_user: str) -> bool:
+        return False
+
+    monkeypatch.setattr(ec.cost_cmd, "finish", finish)
+    monkeypatch.setattr(er, "_cost", cost)
+    monkeypatch.setattr(er, "_is_admin", not_admin)
+    raw = {
+        "message_id": "m10",
+        "user_id": "u1",
+        "message": [{"type": "text", "data": {"text": "/cost"}}],
+    }
+    with pytest.raises(FinishedException):
+        await ec._on_cost(FakeBot(), FakeEvent(raw))
+    text = done[0]
+    assert "gen-own：" in text
+    assert "gen-other" not in text
     await db.dispose()

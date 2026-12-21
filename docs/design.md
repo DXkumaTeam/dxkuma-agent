@@ -112,7 +112,7 @@ flowchart TD
 
 ## 9. 运营与可观测
 
-- **成本**：七池 reply/proactive/reflection/multimodal/embedding/delegate/tts，各自预算＋熔断；前台 reply 优先保；`/cost` 查日/月及今日委托执行代次用量。
+- **成本**：七池 reply/proactive/reflection/multimodal/embedding/delegate/tts，各自预算＋熔断；前台 reply 优先保；`/cost` 查日/月及本地时区今日全部委托执行代次用量（不截断；监护人看全局，其他私聊用户只看本会话）。
 - **决策快照**：每次主动/沉默/回复记门控各级得分、级二裁决、注入条目、情感态、预算余量、命中意图；`/why` 拉最近一次进程侧解释；`/why_query` 给候选记忆分维度得分。
 - **可测性**：门控、情感方程、召回打分、节奏、静默设计为无 IO 纯函数；时钟/随机/存储可注入；录制回放；性质测试。
 - **可观测**：tracing/metrics/异常上报与快照同基建。

@@ -394,6 +394,11 @@ async def _on_cost(bot: Bot, event: Event) -> None:
         "delegate": er.SETTINGS.cost_cap_delegate,
         "tts": er.SETTINGS.cost_cap_tts,
     }
+    # 监护人可以看全局代次明细；其他私聊用户只看当前会话，避免泄露
+    # 其他会话的执行代次与资源用量。
+    generation_chat = (
+        None if await er._is_admin(inbound.sender_id) else str(inbound.chat)
+    )
     await cost_cmd.finish(
         render_cost(
             await er._cost.summary(),
@@ -401,7 +406,9 @@ async def _on_cost(bot: Bot, event: Event) -> None:
             month=await er._cost.summary(days=30),
             tokens=await er._cost.token_summary(),
             cache=await er._cost.cache_summary(),
-            delegate_generations=await er._cost.delegate_generations(),
+            delegate_generations=await er._cost.delegate_generations(
+                chat_id=generation_chat
+            ),
         )
     )
 

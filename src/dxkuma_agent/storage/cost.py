@@ -32,6 +32,15 @@ POOLS = (
 )
 
 
+def _window_start(days: float) -> datetime:
+    """日窗口按本地时区自然日起点，其他窗口按滚动天数。"""
+    now = datetime.now(UTC)
+    if days == 1.0:
+        local = now.astimezone()
+        return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    return now - timedelta(days=days)
+
+
 class SqlCost:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -67,7 +76,7 @@ class SqlCost:
             await s.execute(cost_t.insert().values(**values))
 
     async def used(self, pool: str, *, days: float = 1.0) -> float:
-        since = datetime.now(UTC) - timedelta(days=days)
+        since = _window_start(days)
         async with self._db.session() as s:
             value = (
                 await s.execute(
@@ -79,7 +88,7 @@ class SqlCost:
         return float(value)
 
     async def used_tokens(self, pool: str, *, days: float = 1.0) -> int:
-        since = datetime.now(UTC) - timedelta(days=days)
+        since = _window_start(days)
         async with self._db.session() as s:
             value = (
                 await s.execute(
@@ -105,7 +114,7 @@ class SqlCost:
 
     async def cache_summary(self, *, days: float = 1.0) -> tuple[int, int, int]:
         """近窗口 (未缓存输入, cache 读, cache 写) tokens。"""
-        since = datetime.now(UTC) - timedelta(days=days)
+        since = _window_start(days)
         async with self._db.session() as s:
             row = (
                 await s.execute(
@@ -119,29 +128,36 @@ class SqlCost:
         return int(row[0]), int(row[1]), int(row[2])
 
     async def delegate_generations(
-        self, *, days: float = 1.0, limit: int = 20
+        self,
+        *,
+        days: float = 1.0,
+        limit: int | None = None,
+        chat_id: str | None = None,
     ) -> list[DelegateGeneration]:
         """近窗口按执行代次聚合的委托用量，供 /cost 展示代次维度。"""
-        since = datetime.now(UTC) - timedelta(days=days)
+        since = _window_start(days)
+        query = (
+            select(
+                cost_t.c.task_id,
+                func.coalesce(func.sum(cost_t.c.amount), 0.0),
+                func.coalesce(func.sum(cost_t.c.tokens), 0),
+                func.coalesce(func.sum(cost_t.c.cache_read_tokens), 0),
+                func.coalesce(func.sum(cost_t.c.cache_creation_tokens), 0),
+                func.max(cost_t.c.created_at).label("last_at"),
+            )
+            .where(cost_t.c.pool == "delegate")
+            .where(cost_t.c.task_id.is_not(None))
+            .where(cost_t.c.created_at >= since)
+        )
+        if chat_id is not None:
+            query = query.where(cost_t.c.chat_id == chat_id)
+        query = query.group_by(cost_t.c.task_id).order_by(
+            func.max(cost_t.c.created_at).desc()
+        )
+        if limit is not None:
+            query = query.limit(max(1, limit))
         async with self._db.session() as s:
-            rows = (
-                await s.execute(
-                    select(
-                        cost_t.c.task_id,
-                        func.coalesce(func.sum(cost_t.c.amount), 0.0),
-                        func.coalesce(func.sum(cost_t.c.tokens), 0),
-                        func.coalesce(func.sum(cost_t.c.cache_read_tokens), 0),
-                        func.coalesce(func.sum(cost_t.c.cache_creation_tokens), 0),
-                        func.max(cost_t.c.created_at).label("last_at"),
-                    )
-                    .where(cost_t.c.pool == "delegate")
-                    .where(cost_t.c.task_id.is_not(None))
-                    .where(cost_t.c.created_at >= since)
-                    .group_by(cost_t.c.task_id)
-                    .order_by(func.max(cost_t.c.created_at).desc())
-                    .limit(max(1, limit))
-                )
-            ).all()
+            rows = (await s.execute(query)).all()
         return [
             {
                 "task_id": str(row[0]),
