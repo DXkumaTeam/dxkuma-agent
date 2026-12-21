@@ -1413,6 +1413,64 @@ async def test_stop_request_failure_swallowed_cancel_does_not_complete_callback(
     assert any(row_["kind"] == "delegate_stop_request_failed" for row_ in audit.rows)
 
 
+async def test_renew_failure_sets_lost_before_blocked_extend_lease(
+    tmp_path, monkeypatch
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 1.8)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'renew-fail-cancel.db'}")
+    await db.create_all()
+
+    class RenewFalseExtendBlocks(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.extend_entered = asyncio.Event()
+            self.release_extend = asyncio.Event()
+
+        async def renew(self, *args, **kwargs) -> bool:
+            return False
+
+        async def extend_lease(self, *args, **kwargs) -> bool:
+            self.extend_entered.set()
+            await self.release_extend.wait()
+            return True
+
+    started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancel_seen.set()
+            raise
+        return "unexpected"
+
+    store = RenewFalseExtendBlocks(db)
+    delegator = Delegator(store, SqlCallbacks(db), run)
+    try:
+        task_id = await delegator.start("c", "a")
+        assert task_id is not None
+        await started.wait()
+        await asyncio.wait_for(store.extend_entered.wait(), timeout=5)
+        await asyncio.wait_for(cancel_seen.wait(), timeout=0.6)
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+    finally:
+        store.release_extend.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert cancel_seen.is_set()
+    row = await delegator._db.by_id(task_id)
+    assert row is not None and row["state"] == "cancelled"
+
+
 async def test_delegate_completion_and_recovery_respect_callback_limit(
     tmp_path,
 ) -> None:

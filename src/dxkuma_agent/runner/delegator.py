@@ -446,6 +446,9 @@ class Delegator:
             if stopping or (
                 row_known and row is not None and row.get("cancel_requested")
             ):
+                # 普通续租已明确失败：立即宣告失租并取消本地执行器，停止租约
+                # 刷新只负责防止其他实例过早接管，不再阻塞停止信号。
+                lost.set()
                 # 停止收尾可能跨过原租约：即使普通续租失败，也保住停止租约，
                 # 让其他进程看到旧执行者尚未确认停止。
                 try:
@@ -461,7 +464,6 @@ class Delegator:
                         return
                     refreshed = False
                 if refreshed:
-                    lost.set()
                     continue
             lost.set()
             if row_known and row is not None:
