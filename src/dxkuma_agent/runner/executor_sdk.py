@@ -160,7 +160,7 @@ class ExecutorConfig:
     search_chars: int = 200
     recall_unlock_threshold: float = 0.25
     recall_window_seconds: float = 120.0
-    callback_max_pending: int = 3
+    callback_max_pending: int = 3  # 每 chat 最终待发总数上限；0 表示不限
     self_recall_per_minute: int = 10
     edit_per_minute: int = 10
     edit_max_per_message: int = 3
@@ -772,7 +772,7 @@ class SdkRoundExecutor:
                 if self._cfg.callback_max_pending > 0:
                     await self._callbacks.trim(
                         round.chat_id,
-                        keep=self._cfg.callback_max_pending,
+                        keep=self._cfg.callback_max_pending - 1,
                         session=s,
                         guard=guard,
                     )

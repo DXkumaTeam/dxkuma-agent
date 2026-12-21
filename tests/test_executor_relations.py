@@ -1029,8 +1029,8 @@ async def test_register_callback_trims_and_adds_with_valid_owner(
     assert any(
         payload["content"] == "new" and state == "pending" for payload, state in rows
     )
-    assert sum(state == "pending" for _payload, state in rows) == 2
-    assert sum(state == "cancelled" for _payload, state in rows) == 1
+    assert sum(state == "pending" for _payload, state in rows) == 1
+    assert sum(state == "cancelled" for _payload, state in rows) == 2
 
 
 async def test_cancel_delegate_request_rechecks_owner_at_update(
@@ -1094,3 +1094,60 @@ async def test_cancel_delegate_request_rechecks_owner_at_update(
     assert raised
     assert row is not None and row["state"] == "running"
     assert not row["cancel_requested"]
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+async def test_register_callback_keeps_total_pending_within_limit(
+    db: Database, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    chat_id = str(CHAT)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(
+            cc_bin="claude",
+            model=None,
+            wall_seconds=5,
+            max_turns=2,
+            callback_max_pending=limit,
+        ),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+
+    async def check_owner_in(_session) -> bool:
+        return True
+
+    tx = RoundTransaction(
+        r,
+        InMemorySentLog(),
+        MemoryAudit(),
+        owner_check=lambda: asyncio.sleep(0, True),
+        owner_check_in=check_owner_in,
+    )
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    handler = captured["tools"]["register_callback"].handler
+    for i in range(5):
+        result = await handler({"delay_seconds": 1, "content": f"c{i}"})
+        assert not result.get("is_error")
+        async with db.session() as s:
+            rows = (
+                await s.execute(
+                    select(cb_t.c.payload, cb_t.c.state).where(
+                        cb_t.c.chat_id == chat_id
+                    )
+                )
+            ).all()
+        pending = [payload["content"] for payload, state in rows if state == "pending"]
+        assert len(pending) == min(i + 1, limit)
+        assert f"c{i}" in pending

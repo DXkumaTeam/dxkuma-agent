@@ -62,11 +62,17 @@ class SqlCallbacks:
         session: AsyncSession | None = None,
         guard: Guard | None = None,
     ) -> None:
-        """只保留本会话最新的 keep 条待发，其余置 cancelled。"""
-        if keep <= 0:
-            return
+        """只保留本会话最新的 keep 条待发，其余置 cancelled；keep<=0 清空待发。"""
 
         async def run(s: AsyncSession) -> None:
+            if keep <= 0:
+                await s.execute(
+                    update(cb_t)
+                    .where(cb_t.c.chat_id == chat_id)
+                    .where(cb_t.c.state == "pending")
+                    .values(state="cancelled")
+                )
+                return
             kept = (
                 select(cb_t.c.id)
                 .where(cb_t.c.chat_id == chat_id)
