@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import sqlite3
 import tempfile
 from dataclasses import dataclass, field
@@ -304,11 +305,17 @@ async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) 
                 ),
             )
             removed += result.rowcount or 0
+        # 及时回收上一批 SQLAlchemy 异步会话循环引用持有的键列表，保持峰值有界。
+        gc.collect(0)
     return removed
 
 
 class _CandidateStore:
-    """候选键的磁盘临时索引，使待匹配集合不随候选数量占用进程内存。"""
+    """候选键的磁盘临时索引，使待匹配集合不随候选数量占用进程内存。
+
+    临时目录使用系统 temp（前缀 dxkuma-cleanup-），上下文退出时清理；进程被
+    强杀时可能残留该目录，仅含候选键索引，可直接删除。
+    """
 
     def __init__(self) -> None:
         self._tmp: tempfile.TemporaryDirectory[str] | None = None

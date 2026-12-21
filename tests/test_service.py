@@ -6902,6 +6902,102 @@ async def test_cleanup_empty_candidates_skips_enumeration_and_temp_db(
     assert elapsed < 5
 
 
+async def test_cleanup_candidate_very_dense_active_chat_bounded_memory() -> None:
+    import time
+    import tracemalloc
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import (
+        LEGACY_INDEX_SEARCH_CAP,
+        idempotency_key,
+    )
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    chat_id = "candidate-very-dense-chat"
+    job_id = "candidate-very-dense-job"
+    evidence = idempotency_key(chat_id, job_id, 0)
+    over = idempotency_key(chat_id, job_id, LEGACY_INDEX_SEARCH_CAP + 1)
+    rows = [
+        {
+            "key": idempotency_key(chat_id, f"unowned-job-{i}", 0),
+            "round_id": f"unowned-round-{i}",
+            "chat_id": chat_id,
+            "job_id": None,
+            "message_id": f"old-out-{i}",
+            "delivered": True,
+            "content": "无法直接归属的候选",
+            "expects_reply": False,
+            "recalled": False,
+            "edit_count": 0,
+            "created_at": old,
+        }
+        for i in range(24000)
+    ]
+    for key, round_id, message_id, delivered, content in (
+        (evidence, "evidence-round", "out-evidence", True, "匹配证据"),
+        (over, "over-round", None, False, "超界未确认"),
+    ):
+        rows.append(
+            {
+                "key": key,
+                "round_id": round_id,
+                "chat_id": chat_id,
+                "job_id": None,
+                "message_id": message_id,
+                "delivered": delivered,
+                "content": content,
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+    async with db.session() as s:
+        await s.execute(
+            job_t.insert(),
+            [
+                {
+                    "id": job_id,
+                    "kind": "linger",
+                    "chat_id": chat_id,
+                    "fire_at": now + timedelta(hours=1),
+                    "payload": {},
+                    "state": "pending",
+                    "attempts": 0,
+                }
+            ],
+        )
+        await s.execute(sent_t.insert(), rows)
+    tracemalloc.start()
+    started = time.perf_counter()
+    try:
+        removed = await cleanup(db, FakeVectors(), days=30)
+        elapsed = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    try:
+        async with db.session() as s:
+            remaining = {
+                row[0] for row in (await s.execute(select(sent_t.c.key))).all()
+            }
+        completion = await SqlJobOutcomes(db).get(job_id)
+    finally:
+        await db.dispose()
+    assert removed == 24001
+    assert remaining == {evidence}
+    assert completion is not None and completion.outcome == "uncertain"
+    assert peak < 1_300_000, f"peak={peak}"
+    assert elapsed < 60, f"elapsed={elapsed}"
+
+
 async def test_cleanup_candidate_dense_active_chat_bounded_memory() -> None:
     import time
     import tracemalloc
