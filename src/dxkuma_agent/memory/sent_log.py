@@ -12,6 +12,10 @@ class DuplicateSend(RuntimeError):
     pass
 
 
+# 历史（无 job_id）发送按稳定作业 ID 枚举序号识别，支持 0..1,048,575。
+LEGACY_INDEX_SEARCH_CAP = (1 << 20) - 1
+
+
 def idempotency_key(chat_id: str, round_id: str, index: int) -> str:
     return hashlib.sha256(f"{chat_id}|{round_id}|{index}".encode()).hexdigest()[:32]
 
@@ -19,8 +23,11 @@ def idempotency_key(chat_id: str, round_id: str, index: int) -> str:
 def is_ordinary_legacy_key(
     chat_id: str, round_id: str, key: str, *, max_sends: int = 4
 ) -> bool:
-    """旧版发送行是否可由自身 round_id 解释为普通回合发送。"""
-    limit = max(max_sends, 1) + 1
+    """旧版发送行是否可由自身 round_id 解释为普通回合发送。
+
+    发送失败会释放预算但不回退序号，因此除正常预算内的序号外再保留一位余量。
+    """
+    limit = max(max_sends, 1) + 2
     return any(
         key == idempotency_key(chat_id, round_id, index) for index in range(limit)
     )

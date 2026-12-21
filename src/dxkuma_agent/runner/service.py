@@ -37,6 +37,7 @@ from dxkuma_agent.memory.commit import (
 from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.ingest import embed_commit
 from dxkuma_agent.memory.sent_log import (
+    LEGACY_INDEX_SEARCH_CAP,
     SentLog,
     idempotency_key,
     is_ordinary_legacy_key,
@@ -101,7 +102,6 @@ class _OwnerGuard:
     token: str | None = None
 
 
-LEGACY_INDEX_SEARCH_CAP = 262144
 _TERMINAL_CALLBACK_STATES = frozenset({"dead", "cancelled", "done", "delivered"})
 PENDING_COMPLETION_TTL_SECONDS = 3600.0
 PENDING_COMPLETION_MAX = 256
@@ -825,6 +825,10 @@ class RoundService:
                 unmatched_legacy = any(
                     round_counts.get(round_id, 0) > 0 for round_id in matched_rounds
                 )
+            if remaining and matched_marks:
+                # 支持边界内的匹配说明本 chat 存在该作业证据；仍未归属的旧行
+                # 可能属于边界外同作业记录，保守不确认 delivered。
+                unmatched_legacy = True
         if not records and not matched_marks:
             return None
         if (

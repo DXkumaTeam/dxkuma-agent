@@ -5561,3 +5561,89 @@ async def test_linger_legacy_uncertain_send_reaches_terminal_state() -> None:
         await svc.close()
         await db.dispose()
     assert state == "done"
+
+
+async def test_legacy_cross_round_unconfirmed_send_beyond_old_cap_is_uncertain() -> (
+    None
+):
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner.callback_scan import CallbackResult
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    sender = JobSender()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-cross-cap"
+    first = idempotency_key(chat_id, job_id, 0)
+    await sent_log.reserve(first, round_id="round-one", chat_id=chat_id, content="结果")
+    await sent_log.commit(first, "out-0")
+    high = idempotency_key(chat_id, job_id, 262145)
+    await sent_log.reserve(high, round_id="round-two", chat_id=chat_id, content="结果")
+    svc, _ = service(sender, db=db, sent_log=sent_log)
+    try:
+        result = await svc.callback_tick(chat, "结果", job_id=job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert result is CallbackResult.FAILED
+    assert sender.rounds == []
+
+
+async def test_legacy_only_high_index_unconfirmed_send_is_uncertain() -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-only-high-cap"
+    await sent_log.reserve(
+        idempotency_key(chat_id, job_id, 262145),
+        round_id="round-two",
+        chat_id=chat_id,
+        content="结果",
+    )
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log)
+    try:
+        state = await svc._job_send_state(chat_id, job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "uncertain"
+
+
+async def test_legacy_unattributed_row_after_cap_match_is_uncertain(
+    monkeypatch,
+) -> None:
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.runner import service as service_mod
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    monkeypatch.setattr(service_mod, "LEGACY_INDEX_SEARCH_CAP", 0)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-over-bound"
+    first = idempotency_key(chat_id, job_id, 0)
+    await sent_log.reserve(first, round_id="round-one", chat_id=chat_id, content="结果")
+    await sent_log.commit(first, "out-0")
+    await sent_log.reserve(
+        idempotency_key(chat_id, job_id, 1),
+        round_id="round-two",
+        chat_id=chat_id,
+        content="结果",
+    )
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log)
+    try:
+        state = await svc._job_send_state(chat_id, job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "uncertain"
