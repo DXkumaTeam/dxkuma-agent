@@ -969,3 +969,50 @@ async def test_reaction_on_other_chat_same_id_goes_environment(monkeypatch) -> N
     }
     await _on_notice(FakeBot(), FakeEvent(raw))
     assert got == [("onebot12:group:g1", "u1", "[表情回应]")]
+
+
+async def test_cost_shows_delegate_generation_usage(monkeypatch) -> None:
+    import pytest
+    from nonebot.exception import FinishedException
+
+    import dxkuma_agent.entry_commands as ec
+    import dxkuma_agent.entry_reactive as er
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    await cost.add("delegate", task_id="gen-1")
+    await cost.add(
+        "delegate",
+        amount=0,
+        tokens=15,
+        cache_read=2,
+        cache_creation=1,
+        task_id="gen-1",
+    )
+    await cost.add("delegate", task_id="gen-2")
+    await cost.add("delegate", amount=0, tokens=7, task_id="gen-2")
+    await cost.add("delegate", amount=1, tokens=3)
+    done = []
+
+    async def finish(msg: str) -> None:
+        done.append(msg)
+        raise FinishedException
+
+    monkeypatch.setattr(ec.cost_cmd, "finish", finish)
+    monkeypatch.setattr(er, "_cost", cost)
+    raw = {
+        "message_id": "m10",
+        "user_id": "u1",
+        "message": [{"type": "text", "data": {"text": "/cost"}}],
+    }
+    with pytest.raises(FinishedException):
+        await ec._on_cost(FakeBot(), FakeEvent(raw))
+    text = done[0]
+    assert "今日委托执行代次用量：" in text
+    assert "gen-1：1 次 / 15 tokens / 缓存读 2 / 写 1" in text
+    assert "gen-2：1 次 / 7 tokens / 缓存读 0 / 写 0" in text
+    assert "None：" not in text
+    await db.dispose()

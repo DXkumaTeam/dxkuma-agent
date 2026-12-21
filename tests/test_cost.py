@@ -63,31 +63,3 @@ async def test_cache_summary(cost: SqlCost) -> None:
     await cost.add("reply", amount=0, tokens=500, input_tokens=400, cache_read=80)
     await cost.add("reply", amount=0, tokens=300, cache_creation=20)
     assert await cost.cache_summary() == (400, 80, 20)
-
-
-async def test_delegate_generations_group_by_task_and_render(
-    cost: SqlCost,
-) -> None:
-    await cost.add("delegate", task_id="gen-1")
-    await cost.add(
-        "delegate",
-        amount=0,
-        tokens=15,
-        cache_read=2,
-        cache_creation=1,
-        task_id="gen-1",
-    )
-    await cost.add("delegate", task_id="gen-2")
-    await cost.add("delegate", amount=0, tokens=7, task_id="gen-2")
-    await cost.add("delegate", amount=1, tokens=3)
-    rows = await cost.delegate_generations()
-    by_task = {str(row["task_id"]): row for row in rows}
-    assert set(by_task) == {"gen-1", "gen-2"}
-    assert by_task["gen-1"]["tokens"] == 15
-    assert by_task["gen-1"]["cache_read"] == 2
-    assert by_task["gen-1"]["cache_creation"] == 1
-    assert by_task["gen-2"]["tokens"] == 7
-    text = render({p: 0 for p in POOLS}, {}, delegate_generations=rows)
-    assert "gen-1" in text
-    assert "15 tokens / 缓存读 2 / 写 1" in text
-    assert "gen-2" in text
