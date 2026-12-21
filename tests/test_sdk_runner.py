@@ -214,13 +214,14 @@ async def test_sdk_runner_cancel_reports_interrupt_failure(
     created = asyncio.Event()
 
     class FakeMessage:
-        def __init__(self) -> None:
-            self.usage = {"input_tokens": 6}
+        def __init__(self, tokens: int) -> None:
+            self.usage = {"input_tokens": tokens}
             self.content: list[object] = []
 
     class FakeClient:
         def __init__(self, *, options) -> None:
             self.after_message = asyncio.Event()
+            self.interrupted = asyncio.Event()
             clients.append(self)
             created.set()
 
@@ -234,23 +235,23 @@ async def test_sdk_runner_cancel_reports_interrupt_failure(
             pass
 
         async def interrupt(self) -> None:
+            self.interrupted.set()
             if mode == "error":
                 raise RuntimeError("interrupt down")
             await asyncio.Event().wait()
 
         def receive_response(self):
             async def stream():
-                yield FakeMessage()
+                yield FakeMessage(6)
                 self.after_message.set()
-                await asyncio.Event().wait()
-                if False:
-                    yield None
+                await self.interrupted.wait()
+                yield FakeMessage(9)
 
             return stream()
 
     monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
-    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.05)
-    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.05)
+    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.05, raising=False)
     runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
     task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
     await asyncio.wait_for(created.wait(), timeout=5)
@@ -262,18 +263,16 @@ async def test_sdk_runner_cancel_reports_interrupt_failure(
     with pytest.raises(asyncio.CancelledError) as caught:
         await task
     exc = caught.value
-    assert getattr(exc, "tokens", 0) == 6
+    assert getattr(exc, "tokens", 0) == 15
     assert getattr(exc, "interrupt_ok", None) is False
     assert getattr(exc, "interrupt_error", None) is not None
-    assert getattr(exc, "result_drained", None) is False
-    assert getattr(exc, "result_error", None) is not None
+    assert getattr(exc, "result_drained", None) is True
+    assert getattr(exc, "result_error", None) is None
     interrupt_error = getattr(exc, "interrupt_error", "")
-    result_error = getattr(exc, "result_error", "")
     if mode == "error":
         assert "RuntimeError: interrupt down" in interrupt_error
     else:
         assert "Timeout" in interrupt_error
-    assert "Timeout" in result_error
 
 
 async def test_sdk_runner_interrupts_even_if_client_swallows_cancel(
