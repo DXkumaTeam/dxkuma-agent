@@ -787,7 +787,6 @@ class RoundService:
         records = await self._sent_log.by_job(job_id)
         seen = {rec.key for rec in records}
         remaining: dict = {}
-        round_counts: dict[str, int] = {}
         matched_marks = []
         unmatched_legacy = False
         chunk = 512
@@ -813,31 +812,25 @@ class RoundService:
                     chat_id, job_id, mark
                 ):
                     remaining[mark.key] = mark
-                    round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) + 1
             # 历史记录预处理也可能很长，与候选扫描一样定期让出事件循环。
             await asyncio.sleep(0)
         if remaining:
-            matched_rounds: set[str] = set()
             for index in range(LEGACY_INDEX_SEARCH_CAP + 1):
                 key = idempotency_key(chat_id, job_id, index)
                 mark = remaining.pop(key, None)
                 if mark is not None:
                     matched_marks.append(mark)
-                    matched_rounds.add(mark.round_id)
-                    round_counts[mark.round_id] = round_counts.get(mark.round_id, 0) - 1
                 if not remaining:
                     break
                 if index % chunk == chunk - 1:
                     # 历史兼容扫描可能很长，定期让出事件循环给心跳与其他作业。
                     await asyncio.sleep(0)
-            if matched_rounds:
-                unmatched_legacy = any(
-                    round_counts.get(round_id, 0) > 0 for round_id in matched_rounds
-                )
             if remaining and matched_marks:
-                # 支持边界内的匹配说明本 chat 存在该作业证据；仍未归属的旧行
-                # 可能属于边界外同作业记录，保守不确认 delivered。
-                unmatched_legacy = True
+                # 匹配到本作业证据时，仍有未确认旧行可能属于边界外同作业记录；
+                # 其他作业的已确认发送不改变本作业结论。
+                unmatched_legacy = any(
+                    not mark.confirmed for mark in remaining.values()
+                )
         if not records and not matched_marks:
             return None
         if (

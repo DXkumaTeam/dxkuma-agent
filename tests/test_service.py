@@ -5859,3 +5859,35 @@ async def test_job_recovery_lookup_is_direct_and_audit_keeps_trace_only() -> Non
         assert elapsed < 0.5
     finally:
         await db.dispose()
+
+
+async def test_other_job_confirmed_legacy_send_does_not_make_current_uncertain() -> (
+    None
+):
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sent_log = SqlSentLog(db)
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "current-job-confirmed"
+    other_job = "other-history-job"
+    current_key = idempotency_key(chat_id, job_id, 0)
+    other_key = idempotency_key(chat_id, other_job, 0)
+    await sent_log.reserve(
+        current_key, round_id="round-current", chat_id=chat_id, content="当前"
+    )
+    await sent_log.commit(current_key, "out-current")
+    await sent_log.reserve(
+        other_key, round_id="round-other", chat_id=chat_id, content="其他作业"
+    )
+    await sent_log.commit(other_key, "out-other")
+    svc, _ = service(JobSender(), db=db, sent_log=sent_log)
+    try:
+        state = await svc._job_send_state(chat_id, job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "sent"
