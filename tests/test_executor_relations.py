@@ -1101,7 +1101,6 @@ async def test_register_callback_keeps_total_pending_within_limit(
     db: Database, monkeypatch: pytest.MonkeyPatch, limit: int
 ) -> None:
     import asyncio
-    from datetime import UTC, datetime, timedelta
 
     from dxkuma_agent.storage.callbacks import SqlCallbacks
     from dxkuma_agent.storage.tables import callback as cb_t
