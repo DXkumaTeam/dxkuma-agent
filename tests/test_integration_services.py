@@ -12,9 +12,12 @@ import subprocess
 import sys
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import asyncpg
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from dxkuma_agent.memory.commit import CommitPayload, EventEntry
 from dxkuma_agent.memory.ingest import embed_commit
@@ -1311,6 +1314,23 @@ async def test_postgres_legacy_null_forget_version_snapshot_is_atomic(
         await db.dispose()
 
 
+def _relative_steps_to(target: str) -> str:
+    script = ScriptDirectory.from_config(
+        Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    )
+    head = script.get_current_head()
+    assert head is not None
+    revision = script.get_revision(head)
+    steps = 0
+    while revision is not None and revision.revision != target:
+        down = revision.down_revision
+        assert isinstance(down, str)
+        revision = script.get_revision(down)
+        steps += 1
+    assert revision is not None
+    return f"-{steps}"
+
+
 async def test_postgres_relative_downgrade_targets_restore_job_recovery() -> None:
     admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
     job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -1320,51 +1340,56 @@ async def test_postgres_relative_downgrade_targets_restore_job_recovery() -> Non
         job_id,
         [("downgrade", "-1"), ("upgrade", "0039")],
     )
-    for target in ("-2", "0039", "-3", "0038"):
-        schema = f"dxkuma_r11_rel_{uuid.uuid4().hex[:8]}"
-        admin = await asyncpg.connect(admin_url)
-        try:
-            await admin.execute(f'CREATE SCHEMA "{schema}"')
-        finally:
-            await admin.close()
-        try:
-            chat_id = f"{schema}-chat"
-            ok, err = await _pg_alembic("upgrade", "0039", schema)
-            assert ok, err
-            await _pg_seed_job_recovery(schema, chat_id, job_id)
-            ok, err = await _pg_alembic("upgrade", "head", schema)
-            assert ok, err
-            ok, err = await _pg_alembic("downgrade", target, schema)
-            assert ok, err
-            conn = await asyncpg.connect(admin_url)
-            try:
-                await conn.execute(f'SET search_path TO "{schema}"')
-                downgraded_traces = await conn.fetchval(
-                    "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
-                    chat_id,
-                )
-            finally:
-                await conn.close()
-            assert downgraded_traces == 2, target
-            ok, err = await _pg_alembic("upgrade", "head", schema)
-            assert ok, err
-            await _pg_assert_roundtrip(schema, chat_id, job_id)
-            conn = await asyncpg.connect(admin_url)
-            try:
-                await conn.execute(f'SET search_path TO "{schema}"')
-                upgraded_traces = await conn.fetchval(
-                    "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
-                    chat_id,
-                )
-            finally:
-                await conn.close()
-            assert upgraded_traces == 2, target
-        finally:
+    pairs = [
+        (_relative_steps_to("0039"), "0039"),
+        (_relative_steps_to("0038"), "0038"),
+    ]
+    for relative, absolute in pairs:
+        for target in (relative, absolute):
+            schema = f"dxkuma_r11_rel_{uuid.uuid4().hex[:8]}"
             admin = await asyncpg.connect(admin_url)
             try:
-                await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                await admin.execute(f'CREATE SCHEMA "{schema}"')
             finally:
                 await admin.close()
+            try:
+                chat_id = f"{schema}-chat"
+                ok, err = await _pg_alembic("upgrade", "0039", schema)
+                assert ok, err
+                await _pg_seed_job_recovery(schema, chat_id, job_id)
+                ok, err = await _pg_alembic("upgrade", "head", schema)
+                assert ok, err
+                ok, err = await _pg_alembic("downgrade", target, schema)
+                assert ok, err
+                conn = await asyncpg.connect(admin_url)
+                try:
+                    await conn.execute(f'SET search_path TO "{schema}"')
+                    downgraded_traces = await conn.fetchval(
+                        "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
+                        chat_id,
+                    )
+                finally:
+                    await conn.close()
+                assert downgraded_traces == 2, target
+                ok, err = await _pg_alembic("upgrade", "head", schema)
+                assert ok, err
+                await _pg_assert_roundtrip(schema, chat_id, job_id)
+                conn = await asyncpg.connect(admin_url)
+                try:
+                    await conn.execute(f'SET search_path TO "{schema}"')
+                    upgraded_traces = await conn.fetchval(
+                        "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
+                        chat_id,
+                    )
+                finally:
+                    await conn.close()
+                assert upgraded_traces == 2, target
+            finally:
+                admin = await asyncpg.connect(admin_url)
+                try:
+                    await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                finally:
+                    await admin.close()
 
 
 async def _pg_wait_for_lock_waiter() -> None:
