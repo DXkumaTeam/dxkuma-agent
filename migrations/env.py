@@ -7,7 +7,7 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from alembic.script import ScriptDirectory
+from alembic.runtime.migration import RevisionStep
 from sqlalchemy import Connection, inspect, pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -35,45 +35,50 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def _destination_revision_number() -> int | None:
+def _downgrade_revisions() -> list[str] | None:
+    """返回 Alembic 即将执行的降级修订号，支持绝对与相对目标。"""
     migration_context = context.get_context()
-    opts = getattr(migration_context, "opts", {})
-    dest = opts.get("destination_rev") if isinstance(opts, dict) else None
-    if not isinstance(dest, str):
-        return None
-    if dest == "base":
-        return 0
-    try:
-        revision = ScriptDirectory.from_config(config).get_revision(dest)
-    except Exception:
-        return None
-    if revision is None:
+    fn = getattr(migration_context, "_migrations_fn", None)
+    if fn is None or getattr(fn, "__name__", "") != "downgrade":
         return None
     try:
-        return int(revision.revision)
-    except TypeError, ValueError:
-        return None
+        heads = migration_context.get_current_heads()
+        steps = list(fn(heads, migration_context))
+    except Exception as exc:
+        raise RuntimeError(
+            "无法解析 Alembic 降级目标，拒绝在不确定时执行可能跨越 0039 的迁移"
+        ) from exc
+    return [
+        step.revision.revision
+        for step in steps
+        if isinstance(step, RevisionStep) and not step.is_upgrade
+    ]
 
 
 def _restore_job_recovery_before_downgrade(connection: Connection) -> bool:
-    """直接 0039 降级或 0040 降级时按批恢复旧审计，避免正文丢失或全量加载。"""
+    """降级跨越 0039 或 0040 时按批恢复旧审计，避免正文丢失或全量加载。"""
     try:
         current = context.get_context().get_current_revision()
-    except Exception:
-        return False
-    target = _destination_revision_number()
-    if current is None or target is None:
+    except Exception as exc:
+        raise RuntimeError("无法读取当前 Alembic 修订，拒绝执行降级") from exc
+    if current is None:
         return False
     try:
         current_number = int(current)
     except TypeError, ValueError:
         return False
-    if current_number < 39 or target > 39 or current_number <= target:
+    if current_number < 39:
         return False
     if "job_recovery" not in inspect(connection).get_table_names():
         return False
+    revisions = _downgrade_revisions()
+    if revisions is None:
+        return False
+    drops_table = "0039" in revisions
+    if "0040" not in revisions and not drops_table:
+        return False
     restore_job_recovery_to_audit(connection)
-    if target <= 38:
+    if drops_table:
         connection.execute(text("DROP TABLE job_recovery"))
         return False
     # 目标仍为 0039：临时改名让不可修改的 0040 降级跳过重复导出。

@@ -1309,3 +1309,59 @@ async def test_postgres_legacy_null_forget_version_snapshot_is_atomic(
             )
         await db_forget.dispose()
         await db.dispose()
+
+
+async def test_postgres_relative_downgrade_targets_restore_job_recovery() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    schema = f"dxkuma_r11_rel_{uuid.uuid4().hex[:8]}"
+    await _pg_run_roundtrip(
+        schema,
+        job_id,
+        [("downgrade", "-1"), ("upgrade", "0039")],
+    )
+    for target in ("-2", "0039", "-3", "0038"):
+        schema = f"dxkuma_r11_rel_{uuid.uuid4().hex[:8]}"
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'CREATE SCHEMA "{schema}"')
+        finally:
+            await admin.close()
+        try:
+            chat_id = f"{schema}-chat"
+            ok, err = await _pg_alembic("upgrade", "0039", schema)
+            assert ok, err
+            await _pg_seed_job_recovery(schema, chat_id, job_id)
+            ok, err = await _pg_alembic("upgrade", "head", schema)
+            assert ok, err
+            ok, err = await _pg_alembic("downgrade", target, schema)
+            assert ok, err
+            conn = await asyncpg.connect(admin_url)
+            try:
+                await conn.execute(f'SET search_path TO "{schema}"')
+                downgraded_traces = await conn.fetchval(
+                    "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
+                    chat_id,
+                )
+            finally:
+                await conn.close()
+            assert downgraded_traces == 2, target
+            ok, err = await _pg_alembic("upgrade", "head", schema)
+            assert ok, err
+            await _pg_assert_roundtrip(schema, chat_id, job_id)
+            conn = await asyncpg.connect(admin_url)
+            try:
+                await conn.execute(f'SET search_path TO "{schema}"')
+                upgraded_traces = await conn.fetchval(
+                    "SELECT COUNT(*) FROM audit WHERE chat_id = $1",
+                    chat_id,
+                )
+            finally:
+                await conn.close()
+            assert upgraded_traces == 2, target
+        finally:
+            admin = await asyncpg.connect(admin_url)
+            try:
+                await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            finally:
+                await admin.close()
