@@ -149,11 +149,10 @@ def _resolve_sqlite_scheduled_duplicates(conn: Connection) -> None:
 
 
 def _create_and_upgrade_sqlite(conn: Connection) -> None:
-    tables_before = set(inspect(conn).get_table_names())
     metadata.create_all(conn)
     _upgrade_sqlite_schema(conn)
-    if "job_recovery" not in tables_before:
-        backfill_job_recovery(conn)
+    # 可重复、只补缺失记录的幂等回填；建表后中断也能在下次启动补齐。
+    backfill_job_recovery(conn)
 
 
 def _upgrade_sqlite_schema(conn: Connection) -> None:

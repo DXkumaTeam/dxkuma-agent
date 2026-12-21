@@ -233,3 +233,180 @@ async def test_sqlite_old_audit_recovery_backfills_job_recovery(
     assert journal.payload == pending["payload"]
     assert journal.senders == pending["senders"]
     assert journal.profiles == pending["profiles"]
+
+
+async def test_sqlite_upgrade_repairs_interrupted_job_recovery_backfill(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    import dxkuma_agent.storage.engine as engine_mod
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    path = tmp_path / "interrupted-recovery.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind VARCHAR(64) NOT NULL,
+            chat_id VARCHAR(128),
+            ts DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            payload JSON NOT NULL
+        );
+        """
+    )
+    for kind, payload in (
+        (
+            "job_execution_started",
+            {"job_id": "old-job", "round_id": "r-start", "owner_token": "tok"},
+        ),
+        (
+            "job_pending_recovery",
+            {
+                "job_id": "old-job",
+                "round_id": "r-journal",
+                "pending_outcome": "silent",
+                "payload": {"events": [{"description": "旧负载"}]},
+                "senders": [["u1", "甲"]],
+                "profiles": [{"key": "k", "value": "v"}],
+                "owner_token": "tok",
+            },
+        ),
+    ):
+        conn.execute(
+            "INSERT INTO audit (kind, chat_id, ts, payload) VALUES (?, ?, ?, ?)",
+            (
+                kind,
+                "chat-old",
+                "2026-01-01 00:00:00",
+                json.dumps(payload, ensure_ascii=False),
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    original = engine_mod.backfill_job_recovery
+
+    def failing_once(_conn) -> int:
+        raise RuntimeError("backfill interrupted")
+
+    monkeypatch.setattr(engine_mod, "backfill_job_recovery", failing_once)
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        try:
+            await db.create_all()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("backfill exception expected")
+    finally:
+        await db.dispose()
+
+    monkeypatch.setattr(engine_mod, "backfill_job_recovery", original)
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+        outcomes = SqlJobOutcomes(db)
+        marker = await outcomes.started("old-job")
+        journal = await outcomes.journaled_pending("old-job")
+    finally:
+        await db.dispose()
+    assert marker is not None and marker.round_id == "r-start"
+    assert journal is not None and journal.pending_outcome == "silent"
+    assert journal.payload == {"events": [{"description": "旧负载"}]}
+
+
+async def test_sqlite_upgrade_fills_missing_job_recovery_without_duplicates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    from sqlalchemy import text
+
+    import dxkuma_agent.storage.engine as engine_mod
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    path = tmp_path / "partial-recovery.db"
+    original = engine_mod.backfill_job_recovery
+    monkeypatch.setattr(engine_mod, "backfill_job_recovery", lambda _conn: 0)
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+    finally:
+        await db.dispose()
+    monkeypatch.setattr(engine_mod, "backfill_job_recovery", original)
+
+    audit_rows = []
+    for job_id, payload_body in (
+        (
+            "partial-job",
+            {"events": [{"description": "已有部分记录"}]},
+        ),
+        (
+            "missing-job",
+            {"events": [{"description": "缺失记录"}]},
+        ),
+    ):
+        audit_rows.append(
+            (
+                "job_pending_recovery",
+                "chat-old",
+                "2026-01-01 00:00:01",
+                json.dumps(
+                    {
+                        "job_id": job_id,
+                        "round_id": f"round-{job_id}",
+                        "pending_outcome": "silent",
+                        "payload": payload_body,
+                        "senders": [["u1", "甲"]],
+                        "profiles": [],
+                        "owner_token": "old-token",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO audit (kind, chat_id, ts, payload) VALUES (?, ?, ?, ?)",
+        audit_rows,
+    )
+    conn.execute(
+        "INSERT INTO job_recovery (job_id, chat_id, journal_round_id, "
+        "journal_pending_outcome, journal_payload, journal_owner_token, "
+        "journal_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "partial-job",
+            "chat-old",
+            "round-partial-job",
+            "silent",
+            json.dumps({"events": [{"description": "已有部分记录"}]}),
+            "old-token",
+            "2026-01-01 00:00:01",
+            "2026-01-01 00:00:01",
+            "2026-01-01 00:00:01",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        await db.create_all()
+        outcomes = SqlJobOutcomes(db)
+        partial = await outcomes.journaled_pending("partial-job")
+        missing = await outcomes.journaled_pending("missing-job")
+        async with db.session() as s:
+            count = (
+                await s.execute(text("SELECT COUNT(*) FROM job_recovery"))
+            ).scalar_one()
+    finally:
+        await db.dispose()
+    assert count == 2
+    assert partial is not None and partial.payload == {
+        "events": [{"description": "已有部分记录"}]
+    }
+    assert missing is not None and missing.payload == {
+        "events": [{"description": "缺失记录"}]
+    }
