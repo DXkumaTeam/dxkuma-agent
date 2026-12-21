@@ -213,9 +213,7 @@ async def test_inflight_ordinary_round_after_forget_skips_old_event_write() -> N
         ) -> None:
             started.set()
             await release.wait()
-            await Committer().execute(
-                round, events, tx, note, preamble, energy, unlock
-            )
+            await Committer().execute(round, events, tx, note, preamble, energy, unlock)
 
     svc, _ = service(InFlight(), db=db)
     try:
@@ -6817,6 +6815,91 @@ async def test_cleanup_single_active_chat_many_legacy_sends_bounded_memory() -> 
     assert completion is not None and completion.outcome == "uncertain"
     assert peak < 1_300_000, f"peak={peak}"
     assert elapsed < 60, f"elapsed={elapsed}"
+
+
+async def test_cleanup_empty_candidates_skips_enumeration_and_temp_db(
+    monkeypatch,
+) -> None:
+    import time
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.storage.cleanup as cleanup_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    chat_id = "empty-candidate-chat"
+    job_id = "empty-candidate-job"
+    async with db.session() as s:
+        await s.execute(
+            job_t.insert().values(
+                id=job_id,
+                kind="linger",
+                chat_id=chat_id,
+                fire_at=now + timedelta(hours=1),
+                payload={},
+                state="pending",
+                attempts=0,
+            )
+        )
+        await s.execute(
+            sent_t.insert().values(
+                key=idempotency_key(chat_id, job_id, 0),
+                round_id=job_id,
+                chat_id=chat_id,
+                job_id=None,
+                message_id="out-direct",
+                delivered=True,
+                content="直接证据",
+                expects_reply=False,
+                recalled=False,
+                edit_count=0,
+                created_at=old,
+            )
+        )
+    key_calls = 0
+    original_key = cleanup_mod.idempotency_key
+
+    def counting_key(chat: str, job: str, index: int) -> str:
+        nonlocal key_calls
+        key_calls += 1
+        return original_key(chat, job, index)
+
+    temp_dirs: list[str] = []
+    original_tempdir = cleanup_mod.tempfile.TemporaryDirectory
+
+    class SpyTempDir:
+        def __init__(self, *args, **kwargs) -> None:
+            self._inner = original_tempdir(*args, **kwargs)
+            temp_dirs.append(self._inner.name)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 16384)
+    monkeypatch.setattr(cleanup_mod, "idempotency_key", counting_key)
+    monkeypatch.setattr(cleanup_mod.tempfile, "TemporaryDirectory", SpyTempDir)
+    started = time.perf_counter()
+    try:
+        removed = await cleanup(db, FakeVectors(), days=30)
+        elapsed = time.perf_counter() - started
+    finally:
+        await db.dispose()
+    assert removed == 0
+    assert key_calls == 0
+    assert temp_dirs == []
+    assert elapsed < 5
 
 
 async def test_cleanup_candidate_dense_active_chat_bounded_memory() -> None:

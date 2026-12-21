@@ -313,6 +313,7 @@ class _CandidateStore:
     def __init__(self) -> None:
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._conn: sqlite3.Connection | None = None
+        self._count = 0
 
     def __enter__(self) -> _CandidateStore:
         return self
@@ -344,14 +345,21 @@ class _CandidateStore:
         return self._conn
 
     def add_candidate(self, key: str, *, expired: bool, confirmed: bool) -> None:
-        self._ensure().execute(
+        cursor = self._ensure().execute(
             "INSERT OR IGNORE INTO candidates (key, expired, confirmed) "
             "VALUES (?, ?, ?)",
             (key, int(expired), int(confirmed)),
         )
+        if cursor.rowcount:
+            self._count += 1
+
+    def empty(self) -> bool:
+        return self._count <= 0
 
     def take_matching(self, keys: list[str]) -> list[str]:
-        conn = self._ensure()
+        if self._conn is None or self._count <= 0:
+            return []
+        conn = self._conn
         placeholders = ",".join("?" for _ in keys)
         rows = conn.execute(
             f"SELECT key FROM candidates WHERE key IN ({placeholders})",
@@ -365,6 +373,7 @@ class _CandidateStore:
             f"DELETE FROM candidates WHERE key IN ({delete_placeholders})",
             matched,
         )
+        self._count = max(0, self._count - len(matched))
         return matched
 
     def has_unconfirmed_expired(self) -> bool:
@@ -391,11 +400,13 @@ class _CandidateStore:
                 f"DELETE FROM candidates WHERE key IN ({placeholders})",
                 keys,
             )
+            self._count = max(0, self._count - len(keys))
         return keys
 
     def clear(self) -> None:
         if self._conn is not None:
             self._conn.execute("DELETE FROM candidates")
+        self._count = 0
 
 
 @dataclass(slots=True)
@@ -431,6 +442,8 @@ def _feed_active_chat(
 
 async def _match_active_candidates(state: _ActiveChat) -> None:
     """按稳定作业 ID 枚举键并从磁盘候选索引中取出命中项。"""
+    if state.candidates.empty():
+        return
     cap = LEGACY_INDEX_SEARCH_CAP
     chunk = 512
     for job_id in sorted(state.job_ids):
@@ -445,10 +458,14 @@ async def _match_active_candidates(state: _ActiveChat) -> None:
             if matched and anchor is None:
                 anchor = min(matched)
             batches += 1
+            if state.candidates.empty():
+                break
             if batches % 16 == 0:
                 await asyncio.sleep(0)
         if anchor is not None:
             state.evidence_by_job.setdefault(job_id, anchor)
+        if state.candidates.empty():
+            break
 
 
 async def _finish_active_chat(
