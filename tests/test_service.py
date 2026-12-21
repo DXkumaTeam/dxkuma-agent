@@ -2811,6 +2811,68 @@ async def test_linger_memory_failure_does_not_schedule_replacement(
         await db.dispose()
 
 
+async def test_linger_recovers_current_version_journal_without_payload() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        str(chat),
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=str(chat),
+        round_id="round-journal",
+        pending_outcome="silent",
+        payload=None,
+    )
+    jobs = await sch.due(now)
+    sender = JobSender()
+    svc, audit = service(
+        sender,
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 0.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+            sends = len((await s.execute(select(sent_t))).all())
+        completion = await outcomes.get(job_id)
+        due = await sch.due(now)
+        recovered = [row for row in audit.rows if row["kind"] == "linger_recovered"]
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "done"
+    assert len(sender.rounds) == 0
+    assert sends == 0
+    assert due == []
+    assert completion is not None and completion.outcome == "silent"
+    assert recovered[-1]["send_state"] == "memory_recovered"
+
+
 async def test_cleanup_keeps_evidence_of_active_scheduled_job(monkeypatch) -> None:
     from datetime import UTC, timedelta
 

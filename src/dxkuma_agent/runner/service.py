@@ -739,13 +739,17 @@ class RoundService:
         return applied is not False
 
     async def _recover_job_memory(self, completion, owner_guard=None) -> str | None:
-        if self._db is None or self._job_outcomes is None or completion.payload is None:
+        if self._db is None or self._job_outcomes is None:
             return None
         guard = owner_guard or self._callback_owner_guard(completion.job_id)
         if guard is not None and not await guard.check():
             return None
         try:
-            payload = payload_from_json(completion.payload)
+            payload = (
+                payload_from_json(completion.payload)
+                if completion.payload is not None
+                else None
+            )
             senders = [
                 (str(pair[0]), str(pair[1])) for pair in (completion.senders or [])
             ]
@@ -774,15 +778,16 @@ class RoundService:
                     return None
                 if state.uncertain:
                     final = "uncertain"
-                await write_commit(
-                    self._db,
-                    payload,
-                    completion.chat_id,
-                    round_id=completion.round_id or "",
-                    senders=senders,
-                    promotion_days=self._cfg.profile_promotion_days,
-                    session=s,
-                )
+                if payload is not None:
+                    await write_commit(
+                        self._db,
+                        payload,
+                        completion.chat_id,
+                        round_id=completion.round_id or "",
+                        senders=senders,
+                        promotion_days=self._cfg.profile_promotion_days,
+                        session=s,
+                    )
                 for profile in profiles:
                     await write_profile(self._db, session=s, **profile)
                 applied = await self._job_outcomes.record(
