@@ -429,11 +429,23 @@ class Delegator:
                     return
             # 继续轮询：停止路径可能随后落库取消请求，或写入最终终态。
 
-    async def _request_stop(self, task_id: str) -> None:
+    async def _request_stop(self, task_id: str) -> bool:
         """停止路径先落库取消请求，再取消内部执行器，供其他实例识别收尾中。"""
-        delegate_store.mark_delegate_stopping(task_id)
-        with suppress(Exception):
-            await self._db.request_cancel(task_id, owner_id=self._instance_id)
+        timeout = max(0.01, delegate_store.DELEGATE_LEASE_SECONDS / 2)
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._db.request_cancel(
+                    task_id, owner_id=self._instance_id
+                )
+        except Exception as exc:
+            if self._audit is not None:
+                with suppress(Exception):
+                    await self._audit.write(
+                        "delegate_stop_request_failed",
+                        task_id=task_id,
+                        reason=f"{type(exc).__name__}: {exc}"[:300],
+                    )
+            return False
 
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
         lost = asyncio.Event()
@@ -513,7 +525,7 @@ class Delegator:
                             chat_id, content=content, session=session
                         )
                     else:
-                        await self._db.finish(
+                        cancelled = await self._db.finish(
                             task_id,
                             state="cancelled",
                             result=None,
@@ -521,6 +533,16 @@ class Delegator:
                             require_cancel=True,
                             session=session,
                         )
+                        if not cancelled:
+                            # 取消请求落库失败且租约已失时，仍由本执行者确认取消，
+                            # 不写 Callback；持有权/终态由 owner_id + running 守卫。
+                            await self._db.finish(
+                                task_id,
+                                state="cancelled",
+                                result=None,
+                                owner_id=self._instance_id,
+                                session=session,
+                            )
             except Exception:
                 if self._audit is not None:
                     with suppress(Exception):
@@ -546,6 +568,13 @@ class Delegator:
                             result=None,
                             owner_id=self._instance_id,
                             require_cancel=True,
+                        )
+                    if not compensated:
+                        compensated = await self._db.finish(
+                            task_id,
+                            state="cancelled",
+                            result=None,
+                            owner_id=self._instance_id,
                         )
                     if not compensated and self._audit is not None:
                         with suppress(Exception):

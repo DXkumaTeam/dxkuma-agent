@@ -345,12 +345,16 @@ async def test_expired_delegate_does_not_callback_after_recovery(tmp_path) -> No
         task_a = await first.start("c", "old")
         assert task_a is not None
         first_task = first._tasks["c"]
+        from dxkuma_agent.storage import delegate as delegate_store
+
         async with db.session() as s:
             await s.execute(
                 update(t)
                 .where(t.c.id == task_a)
                 .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
             )
+        # 模拟独立实例/已崩溃执行者：恢复端看不到本地执行登记。
+        delegate_store.unregister_delegate_execution(task_a)
         assert await recover_delegates(db, MemoryAudit()) == 1
         second = Delegator(store, calls, run_new)
         task_b = await second.start("c", "new")
@@ -1071,3 +1075,234 @@ asyncio.run(main())
                 old_proc.kill()
                 await old_proc.communicate()
         await db_parent.dispose()
+
+
+async def test_local_active_delegate_not_reclaimed_after_lease_expired(
+    tmp_path,
+) -> None:
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.tables import delegate_task as t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def run_a(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started.set()
+        try:
+            await release.wait()
+            return "a"
+        finally:
+            active -= 1
+
+    async def run_b(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            return "b"
+        finally:
+            active -= 1
+
+    first = Delegator(store, calls, run_a)
+    second = Delegator(store, calls, run_b)
+    try:
+        task_a = await first.start("c", "a")
+        assert task_a is not None
+        await started.wait()
+        async with db.session() as s:
+            await s.execute(
+                update(t)
+                .where(t.c.id == task_a)
+                .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
+            )
+        future = datetime.now(UTC) + timedelta(seconds=1)
+        assert await store.reclaim_stale("c", now=future) == []
+        assert await recover_delegates(db, MemoryAudit(), now=future) == 0
+        assert await second.start("c", "b") is None
+        assert active == 1
+        release.set()
+        await first._tasks["c"]
+        await asyncio.sleep(0)
+        after_id = await second.start("c", "b")
+        assert after_id is not None
+        await asyncio.gather(*list(second._tasks.values()))
+        assert max_active == 1
+    finally:
+        release.set()
+        if first._tasks:
+            await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
+        if second._tasks:
+            await asyncio.gather(*list(second._tasks.values()), return_exceptions=True)
+        await db.dispose()
+
+
+async def test_blocked_heartbeat_read_does_not_reclaim_local_runner(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.45)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+
+    blocker = asyncio.Event()
+    block_reads = [False]
+
+    class BlockingRead(SqlDelegate):
+        async def by_id(self, task_id: str) -> dict | None:
+            if block_reads[0]:
+                await blocker.wait()
+            return await super().by_id(task_id)
+
+    store_a = BlockingRead(db)
+    store_b = SqlDelegate(db)
+    calls = SqlCallbacks(db)
+    started_a = asyncio.Event()
+    release_a = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def run_a(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started_a.set()
+        try:
+            await release_a.wait()
+            return "a"
+        finally:
+            active -= 1
+
+    async def run_b(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            return "b"
+        finally:
+            active -= 1
+
+    first = Delegator(store_a, calls, run_a)
+    second = Delegator(store_b, calls, run_b)
+    try:
+        task_a = await first.start("c", "a")
+        assert task_a is not None
+        await started_a.wait()
+        block_reads[0] = True
+        await asyncio.sleep(0.55)
+        assert await second.start("c", "b") is None
+        assert active == 1
+        release_a.set()
+        blocker.set()
+        await first._tasks["c"]
+        await asyncio.sleep(0)
+        after_id = await second.start("c", "b")
+        assert after_id is not None
+        await asyncio.gather(*list(second._tasks.values()))
+        assert max_active == 1
+    finally:
+        release_a.set()
+        blocker.set()
+        if first._tasks:
+            await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
+        if second._tasks:
+            await asyncio.gather(*list(second._tasks.values()), return_exceptions=True)
+        await db.dispose()
+
+
+async def test_stop_request_failure_keeps_stopping_lease_for_other_process(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.ops.audit import MemoryAudit
+    from dxkuma_agent.storage import delegate as delegate_mod
+    from dxkuma_agent.storage import delegate as delegate_store
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.45)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+
+    class FailingRenewAndStop(SqlDelegate):
+        async def renew(self, *args, **kwargs) -> bool:
+            raise RuntimeError("renew down")
+
+        async def request_cancel(self, *args, **kwargs) -> bool:
+            raise RuntimeError("stop write down")
+
+    store_a = FailingRenewAndStop(db)
+    store_b = SqlDelegate(db)
+    calls = SqlCallbacks(db)
+    started_a = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    active = 0
+    max_active = 0
+
+    async def run_a(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started_a.set()
+        try:
+            await asyncio.Event().wait()
+            return "a"
+        except asyncio.CancelledError:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            raise
+        finally:
+            active -= 1
+
+    async def run_b(prompt: str, chat_id: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            return "b"
+        finally:
+            active -= 1
+
+    audit = MemoryAudit()
+    first = Delegator(store_a, calls, run_a, audit=audit)
+    second = Delegator(store_b, calls, run_b)
+    try:
+        task_a = await first.start("c", "a")
+        assert task_a is not None
+        await started_a.wait()
+        await cleanup_entered.wait()
+        # 另一个实例看不到本地登记；停止请求落库失败也不能提前放行并发资格。
+        delegate_store.unregister_delegate_execution(task_a)
+        await asyncio.sleep(0.6)
+        assert await store_b.reclaim_stale("c") == []
+        assert await recover_delegates(db, audit) == 0
+        assert await second.start("c", "b") is None
+        assert active == 1
+        release_cleanup.set()
+        await first._tasks["c"]
+        await asyncio.sleep(0)
+        row_a = await store_b.by_id(task_a)
+        after_id = await second.start("c", "b")
+        assert after_id is not None
+        await asyncio.gather(*list(second._tasks.values()))
+        assert max_active == 1
+        assert row_a is not None and row_a["state"] == "cancelled"
+        assert any(row["kind"] == "delegate_stop_request_failed" for row in audit.rows)
+    finally:
+        release_cleanup.set()
+        if first._tasks:
+            await asyncio.gather(*list(first._tasks.values()), return_exceptions=True)
+        if second._tasks:
+            await asyncio.gather(*list(second._tasks.values()), return_exceptions=True)
+        await db.dispose()

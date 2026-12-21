@@ -16,33 +16,24 @@ from dxkuma_agent.storage.tables import delegate_task as t
 
 DELEGATE_LEASE_SECONDS = 120.0
 
-# 同进程内仍存活的委托执行；仅用于判断取消收尾是否仍在占用行。
+# 同进程内仍存活的委托执行；确认停止并注销之前都占用该行。
 _active_delegates: dict[str, str | None] = {}
-_stopping_delegates: set[str] = set()
 
 
 def register_delegate_execution(task_id: str, owner_id: str | None) -> None:
     _active_delegates[task_id] = owner_id
 
 
-def mark_delegate_stopping(task_id: str) -> None:
-    if task_id in _active_delegates:
-        _stopping_delegates.add(task_id)
-
-
 def unregister_delegate_execution(task_id: str) -> None:
     _active_delegates.pop(task_id, None)
-    _stopping_delegates.discard(task_id)
 
 
 def _reclaimable(row: dict) -> bool:
     task_id = row["id"]
     owner_id = row.get("owner_id")
-    if _active_delegates.get(task_id, object()) != owner_id:
-        return True
-    if row.get("cancel_requested"):
+    if task_id in _active_delegates and _active_delegates[task_id] == owner_id:
         return False
-    return task_id not in _stopping_delegates
+    return True
 
 
 class SqlDelegate:
