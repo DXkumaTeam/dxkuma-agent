@@ -1097,3 +1097,215 @@ async def test_postgres_large_job_recovery_downgrade_roundtrip() -> None:
             await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await admin.close()
+
+
+@pytest.mark.parametrize("entry", ["completion", "started", "journal"])
+async def test_postgres_legacy_null_forget_version_snapshot_is_atomic(
+    entry: str,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import delete, func, select, text, update
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.memory.sent_log import InMemorySentLog
+    from dxkuma_agent.ops.audit import MemoryAudit
+    from dxkuma_agent.runner.service import RoundService
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+    from dxkuma_agent.storage.tables import job_completion as jc_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    class DummyExecutor:
+        async def execute(self, *args, **kwargs) -> None:
+            return None
+
+    class Vectors:
+        async def delete(self, *args, **kwargs) -> None:
+            return None
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    db_forget = Database(PG_DSN)
+    chat_id = f"pg-legacy-race-{entry}-{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="旧事件", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": f"food-{job_id}",
+        "value": "apple",
+        "chat_id": chat_id,
+        "round_id": "old-round",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    outcomes = SqlJobOutcomes(db)
+    svc = None
+    original_session = db.session
+    try:
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            round_id="old-round",
+            payload=payload_to_json(payload),
+            senders=[["u1", "u"]],
+            profiles=[profile],
+            pending_outcome="silent",
+            forget_version=0,
+        )
+        if entry == "started":
+            assert await outcomes.mark_started(
+                job_id,
+                chat_id=chat_id,
+                round_id="old-round",
+                owner_token="tok",
+                forget_version=0,
+            )
+        elif entry == "journal":
+            assert await outcomes.journal_pending(
+                job_id,
+                chat_id=chat_id,
+                round_id="old-round",
+                pending_outcome="silent",
+                payload=payload_to_json(payload),
+                senders=[["u1", "u"]],
+                profiles=[profile],
+                forget_version=0,
+            )
+            async with db.session() as s:
+                await s.execute(delete(jc_t).where(jc_t.c.job_id == job_id))
+        async with db.session() as s:
+            await s.execute(
+                update(jc_t).where(jc_t.c.job_id == job_id).values(forget_version=None)
+            )
+            if entry == "started":
+                await s.execute(
+                    update(jr_t)
+                    .where(jr_t.c.job_id == job_id)
+                    .values(started_forget_version=None)
+                )
+            elif entry == "journal":
+                await s.execute(
+                    update(jr_t)
+                    .where(jr_t.c.job_id == job_id)
+                    .values(journal_forget_version=None)
+                )
+
+        table = "job_recovery" if entry != "completion" else "job_completion"
+        state = {"saw_target": False, "triggered": False, "active": True}
+
+        @asynccontextmanager
+        async def gated_session():
+            async with original_session() as s:
+
+                class Session:
+                    async def execute(self, statement, *args, **kwargs):
+                        sql = str(statement).lower()
+                        if (
+                            state["active"]
+                            and state["saw_target"]
+                            and not state["triggered"]
+                        ):
+                            state["triggered"] = True
+                            await forget_chat(db_forget, Vectors(), chat_id)
+                        result = await s.execute(statement, *args, **kwargs)
+                        if table in sql:
+                            state["saw_target"] = True
+                        return result
+
+                    def __getattr__(self, name):
+                        return getattr(s, name)
+
+                yield Session()
+
+        db.session = gated_session
+        svc = RoundService(
+            DummyExecutor(),
+            InMemorySentLog(),
+            MemoryAudit(),
+            max_sends=4,
+            wall_seconds=1,
+            concurrency=1,
+            queue_limit=1,
+            debounce_seconds=0,
+            db=db,
+        )
+        if entry == "started":
+            completion = await outcomes.started(job_id)
+        else:
+            completion = await svc._load_completion(job_id)
+        assert completion is not None
+        state["active"] = False
+        if not state["triggered"]:
+            await forget_chat(db_forget, Vectors(), chat_id)
+        if entry == "started":
+            applied = await outcomes.record(
+                job_id,
+                chat_id=chat_id,
+                outcome="uncertain",
+                round_id=completion.round_id,
+                forget_version=completion.forget_version,
+            )
+            assert applied is False
+        else:
+            recovered = await svc._recover_job_memory(completion)
+            async with db.session() as s:
+                events = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(event_t)
+                        .where(event_t.c.chat_id == chat_id)
+                    )
+                ).scalar_one()
+                facts = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(fact_t)
+                        .where(fact_t.c.key == profile["key"])
+                    )
+                ).scalar_one()
+                completed = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(jc_t)
+                        .where(jc_t.c.job_id == job_id)
+                    )
+                ).scalar_one()
+            assert recovered is None
+            assert events == 0
+            assert facts == 0
+            assert completed == 0
+        async with db.session() as s:
+            if entry == "started":
+                completed = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(jc_t)
+                        .where(jc_t.c.job_id == job_id)
+                    )
+                ).scalar_one()
+                assert completed == 0
+    finally:
+        db.session = original_session
+        if svc is not None:
+            await svc.close()
+        async with db.session() as s:
+            await s.execute(delete(event_t).where(event_t.c.chat_id == chat_id))
+            await s.execute(delete(fact_t).where(fact_t.c.key == profile["key"]))
+            await s.execute(delete(jc_t).where(jc_t.c.chat_id == chat_id))
+            await s.execute(delete(jr_t).where(jr_t.c.chat_id == chat_id))
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
+            await s.execute(
+                text("DELETE FROM chat_forget WHERE chat_id = :chat_id"),
+                {"chat_id": chat_id},
+            )
+        await db_forget.dispose()
+        await db.dispose()

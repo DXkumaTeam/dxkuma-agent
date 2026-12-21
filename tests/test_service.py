@@ -6648,3 +6648,172 @@ async def test_cleanup_single_active_chat_many_legacy_sends_bounded_memory() -> 
     assert completion is not None and completion.outcome == "uncertain"
     assert peak < 1_300_000, f"peak={peak}"
     assert elapsed < 60, f"elapsed={elapsed}"
+
+
+@pytest.mark.parametrize("entry", ["completion", "started", "journal"])
+async def test_legacy_null_forget_version_snapshot_is_atomic(
+    tmp_path, entry: str
+) -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+    from dxkuma_agent.storage.tables import job_completion as jc_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    path = tmp_path / f"legacy-race-{entry}.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    db_forget = Database(dsn)
+    chat_id = str(event().chat)
+    job_id = f"legacy-race-{entry}"
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="旧事件", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": "food",
+        "value": "apple",
+        "chat_id": chat_id,
+        "round_id": "old-round",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="pending",
+        round_id="old-round",
+        payload=payload_to_json(payload),
+        senders=[["u1", "u"]],
+        profiles=[profile],
+        pending_outcome="silent",
+        forget_version=0,
+    )
+    if entry == "started":
+        assert await outcomes.mark_started(
+            job_id,
+            chat_id=chat_id,
+            round_id="old-round",
+            owner_token="tok",
+            forget_version=0,
+        )
+    elif entry == "journal":
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="old-round",
+            pending_outcome="silent",
+            payload=payload_to_json(payload),
+            senders=[["u1", "u"]],
+            profiles=[profile],
+            forget_version=0,
+        )
+        async with db.session() as s:
+            await s.execute(jc_t.delete().where(jc_t.c.job_id == job_id))
+    async with db.session() as s:
+        await s.execute(
+            jc_t.update().where(jc_t.c.job_id == job_id).values(forget_version=None)
+        )
+        if entry == "started":
+            await s.execute(
+                jr_t.update()
+                .where(jr_t.c.job_id == job_id)
+                .values(started_forget_version=None)
+            )
+        elif entry == "journal":
+            await s.execute(
+                jr_t.update()
+                .where(jr_t.c.job_id == job_id)
+                .values(journal_forget_version=None)
+            )
+
+    table = "job_recovery" if entry != "completion" else "job_completion"
+    original_session = db.session
+    state = {"saw_target": False, "triggered": False, "active": True}
+
+    @asynccontextmanager
+    async def gated_session():
+        async with original_session() as s:
+
+            class Session:
+                async def execute(self, statement, *args, **kwargs):
+                    sql = str(statement).lower()
+                    if (
+                        state["active"]
+                        and state["saw_target"]
+                        and not state["triggered"]
+                    ):
+                        state["triggered"] = True
+                        await forget_chat(db_forget, FakeVectors(), chat_id)
+                    result = await s.execute(statement, *args, **kwargs)
+                    if table in sql:
+                        state["saw_target"] = True
+                    return result
+
+                def __getattr__(self, name):
+                    return getattr(s, name)
+
+            yield Session()
+
+    db.session = gated_session
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        if entry == "completion":
+            completion = await svc._load_completion(job_id)
+        elif entry == "journal":
+            completion = await svc._load_completion(job_id)
+        else:
+            completion = await outcomes.started(job_id)
+        assert completion is not None
+        state["active"] = False
+        if not state["triggered"]:
+            await forget_chat(db_forget, FakeVectors(), chat_id)
+        if entry == "started":
+            applied = await outcomes.record(
+                job_id,
+                chat_id=chat_id,
+                outcome="uncertain",
+                round_id=completion.round_id,
+                forget_version=completion.forget_version,
+            )
+            async with db.session() as s:
+                completed = len(
+                    (await s.execute(select(jc_t).where(jc_t.c.job_id == job_id))).all()
+                )
+            assert applied is False
+            assert completed == 0
+        else:
+            recovered = await svc._recover_job_memory(completion)
+            async with db.session() as s:
+                events = len(
+                    (
+                        await s.execute(
+                            select(event_t).where(event_t.c.chat_id == chat_id)
+                        )
+                    ).all()
+                )
+                facts = len(
+                    (
+                        await s.execute(select(fact_t).where(fact_t.c.user_id == "u1"))
+                    ).all()
+                )
+                completed = len(
+                    (await s.execute(select(jc_t).where(jc_t.c.job_id == job_id))).all()
+                )
+            assert recovered is None
+            assert events == 0
+            assert facts == 0
+            assert completed == 0
+    finally:
+        db.session = original_session
+        await svc.close()
+        await db_forget.dispose()
+        await db.dispose()

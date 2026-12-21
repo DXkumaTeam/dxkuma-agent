@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version_in
 from dxkuma_agent.storage.tables import audit as audit_t
+from dxkuma_agent.storage.tables import chat_forget as cf_t
 from dxkuma_agent.storage.tables import job_completion as jc_t
 from dxkuma_agent.storage.tables import job_recovery as jr_t
 
@@ -107,13 +108,6 @@ class SqlJobOutcomes:
             values["forget_version"] = recovery.forget_version
         return values
 
-    async def _forget_version_current(
-        self, s: AsyncSession, chat_id: str, stored_version: int | None
-    ) -> bool:
-        if stored_version is None:
-            return True
-        return await read_forget_version_in(s, chat_id) == stored_version
-
     @staticmethod
     def _coerce(
         recovery: JobRecovery | str | None,
@@ -169,9 +163,21 @@ class SqlJobOutcomes:
         )
 
     async def get(self, job_id: str) -> JobCompletion | None:
+        current_version = func.coalesce(cf_t.c.version, 0)
         async with self._db.session() as s:
             row = (
-                (await s.execute(select(jc_t).where(jc_t.c.job_id == job_id)))
+                (
+                    await s.execute(
+                        select(
+                            jc_t,
+                            current_version.label("current_forget_version"),
+                        )
+                        .select_from(
+                            jc_t.outerjoin(cf_t, jc_t.c.chat_id == cf_t.c.chat_id)
+                        )
+                        .where(jc_t.c.job_id == job_id)
+                    )
+                )
                 .mappings()
                 .first()
             )
@@ -179,9 +185,9 @@ class SqlJobOutcomes:
                 return None
             stored_version = row.get("forget_version")
             if stored_version is None:
-                # 0041 之前的历史完成事实没有版本；读取时捕获当前版本作为快照，
-                # 最终写事务仍按该快照复核遗忘。
-                stored_version = await read_forget_version_in(s, row["chat_id"])
+                # 0041 之前的历史完成事实没有版本；同一条 SQL 中携带当前版本作为
+                # 快照，避免正文与版本分两次读取时被并发遗忘绑定到新版本。
+                stored_version = int(row["current_forget_version"])
         return JobCompletion(
             job_id=row["job_id"],
             chat_id=row["chat_id"],
@@ -392,6 +398,7 @@ class SqlJobOutcomes:
 
     async def started(self, job_id: str) -> JobCompletion | None:
         """读取执行开始标记；遗忘版本已变化时视为已清除。"""
+        current_version = func.coalesce(cf_t.c.version, 0)
         async with self._db.session() as s:
             row = (
                 (
@@ -401,7 +408,12 @@ class SqlJobOutcomes:
                             jr_t.c.started_round_id,
                             jr_t.c.started_forget_version,
                             jr_t.c.started_at,
-                        ).where(jr_t.c.job_id == job_id)
+                            current_version.label("current_forget_version"),
+                        )
+                        .select_from(
+                            jr_t.outerjoin(cf_t, jr_t.c.chat_id == cf_t.c.chat_id)
+                        )
+                        .where(jr_t.c.job_id == job_id)
                     )
                 )
                 .mappings()
@@ -410,11 +422,10 @@ class SqlJobOutcomes:
             if row is None or row["started_at"] is None:
                 return None
             stored_version = row["started_forget_version"]
+            current = int(row["current_forget_version"])
             if stored_version is None:
-                stored_version = await read_forget_version_in(s, row["chat_id"])
-            elif not await self._forget_version_current(
-                s, row["chat_id"], stored_version
-            ):
+                stored_version = current
+            elif stored_version != current:
                 return None
         return JobCompletion(
             job_id=job_id,
@@ -514,6 +525,7 @@ class SqlJobOutcomes:
         return True
 
     async def journaled_pending(self, job_id: str) -> JobCompletion | None:
+        current_version = func.coalesce(cf_t.c.version, 0)
         async with self._db.session() as s:
             row = (
                 (
@@ -527,7 +539,12 @@ class SqlJobOutcomes:
                             jr_t.c.journal_profiles,
                             jr_t.c.journal_forget_version,
                             jr_t.c.journal_at,
-                        ).where(jr_t.c.job_id == job_id)
+                            current_version.label("current_forget_version"),
+                        )
+                        .select_from(
+                            jr_t.outerjoin(cf_t, jr_t.c.chat_id == cf_t.c.chat_id)
+                        )
+                        .where(jr_t.c.job_id == job_id)
                     )
                 )
                 .mappings()
@@ -536,11 +553,10 @@ class SqlJobOutcomes:
             if row is None or row["journal_at"] is None:
                 return None
             stored_version = row["journal_forget_version"]
+            current = int(row["current_forget_version"])
             if stored_version is None:
-                stored_version = await read_forget_version_in(s, row["chat_id"])
-            elif not await self._forget_version_current(
-                s, row["chat_id"], stored_version
-            ):
+                stored_version = current
+            elif stored_version != current:
                 return None
         return JobCompletion(
             job_id=job_id,
