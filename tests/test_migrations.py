@@ -234,3 +234,90 @@ def test_0039_backfills_job_recovery_from_old_audit() -> None:
         with Operations.context(MigrationContext.configure(conn)):
             migration.downgrade()
         assert "job_recovery" not in sa.inspect(conn).get_table_names()
+
+
+def test_backfill_job_recovery_batches_and_merges_partial_rows() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+    from dxkuma_agent.storage.tables import (
+        audit as audit_t,
+    )
+    from dxkuma_agent.storage.tables import (
+        job_recovery as jr_t,
+    )
+
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as conn:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        rows = []
+        for i in range(1200):
+            job_id = f"batch-job-{i}"
+            ts = datetime(2026, 1, 1, tzinfo=UTC)
+            if i % 2 == 0:
+                rows.append(
+                    {
+                        "kind": "job_execution_started",
+                        "chat_id": f"chat-{i}",
+                        "ts": ts,
+                        "payload": {
+                            "job_id": job_id,
+                            "round_id": f"start-{i}",
+                            "owner_token": f"start-token-{i}",
+                            "forget_version": 0,
+                        },
+                    }
+                )
+            rows.append(
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": f"chat-{i}",
+                    "ts": ts,
+                    "payload": {
+                        "job_id": job_id,
+                        "round_id": f"journal-{i}",
+                        "pending_outcome": "silent",
+                        "payload": {"events": [{"description": f"负载-{i}"}]},
+                        "senders": [["u1", "甲"]],
+                        "profiles": [],
+                        "owner_token": f"journal-token-{i}",
+                        "forget_version": 0,
+                    },
+                }
+            )
+        conn.execute(audit_t.insert(), rows)
+        conn.execute(
+            jr_t.insert().values(
+                job_id="batch-job-0",
+                chat_id="chat-0",
+                started_round_id="start-0",
+                started_owner_token="start-token-0",
+                started_forget_version=0,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                updated_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+        # 只写入了开始标记的部分回填行，其余字段应在批量回填中补齐。
+        assert backfill_job_recovery(conn) == 1199
+        assert backfill_job_recovery(conn) == 0
+        count = conn.execute(sa.text("SELECT COUNT(*) FROM job_recovery")).scalar_one()
+        partial = (
+            conn.execute(
+                sa.text("SELECT * FROM job_recovery WHERE job_id = 'batch-job-0'")
+            )
+            .mappings()
+            .one()
+        )
+    assert count == 1200
+    assert partial["started_round_id"] == "start-0"
+    assert partial["started_owner_token"] == "start-token-0"
+    assert partial["journal_round_id"] == "journal-0"
+    assert partial["journal_pending_outcome"] == "silent"
+    assert partial["journal_owner_token"] == "journal-token-0"
+    import json
+
+    payload = partial["journal_payload"]
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    assert payload == {"events": [{"description": "负载-0"}]}
