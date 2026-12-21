@@ -1457,7 +1457,10 @@ async def test_renew_failure_sets_lost_before_blocked_extend_lease(
         assert task_id is not None
         await started.wait()
         await asyncio.wait_for(store.extend_entered.wait(), timeout=5)
-        await asyncio.wait_for(cancel_seen.wait(), timeout=0.6)
+        try:
+            await asyncio.wait_for(cancel_seen.wait(), timeout=0.6)
+        except TimeoutError:
+            pytest.fail("普通续租失败后仍等待阻塞的备用续租，未立即取消本地执行器")
         await asyncio.wait_for(delegator._tasks["c"], timeout=5)
     finally:
         store.release_extend.set()
