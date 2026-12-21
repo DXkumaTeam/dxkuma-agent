@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 import pytest
@@ -5345,52 +5347,83 @@ async def test_rebuilt_service_recovers_when_stage_and_commit_and_record_fail(
         await db2.dispose()
 
 
+class _AsyncSelectGate:
+    def __init__(self, parties: int = 2, timeout: float = 2.0) -> None:
+        self._parties = parties
+        self._timeout = timeout
+        self._arrived = 0
+        self._event = asyncio.Event()
+        self.active = True
+
+    async def arrive(self) -> None:
+        self._arrived += 1
+        if self._arrived >= self._parties:
+            self._event.set()
+            return
+        await asyncio.wait_for(self._event.wait(), self._timeout)
+
+
+class _GatedSession:
+    def __init__(self, session, gate: _AsyncSelectGate) -> None:
+        self._session = session
+        self._gate = gate
+
+    async def execute(self, statement, *args, **kwargs):
+        result = await self._session.execute(statement, *args, **kwargs)
+        sql = str(statement).lstrip().upper()
+        if self._gate.active and sql.startswith("SELECT") and "FROM CHAT_FORGET" in sql:
+            await self._gate.arrive()
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+
+@asynccontextmanager
+async def _gated_database(db: Database, gate: _AsyncSelectGate):
+    original = db.session
+
+    @asynccontextmanager
+    async def wrapped():
+        async with original() as session:
+            yield _GatedSession(session, gate)
+
+    db.session = wrapped
+    try:
+        yield
+    finally:
+        gate.active = False
+        db.session = original
+
+
 async def test_concurrent_first_forget_uses_atomic_version(tmp_path) -> None:
-    import asyncio
-    import threading
-
-    from sqlalchemy import event
-
     from dxkuma_agent.storage.cleanup import forget_chat, forget_version
 
     dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r8-forget-first.db').as_posix()}"
     db_a = Database(dsn)
     await db_a.create_all()
     db_b = Database(dsn)
-    barrier = threading.Barrier(2, timeout=5)
-
-    def sync_select(conn, cursor, statement, parameters, context, executemany):
-        if statement.lstrip().upper().startswith("SELECT") and (
-            "FROM chat_forget" in statement
-        ):
-            barrier.wait()
-            return None
-        return None
-
-    event.listen(db_a._engine.sync_engine, "after_cursor_execute", sync_select)
-    event.listen(db_b._engine.sync_engine, "after_cursor_execute", sync_select)
+    gate = _AsyncSelectGate()
     try:
-        results = await asyncio.gather(
-            forget_chat(db_a, FakeVectors(), "c"),
-            forget_chat(db_b, FakeVectors(), "c"),
-            return_exceptions=True,
-        )
-    finally:
-        event.remove(db_a._engine.sync_engine, "after_cursor_execute", sync_select)
-        event.remove(db_b._engine.sync_engine, "after_cursor_execute", sync_select)
+        async with _gated_database(db_a, gate), _gated_database(db_b, gate):
+            results = await asyncio.gather(
+                forget_chat(db_a, FakeVectors(), "c"),
+                forget_chat(db_b, FakeVectors(), "c"),
+                return_exceptions=True,
+            )
+        gate.active = False
         version = await forget_version(db_b, "c")
+    finally:
         await db_a.dispose()
         await db_b.dispose()
-    assert not any(isinstance(r, BaseException) for r in results), results
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    errors = [r for r in results if isinstance(r, BaseException)]
+    assert [type(error) for error in errors] == []
+    assert len(successes) == 2
     assert version == 2
 
 
 async def test_concurrent_existing_forget_increments_each_version(tmp_path) -> None:
-    import asyncio
-    import threading
-
-    from sqlalchemy import event
-
     from dxkuma_agent.storage.cleanup import forget_chat, forget_version
 
     dsn = f"sqlite+aiosqlite:///{(tmp_path / 'r8-forget-existing.db').as_posix()}"
@@ -5398,31 +5431,23 @@ async def test_concurrent_existing_forget_increments_each_version(tmp_path) -> N
     await db_a.create_all()
     await forget_chat(db_a, FakeVectors(), "c")
     db_b = Database(dsn)
-    barrier = threading.Barrier(2, timeout=5)
-
-    def sync_select(conn, cursor, statement, parameters, context, executemany):
-        if statement.lstrip().upper().startswith("SELECT") and (
-            "FROM chat_forget" in statement
-        ):
-            barrier.wait()
-            return None
-        return None
-
-    event.listen(db_a._engine.sync_engine, "after_cursor_execute", sync_select)
-    event.listen(db_b._engine.sync_engine, "after_cursor_execute", sync_select)
+    gate = _AsyncSelectGate()
     try:
-        results = await asyncio.gather(
-            forget_chat(db_a, FakeVectors(), "c"),
-            forget_chat(db_b, FakeVectors(), "c"),
-            return_exceptions=True,
-        )
-    finally:
-        event.remove(db_a._engine.sync_engine, "after_cursor_execute", sync_select)
-        event.remove(db_b._engine.sync_engine, "after_cursor_execute", sync_select)
+        async with _gated_database(db_a, gate), _gated_database(db_b, gate):
+            results = await asyncio.gather(
+                forget_chat(db_a, FakeVectors(), "c"),
+                forget_chat(db_b, FakeVectors(), "c"),
+                return_exceptions=True,
+            )
+        gate.active = False
         version = await forget_version(db_b, "c")
+    finally:
         await db_a.dispose()
         await db_b.dispose()
-    assert not any(isinstance(r, BaseException) for r in results), results
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    errors = [r for r in results if isinstance(r, BaseException)]
+    assert [type(error) for error in errors] == []
+    assert len(successes) == 2
     assert version == 3
 
 
