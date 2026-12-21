@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.tables import callback as cb_t
 
 Guard = Callable[[AsyncSession], Awaitable[None]]
@@ -88,13 +89,18 @@ class SqlCallbacks:
                 .values(state="cancelled")
             )
 
-        if session is not None:
-            await self._db.guard_write(session, guard)
-            await run(session)
-            return
-        async with self._db.transaction() as s:
+        async def locked(s: AsyncSession) -> None:
+            # 以会话遗忘版本行作为按 chat 的稳定操作锁，使裁剪和登记与并发的
+            # 另一登记事务串行，最终待发数量不能越过配置上限。
+            await lock_forget_version(self._db, s, chat_id)
             await self._db.guard_write(s, guard)
             await run(s)
+
+        if session is not None:
+            await locked(session)
+            return
+        async with self._db.transaction() as s:
+            await locked(s)
 
     async def cancel(
         self,

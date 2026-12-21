@@ -677,3 +677,63 @@ async def test_postgres_job_recovery_downgrade_roundtrip_preserves_payload() -> 
     assert journal.payload == payload
     assert journal.senders == [["u1", "甲"]]
     assert journal.profiles == [{"key": "k", "value": "v"}]
+
+
+async def test_postgres_concurrent_callback_registration_respects_limit() -> None:
+    import asyncio
+
+    from sqlalchemy import delete, func, select
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+
+    alembic("upgrade", "head")
+    db_a = Database(PG_DSN)
+    db_b = Database(PG_DSN)
+    chats: list[str] = []
+    try:
+        for limit in (1, 3):
+            chat_id = f"pg-cb-{limit}-{uuid.uuid4().hex[:8]}"
+            chats.append(chat_id)
+            calls_a = SqlCallbacks(db_a)
+            for i in range(limit - 1):
+                await calls_a.add(chat_id, content=f"seed-{i}", source="reminder")
+
+            async def register(
+                db: Database,
+                content: str,
+                *,
+                chat_id: str = chat_id,
+                keep: int = limit - 1,
+            ) -> None:
+                calls = SqlCallbacks(db)
+                async with calls.transaction() as s:
+                    await calls.trim(chat_id, keep=keep, session=s)
+                    await asyncio.sleep(0.3)
+                    await calls.add(
+                        chat_id, content=content, source="reminder", session=s
+                    )
+
+            await asyncio.gather(
+                register(db_a, "a"),
+                register(db_b, "b"),
+            )
+            async with db_a.session() as s:
+                pending = (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(cb_t)
+                        .where(cb_t.c.chat_id == chat_id)
+                        .where(cb_t.c.state == "pending")
+                    )
+                ).scalar_one()
+            assert pending <= limit, (limit, pending)
+            assert pending == limit, (limit, pending)
+    finally:
+        async with db_a.session() as s:
+            await s.execute(delete(cb_t).where(cb_t.c.chat_id.in_(chats)))
+            await s.execute(delete(cf_t).where(cf_t.c.chat_id.in_(chats)))
+        await db_a.dispose()
+        await db_b.dispose()
