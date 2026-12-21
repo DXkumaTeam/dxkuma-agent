@@ -111,9 +111,7 @@ class RoundTransaction:
         return key
 
     async def sent(self, key: str, message_id: str | None = None) -> None:
-        await self.sent_log.commit(
-            key, message_id, forget_version=self.forget_version
-        )
+        await self.sent_log.commit(key, message_id, forget_version=self.forget_version)
 
     async def _release(self, key: str) -> bool:
         async with self._lock:
