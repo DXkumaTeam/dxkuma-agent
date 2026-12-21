@@ -555,6 +555,9 @@ delegate_task = Table(
     Column("lease_until", DateTime(timezone=True)),
     Column("cancel_requested", Boolean, nullable=False, server_default=false()),
     Column("result", Text),
+    Column("cost_tokens", Integer),
+    Column("cost_cache_read", Integer),
+    Column("cost_cache_creation", Integer),
     _created(),
     _updated(),
     Index(

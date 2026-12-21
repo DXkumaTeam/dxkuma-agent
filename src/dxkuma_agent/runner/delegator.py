@@ -9,7 +9,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
 from sqlalchemy.exc import IntegrityError
@@ -96,6 +96,23 @@ async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
             await asyncio.shield(reader)
     except BaseException:
         _silence_reader(reader)
+
+
+class _CostFields(TypedDict, total=False):
+    cost_tokens: int
+    cost_cache_read: int
+    cost_cache_creation: int
+
+
+def _cost_columns(cost_pending: tuple[int, int, int] | None) -> _CostFields:
+    if cost_pending is None:
+        return {}
+    tokens, cache_read, cache_creation = cost_pending
+    return {
+        "cost_tokens": tokens,
+        "cost_cache_read": cache_read,
+        "cost_cache_creation": cache_creation,
+    }
 
 
 def _reader_outcome(reader: asyncio.Task[Any]) -> tuple[bool, str | None]:
@@ -358,19 +375,108 @@ class Delegator:
             return task_id
 
     async def flush_pending_callbacks(self, chat_id: str | None = None) -> int:
-        """重投 callback_pending 委托，可由周期扫描入口安全重复调用。"""
+        """重投 callback_pending 委托并补偿待记账用量，可安全重复调用。"""
         if chat_id is not None:
             async with self._lock(chat_id):
                 return await self._flush_pending_callbacks(chat_id)
         try:
             rows = await self._db.pending_callbacks()
         except Exception:
-            return 0
+            rows = []
         delivered = 0
-        for cid in sorted({str(row["chat_id"]) for row in rows}):
+        chats = sorted({str(row["chat_id"]) for row in rows})
+        for cid in chats:
             async with self._lock(cid):
                 delivered += await self._flush_pending_callbacks(cid)
+        try:
+            cost_rows = await self._db.pending_cost_rows()
+        except Exception:
+            cost_rows = []
+        other_chats = sorted(
+            {
+                str(row["chat_id"])
+                for row in cost_rows
+                if row.get("state") != "callback_pending"
+            }
+            - set(chats)
+        )
+        for cid in other_chats:
+            async with self._lock(cid):
+                await self._flush_pending_costs(cid)
         return delivered
+
+    @staticmethod
+    def _pending_cost_values(row: dict[str, Any]) -> tuple[int, int, int] | None:
+        tokens = int(row.get("cost_tokens") or 0)
+        cache_read = int(row.get("cost_cache_read") or 0)
+        cache_creation = int(row.get("cost_cache_creation") or 0)
+        if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
+            return None
+        return tokens, cache_read, cache_creation
+
+    async def _settle_pending_cost(
+        self,
+        session: AsyncSession,
+        chat_id: str,
+        task_id: str,
+        row: dict[str, Any],
+    ) -> bool:
+        values = self._pending_cost_values(row)
+        if values is None:
+            return True
+        if self._cost is None:
+            return False
+        tokens, cache_read, cache_creation = values
+        await self._cost.add(
+            "delegate",
+            amount=0.0,
+            tokens=tokens,
+            cache_read=cache_read,
+            cache_creation=cache_creation,
+            chat_id=chat_id,
+            task_id=task_id,
+            session=session,
+        )
+        await self._db.clear_pending_cost(task_id, session=session)
+        return True
+
+    async def _flush_pending_costs(self, chat_id: str | None = None) -> int:
+        if self._cost is None:
+            return 0
+        try:
+            rows = await self._db.pending_cost_rows(chat_id)
+        except Exception:
+            return 0
+        cleared = 0
+        for row in rows:
+            if row.get("state") == "callback_pending":
+                continue
+            values = self._pending_cost_values(row)
+            if values is None:
+                continue
+            cid = str(row["chat_id"])
+            task_id = str(row["id"])
+            try:
+                async with self._db.transaction() as session:
+                    await self._db.lock_chat_forget(cid, session=session)
+                    current = await self._db.lock_row(task_id, session=session)
+                    if current is None:
+                        continue
+                    if not await self._settle_pending_cost(
+                        session, cid, task_id, current
+                    ):
+                        continue
+                    cleared += 1
+            except Exception as err:
+                await self._report_cost_failure(
+                    cid,
+                    task_id,
+                    tokens=values[0],
+                    cache_read=values[1],
+                    cache_creation=values[2],
+                    exc=err,
+                )
+        return cleared
 
     async def _flush_pending_callbacks(self, chat_id: str) -> int:
         try:
@@ -383,6 +489,13 @@ class Delegator:
             try:
                 async with self._db.transaction() as session:
                     await self._db.lock_chat_forget(chat_id, session=session)
+                    current = await self._db.lock_row(row["id"], session=session)
+                    if current is None or current.get("state") != "callback_pending":
+                        continue
+                    if not await self._settle_pending_cost(
+                        session, chat_id, row["id"], current
+                    ):
+                        continue
                     changed = await self._db.complete_pending_callback(
                         row["id"], session=session
                     )
@@ -403,6 +516,7 @@ class Delegator:
                             chat_id=chat_id,
                             task_id=row["id"],
                         )
+        await self._flush_pending_costs(chat_id)
         return delivered
 
     async def preempt(self, chat_id: str) -> bool:
@@ -680,9 +794,11 @@ class Delegator:
         finalizing: asyncio.Event,
         force_cancel: bool = False,
         stop_decided: asyncio.Event | None = None,
+        cost_pending: tuple[int, int, int] | None = None,
     ) -> None:
         finalizing.set()
         cancel_now = force_cancel
+        cost_fields = _cost_columns(cost_pending)
         async with self._lock(chat_id):
             try:
                 async with self._db.transaction() as session:
@@ -690,36 +806,66 @@ class Delegator:
                     cancel_now = cancel_now or (
                         stop_decided is not None and stop_decided.is_set()
                     )
-                    changed = False
-                    if not cancel_now:
+                    if (
+                        not cancel_now
+                        and cost_pending is not None
+                        and state != "cancelled"
+                    ):
+                        # 成本未落账时先停在 callback_pending 并持久化待记账
+                        # 用量；补偿成功后由 flush 原子记账并回投结果。
                         changed = await self._db.finish(
                             task_id,
-                            state=state,
-                            result=result,
+                            state="callback_pending",
+                            result=content,
                             owner_id=self._instance_id,
                             require_lease=True,
                             require_no_cancel=True,
+                            pending_state=state,
                             session=session,
+                            **cost_fields,
                         )
-                    if changed:
-                        await self._callbacks.add_capped(
-                            chat_id,
-                            content=content,
-                            max_pending=self._callback_max_pending,
-                            meta={"execution_generation": task_id},
-                            session=session,
-                        )
+                        if not changed:
+                            await self._db.finish(
+                                task_id,
+                                state="cancelled",
+                                result=None,
+                                owner_id=self._instance_id,
+                                session=session,
+                                **cost_fields,
+                            )
                     else:
-                        # 取消请求落库失败、本地已决定停止或租约已失时，
-                        # 仍由本执行者确认取消，不写 Callback；由 owner_id +
-                        # running 守卫持有权/终态。
-                        await self._db.finish(
-                            task_id,
-                            state="cancelled",
-                            result=None,
-                            owner_id=self._instance_id,
-                            session=session,
-                        )
+                        changed = False
+                        if not cancel_now:
+                            changed = await self._db.finish(
+                                task_id,
+                                state=state,
+                                result=result,
+                                owner_id=self._instance_id,
+                                require_lease=True,
+                                require_no_cancel=True,
+                                session=session,
+                                **cost_fields,
+                            )
+                        if changed:
+                            await self._callbacks.add_capped(
+                                chat_id,
+                                content=content,
+                                max_pending=self._callback_max_pending,
+                                meta={"execution_generation": task_id},
+                                session=session,
+                            )
+                        else:
+                            # 取消请求落库失败、本地已决定停止或租约已失时，
+                            # 仍由本执行者确认取消，不写 Callback；由 owner_id +
+                            # running 守卫持有权/终态。
+                            await self._db.finish(
+                                task_id,
+                                state="cancelled",
+                                result=None,
+                                owner_id=self._instance_id,
+                                session=session,
+                                **cost_fields,
+                            )
             except Exception:
                 cancel_now = cancel_now or (
                     stop_decided is not None and stop_decided.is_set()
@@ -742,6 +888,7 @@ class Delegator:
                             require_lease=True,
                             require_no_cancel=True,
                             pending_state=state,
+                            **cost_fields,
                         )
                     if not compensated:
                         compensated = await self._db.finish(
@@ -749,6 +896,7 @@ class Delegator:
                             state="cancelled",
                             result=None,
                             owner_id=self._instance_id,
+                            **cost_fields,
                         )
                     if not compensated and self._audit is not None:
                         with suppress(Exception):
@@ -846,6 +994,13 @@ class Delegator:
                 task_id=task_id,
             )
         except Exception as err:
+            with suppress(Exception):
+                await self._db.add_pending_cost(
+                    task_id,
+                    tokens=tokens,
+                    cache_read=cache_read,
+                    cache_creation=cache_creation,
+                )
             await self._report_cost_failure(
                 chat_id,
                 task_id,
@@ -933,8 +1088,12 @@ class Delegator:
                     finally:
                         _current_generation.reset(token)
                 except Exception as exc:
+                    usage = self._usage_values(exc)
+                    charged = False
                     with suppress(Exception):
-                        await self._charge_tokens(chat_id, task_id, exc)
+                        charged = await self._charge_tokens(
+                            chat_id, task_id, exc, values=usage
+                        )
                     await self._finalize(
                         chat_id,
                         task_id,
@@ -944,10 +1103,16 @@ class Delegator:
                         finalizing=finalizing,
                         force_cancel=stop_decided.is_set(),
                         stop_decided=stop_decided,
+                        cost_pending=(usage if not charged and usage[0] > 0 else None),
                     )
                     return
+                usage = self._usage_values(result)
+                charged = False
                 with suppress(Exception):
-                    await self._charge_tokens(chat_id, task_id, result)
+                    charged = await self._charge_tokens(
+                        chat_id, task_id, result, values=usage
+                    )
+                cost_pending = usage if not charged and usage[0] > 0 else None
                 if stop_decided.is_set():
                     await self._finalize(
                         chat_id,
@@ -958,6 +1123,7 @@ class Delegator:
                         finalizing=finalizing,
                         force_cancel=True,
                         stop_decided=stop_decided,
+                        cost_pending=cost_pending,
                     )
                     return
                 text = result.strip()[: self._result_chars] or "（没有产出结果）"
@@ -969,16 +1135,19 @@ class Delegator:
                     content=text,
                     finalizing=finalizing,
                     stop_decided=stop_decided,
+                    cost_pending=cost_pending,
                 )
         except asyncio.CancelledError as exc:
-            charged = self._usage_values(exc)
+            usage = self._usage_values(exc)
+            charged = False
             with suppress(Exception):
-                await self._charge_tokens(chat_id, task_id, exc, values=charged)
-            self._schedule_late_usage(chat_id, task_id, exc, charged)
+                charged = await self._charge_tokens(chat_id, task_id, exc, values=usage)
+            self._schedule_late_usage(chat_id, task_id, exc, usage)
             await self._db.finish(
                 task_id,
                 state="cancelled",
                 result=None,
                 owner_id=self._instance_id,
+                **_cost_columns(usage if not charged and usage[0] > 0 else None),
             )
             raise

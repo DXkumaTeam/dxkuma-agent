@@ -234,6 +234,9 @@ class SqlDelegate:
         require_no_cancel: bool = False,
         require_cancel: bool = False,
         pending_state: str | None = None,
+        cost_tokens: int | None = None,
+        cost_cache_read: int | None = None,
+        cost_cache_creation: int | None = None,
         now: datetime | None = None,
         session: AsyncSession | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
@@ -255,13 +258,18 @@ class SqlDelegate:
             stmt = stmt.where(t.c.cancel_requested.is_(False))
         if require_cancel:
             stmt = stmt.where(t.c.cancel_requested.is_(True))
-        values = stmt.values(
-            state=state,
-            pending_state=pending_state,
-            result=result,
-            cancel_requested=False,
-            updated_at=at,
-        )
+        changes: dict[str, Any] = {
+            "state": state,
+            "pending_state": pending_state,
+            "result": result,
+            "cancel_requested": False,
+            "updated_at": at,
+        }
+        if cost_tokens is not None:
+            changes["cost_tokens"] = max(0, cost_tokens)
+            changes["cost_cache_read"] = max(0, cost_cache_read or 0)
+            changes["cost_cache_creation"] = max(0, cost_cache_creation or 0)
+        values = stmt.values(**changes)
         if session is not None:
             await self._db.guard_write(session, guard)
             result_row = cast("CursorResult[Any]", await session.execute(values))
@@ -279,6 +287,83 @@ class SqlDelegate:
         async with self._db.session() as s:
             rows = (await s.execute(query)).mappings().all()
         return [dict(row) for row in rows]
+
+    async def lock_row(
+        self, task_id: str, *, session: AsyncSession
+    ) -> dict[str, Any] | None:
+        row = (
+            (
+                await session.execute(
+                    select(t).where(t.c.id == task_id).with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row else None
+
+    async def pending_cost_rows(
+        self, chat_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = select(t).where(
+            or_(
+                t.c.cost_tokens.is_not(None),
+                t.c.cost_cache_read.is_not(None),
+                t.c.cost_cache_creation.is_not(None),
+            )
+        )
+        if chat_id is not None:
+            query = query.where(t.c.chat_id == chat_id)
+        query = query.order_by(t.c.created_at)
+        async with self._db.session() as s:
+            rows = (await s.execute(query)).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def clear_pending_cost(
+        self, task_id: str, *, session: AsyncSession | None = None
+    ) -> bool:
+        stmt = (
+            update(t)
+            .where(t.c.id == task_id)
+            .values(
+                cost_tokens=None,
+                cost_cache_read=None,
+                cost_cache_creation=None,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        if session is not None:
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
+        async with self._db.session() as s:
+            result = cast("CursorResult[Any]", await s.execute(stmt))
+        return bool(result.rowcount)
+
+    async def add_pending_cost(
+        self,
+        task_id: str,
+        *,
+        tokens: int,
+        cache_read: int = 0,
+        cache_creation: int = 0,
+    ) -> bool:
+        if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
+            return False
+        stmt = (
+            update(t)
+            .where(t.c.id == task_id)
+            .values(
+                cost_tokens=func.coalesce(t.c.cost_tokens, 0) + max(0, tokens),
+                cost_cache_read=func.coalesce(t.c.cost_cache_read, 0)
+                + max(0, cache_read),
+                cost_cache_creation=func.coalesce(t.c.cost_cache_creation, 0)
+                + max(0, cache_creation),
+                updated_at=datetime.now(UTC),
+            )
+        )
+        async with self._db.session() as s:
+            result = cast("CursorResult[Any]", await s.execute(stmt))
+        return bool(result.rowcount)
 
     async def complete_pending_callback(
         self, task_id: str, *, session: AsyncSession | None = None

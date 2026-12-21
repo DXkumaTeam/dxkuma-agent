@@ -2586,7 +2586,7 @@ async def test_delegate_stop_after_result_records_tokens_with_task_id(
     assert usage[0]["tokens"] == 23
 
 
-async def test_delegate_cost_write_failure_is_audited(tmp_path) -> None:
+async def test_delegate_cost_write_failure_is_audited_and_recovered(tmp_path) -> None:
     from dxkuma_agent.runner.sdk_text import RunText
     from dxkuma_agent.storage.cost import SqlCost
 
@@ -2594,8 +2594,10 @@ async def test_delegate_cost_write_failure_is_audited(tmp_path) -> None:
     await db.create_all()
 
     class FailingTokenCost(SqlCost):
+        fail = True
+
         async def add(self, pool: str, **kwargs) -> None:
-            if kwargs.get("tokens"):
+            if kwargs.get("tokens") and self.fail:
                 raise RuntimeError("cost db down")
             await super().add(pool, **kwargs)
 
@@ -2613,15 +2615,39 @@ async def test_delegate_cost_write_failure_is_audited(tmp_path) -> None:
         await asyncio.wait_for(delegator._tasks["c"], timeout=5)
         row = await SqlDelegate(db).by_id(task_id)
         used = await cost.used_tokens("delegate")
+        failures = [
+            item for item in audit.rows if item["kind"] == "delegate_cost_failed"
+        ]
+        await asyncio.sleep(0)
+        cost.fail = False
+        delivered = await delegator.flush_pending_callbacks("c")
+        recovered = await SqlDelegate(db).by_id(task_id)
+        used_after = await cost.used_tokens("delegate")
+        due = await SqlCallbacks(db).due(datetime.now(UTC) + timedelta(seconds=1))
+        async with db.session() as s:
+            from sqlalchemy import select
+
+            from dxkuma_agent.storage.tables import cost as cost_t
+
+            cost_rows = [
+                dict(item)
+                for item in (await s.execute(select(cost_t))).mappings().all()
+            ]
     finally:
         if delegator._tasks:
             await asyncio.gather(
                 *list(delegator._tasks.values()), return_exceptions=True
             )
         await db.dispose()
-    assert row is not None and row["state"] == "done"
+    assert row is not None and row["state"] == "callback_pending"
+    assert row["pending_state"] == "done"
+    assert row["result"] == "ok"
+    assert (row["cost_tokens"], row["cost_cache_read"], row["cost_cache_creation"]) == (
+        42,
+        5,
+        3,
+    )
     assert used == 0
-    failures = [item for item in audit.rows if item["kind"] == "delegate_cost_failed"]
     assert len(failures) == 1
     assert failures[0]["task_id"] == task_id
     assert failures[0]["chat_id"] == "c"
@@ -2629,6 +2655,85 @@ async def test_delegate_cost_write_failure_is_audited(tmp_path) -> None:
     assert failures[0]["cache_read"] == 5
     assert failures[0]["cache_creation"] == 3
     assert "cost db down" in failures[0]["reason"]
+    assert delivered == 1
+    assert recovered is not None and recovered["state"] == "done"
+    assert recovered["pending_state"] is None
+    assert recovered["result"] == "ok"
+    assert (
+        recovered["cost_tokens"],
+        recovered["cost_cache_read"],
+        recovered["cost_cache_creation"],
+    ) == (None, None, None)
+    assert used_after == 42
+    usage_rows = [item for item in cost_rows if item["tokens"]]
+    assert len(usage_rows) == 1
+    assert usage_rows[0]["task_id"] == task_id
+    assert usage_rows[0]["tokens"] == 42
+    assert usage_rows[0]["cache_read_tokens"] == 5
+    assert usage_rows[0]["cache_creation_tokens"] == 3
+    assert [item["payload"]["content"] for item in due] == ["ok"]
+
+
+async def test_delegate_cost_and_audit_failure_still_persists_pending_usage(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-audit-fail.db'}")
+    await db.create_all()
+
+    class FailingAudit:
+        async def write(self, kind: str, **fields) -> None:
+            raise RuntimeError("audit db down")
+
+    class FailingTokenCost(SqlCost):
+        fail = True
+
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens") and self.fail:
+                raise RuntimeError("cost db down")
+            await super().add(pool, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 17, cache_read=2, cache_creation=1)
+
+    cost = FailingTokenCost(db)
+    delegator = Delegator(
+        SqlDelegate(db), SqlCallbacks(db), run, cost=cost, audit=FailingAudit()
+    )
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        await asyncio.sleep(0)
+        row = await SqlDelegate(db).by_id(task_id)
+        used = await cost.used_tokens("delegate")
+        cost.fail = False
+        delivered = await delegator.flush_pending_callbacks()
+        recovered = await SqlDelegate(db).by_id(task_id)
+        used_after = await cost.used_tokens("delegate")
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None and row["state"] == "callback_pending"
+    assert (
+        row["cost_tokens"],
+        row["cost_cache_read"],
+        row["cost_cache_creation"],
+    ) == (17, 2, 1)
+    assert used == 0
+    assert delivered == 1
+    assert recovered is not None and recovered["state"] == "done"
+    assert (
+        recovered["cost_tokens"],
+        recovered["cost_cache_read"],
+        recovered["cost_cache_creation"],
+    ) == (None, None, None)
+    assert used_after == 17
 
 
 async def test_delegate_done_cost_records_task_id(tmp_path) -> None:

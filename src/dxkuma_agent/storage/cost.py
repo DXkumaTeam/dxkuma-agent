@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import cost as cost_t
@@ -46,21 +47,24 @@ class SqlCost:
         cache_creation: int = 0,
         chat_id: str = "",
         task_id: str | None = None,
+        session: AsyncSession | None = None,
     ) -> None:
+        values = {
+            "id": uuid.uuid4().hex,
+            "pool": pool,
+            "amount": amount,
+            "tokens": max(0, tokens),
+            "input_tokens": max(0, input_tokens),
+            "cache_read_tokens": max(0, cache_read),
+            "cache_creation_tokens": max(0, cache_creation),
+            "chat_id": chat_id,
+            "task_id": task_id,
+        }
+        if session is not None:
+            await session.execute(cost_t.insert().values(**values))
+            return
         async with self._db.session() as s:
-            await s.execute(
-                cost_t.insert().values(
-                    id=uuid.uuid4().hex,
-                    pool=pool,
-                    amount=amount,
-                    tokens=max(0, tokens),
-                    input_tokens=max(0, input_tokens),
-                    cache_read_tokens=max(0, cache_read),
-                    cache_creation_tokens=max(0, cache_creation),
-                    chat_id=chat_id,
-                    task_id=task_id,
-                )
-            )
+            await s.execute(cost_t.insert().values(**values))
 
     async def used(self, pool: str, *, days: float = 1.0) -> float:
         since = datetime.now(UTC) - timedelta(days=days)
