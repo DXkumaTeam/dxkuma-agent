@@ -11,8 +11,8 @@ from sqlalchemy import ColumnElement, CursorResult, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version_in
 from dxkuma_agent.storage.tables import audit as audit_t
-from dxkuma_agent.storage.tables import chat_forget as cf_t
 from dxkuma_agent.storage.tables import job_completion as jc_t
 
 RECOVERABLE_OUTCOMES = frozenset({"pending", "memory_failed"})
@@ -37,13 +37,35 @@ class SqlJobOutcomes:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    async def _guard_write(self, s: AsyncSession, guard: OwnerCheck | None) -> bool:
+    async def _prepare_write(
+        self,
+        s: AsyncSession,
+        guard: OwnerCheck | None,
+        *,
+        chat_id: str | None = None,
+        forget_version: int | None = None,
+    ) -> str:
+        if self._db.dialect == "sqlite":
+            if guard is not None and not await guard(s):
+                return "lost"
+            if await self._db.acquire_write_lock(s) and guard is not None:
+                if not await guard(s):
+                    return "lost"
+            if forget_version is not None and chat_id is not None:
+                current = await read_forget_version_in(s, chat_id)
+                if current != forget_version:
+                    return "stale"
+            return "ok"
+        if forget_version is not None and chat_id is not None:
+            current = await lock_forget_version(self._db, s, chat_id)
+            if current != forget_version:
+                return "stale"
         if guard is not None and not await guard(s):
-            return False
-        if await self._db.acquire_write_lock(s) and guard is not None:
-            if not await guard(s):
-                return False
-        return True
+            return "lost"
+        return "ok"
+
+    async def _guard_write(self, s: AsyncSession, guard: OwnerCheck | None) -> bool:
+        return await self._prepare_write(s, guard) == "ok"
 
     async def get(self, job_id: str) -> JobCompletion | None:
         async with self._db.session() as s:
@@ -78,11 +100,14 @@ class SqlJobOutcomes:
         pending_outcome: str | None = None,
         session: AsyncSession | None = None,
         guard: OwnerCheck | None = None,
+        forget_version: int | None = None,
+        terminal_check: OwnerCheck | None = None,
     ) -> bool:
         """条件写入完成事实：只允许推进同一轮次，或让终态覆盖待恢复记录。
 
         已存在的终态只能被同轮次、同结果的幂等写入更新，旧轮次不能覆盖新
-        持有者已经落库的结果。传入 guard 时，在同一事务内先确认持有权。
+        持有者已经落库的结果。传入 guard 时，在同一事务内先确认持有权；
+        传入 forget_version 时在同一事务内锁定并核对会话遗忘版本。
         """
         if session is not None:
             return await self._record(
@@ -96,6 +121,8 @@ class SqlJobOutcomes:
                 profiles=profiles,
                 pending_outcome=pending_outcome,
                 guard=guard,
+                forget_version=forget_version,
+                terminal_check=terminal_check,
             )
         async with self._db.transaction() as s:
             return await self._record(
@@ -109,6 +136,8 @@ class SqlJobOutcomes:
                 profiles=profiles,
                 pending_outcome=pending_outcome,
                 guard=guard,
+                forget_version=forget_version,
+                terminal_check=terminal_check,
             )
 
     async def stage(
@@ -204,16 +233,13 @@ class SqlJobOutcomes:
             "forget_version": forget_version,
         }
         async with self._db.transaction() as s:
-            if not await self._guard_write(s, guard):
+            if (
+                await self._prepare_write(
+                    s, guard, chat_id=chat_id, forget_version=forget_version
+                )
+                != "ok"
+            ):
                 return False
-            if forget_version is not None:
-                current = (
-                    await s.execute(
-                        select(cf_t.c.version).where(cf_t.c.chat_id == chat_id)
-                    )
-                ).scalar_one_or_none()
-                if int(current or 0) != forget_version:
-                    return False
             await s.execute(
                 audit_t.insert().values(
                     kind=JOB_STARTED_KIND,
@@ -245,12 +271,8 @@ class SqlJobOutcomes:
             body = row["payload"] or {}
             stored_version = body.get("forget_version")
             if stored_version is not None:
-                current = (
-                    await s.execute(
-                        select(cf_t.c.version).where(cf_t.c.chat_id == row["chat_id"])
-                    )
-                ).scalar_one_or_none()
-                if int(current or 0) != stored_version:
+                current = await read_forget_version_in(s, row["chat_id"])
+                if current != stored_version:
                     return None
         return JobCompletion(
             job_id=job_id,
@@ -285,16 +307,13 @@ class SqlJobOutcomes:
             "forget_version": forget_version,
         }
         async with self._db.transaction() as s:
-            if not await self._guard_write(s, guard):
+            if (
+                await self._prepare_write(
+                    s, guard, chat_id=chat_id, forget_version=forget_version
+                )
+                != "ok"
+            ):
                 return False
-            if forget_version is not None:
-                current = (
-                    await s.execute(
-                        select(cf_t.c.version).where(cf_t.c.chat_id == chat_id)
-                    )
-                ).scalar_one_or_none()
-                if int(current or 0) != forget_version:
-                    return False
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,
@@ -320,9 +339,14 @@ class SqlJobOutcomes:
                 .mappings()
                 .first()
             )
-        if row is None:
-            return None
-        body = row["payload"] or {}
+            if row is None:
+                return None
+            body = row["payload"] or {}
+            stored_version = body.get("forget_version")
+            if stored_version is not None:
+                current = await read_forget_version_in(s, row["chat_id"])
+                if current != stored_version:
+                    return None
         return JobCompletion(
             job_id=job_id,
             chat_id=row["chat_id"],
@@ -353,8 +377,17 @@ class SqlJobOutcomes:
         profiles: list[dict[str, Any]] | None = None,
         pending_outcome: str | None = None,
         guard: OwnerCheck | None = None,
+        forget_version: int | None = None,
+        terminal_check: OwnerCheck | None = None,
     ) -> bool:
-        if not await self._guard_write(s, guard):
+        if (
+            await self._prepare_write(
+                s, guard, chat_id=chat_id, forget_version=forget_version
+            )
+            != "ok"
+        ):
+            return False
+        if terminal_check is not None and await terminal_check(s):
             return False
         existing = (
             (

@@ -5424,3 +5424,26 @@ async def test_concurrent_existing_forget_increments_each_version(tmp_path) -> N
         await db_b.dispose()
     assert not any(isinstance(r, BaseException) for r in results), results
     assert version == 3
+
+
+async def test_journal_read_rechecks_saved_forget_version() -> None:
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    outcomes = SqlJobOutcomes(db)
+    chat_id = str(event().chat)
+    try:
+        assert await outcomes.journal_pending(
+            "job-version-recheck",
+            chat_id=chat_id,
+            round_id="old-round",
+            pending_outcome="silent",
+            forget_version=0,
+        )
+        async with db.session() as s:
+            await s.execute(cf_t.insert().values(chat_id=chat_id, version=1))
+        assert await outcomes.journaled_pending("job-version-recheck") is None
+    finally:
+        await db.dispose()

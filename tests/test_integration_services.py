@@ -365,3 +365,76 @@ async def test_fifty_concurrent_rounds() -> None:
     assert svc._dispatcher.errors == []
     archived = [r for r in audit.rows if r["kind"] == "round_archived"]
     assert len(archived) == 50
+
+
+async def test_postgres_forget_serializes_with_pending_journal() -> None:
+    """CLI P1：journal 持有 Callback 锁期间 forget 完成后不得残留恢复负载。"""
+    import asyncio
+    from datetime import timedelta
+
+    from sqlalchemy import delete, select
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat, forget_version
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import JOURNAL_KIND, SqlJobOutcomes
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    class Vec:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    alembic("upgrade", "head")
+    db_a = Database(PG_DSN)
+    db_b = Database(PG_DSN)
+    chat_id = f"pg-forget-{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    calls = SqlCallbacks(db_a)
+    outcomes = SqlJobOutcomes(db_a)
+    now = datetime.now(UTC)
+    try:
+        cb_id = await calls.add(
+            chat_id, content="结果", fire_at=now - timedelta(seconds=1)
+        )
+        token = await calls.claim(cb_id, now=now)
+        assert token is not None
+        b_task: list[asyncio.Task[dict[str, int]]] = []
+
+        async def racing_guard(session) -> bool:
+            ok = await calls.owned(cb_id, token, session=session)
+            if ok and not b_task:
+                b_task.append(asyncio.create_task(forget_chat(db_b, Vec(), chat_id)))
+                await asyncio.sleep(0.2)
+            return ok
+
+        applied = await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="old-round",
+            pending_outcome="silent",
+            guard=racing_guard,
+            forget_version=0,
+        )
+        assert applied
+        assert b_task
+        await b_task[0]
+        async with db_a.session() as s:
+            rows = (
+                await s.execute(
+                    select(audit_t.c.id).where(
+                        audit_t.c.kind == JOURNAL_KIND,
+                        audit_t.c.payload["job_id"].as_string() == job_id,
+                    )
+                )
+            ).all()
+        assert rows == []
+        assert await forget_version(db_a, chat_id) == 1
+        assert await calls.state(cb_id) is None
+    finally:
+        async with db_a.session() as s:
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
+            await s.execute(delete(cb_t).where(cb_t.c.chat_id == chat_id))
+            await s.execute(delete(cf_t).where(cf_t.c.chat_id == chat_id))
+        await db_a.dispose()
+        await db_b.dispose()
