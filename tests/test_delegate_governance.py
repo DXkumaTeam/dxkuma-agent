@@ -1640,6 +1640,140 @@ async def test_reminder_cannot_displace_pending_delegate_completion(
         await db.dispose()
 
 
+async def test_callback_trim_evicts_lowest_priority_oldest_within_source(
+    tmp_path,
+) -> None:
+    from sqlalchemy import select, update
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'callback-trim-priority.db'}")
+    await db.create_all()
+    calls = SqlCallbacks(db)
+    future = datetime.now(UTC) + timedelta(hours=1)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def seed(chat_id: str, entries: list[tuple[str, str]]) -> dict[str, str]:
+        ids: dict[str, str] = {}
+        for index, (content, source) in enumerate(entries):
+            callback_id = await calls.add(
+                chat_id, content=content, source=source, fire_at=future
+            )
+            ids[content] = callback_id
+            async with db.transaction() as s:
+                await s.execute(
+                    update(cb_t)
+                    .where(cb_t.c.id == callback_id)
+                    .values(created_at=base + timedelta(seconds=index))
+                )
+        return ids
+
+    async def states(chat_id: str) -> dict[str, str]:
+        async with db.session() as s:
+            rows = (
+                await s.execute(
+                    select(cb_t.c.payload, cb_t.c.state).where(
+                        cb_t.c.chat_id == chat_id
+                    )
+                )
+            ).all()
+        return {payload["content"]: state for payload, state in rows}
+
+    try:
+        await seed(
+            "mixed-old-completion-first",
+            [("old", "task_completion"), ("rem", "reminder")],
+        )
+        admitted = await calls.add_capped(
+            "mixed-old-completion-first",
+            content="new",
+            source="task_completion",
+            max_pending=2,
+            fire_at=future,
+        )
+        assert admitted is not None
+        assert await states("mixed-old-completion-first") == {
+            "old": "pending",
+            "rem": "cancelled",
+            "new": "pending",
+        }
+
+        await seed(
+            "mixed-old-reminder-first",
+            [("old-rem", "reminder"), ("old-done", "task_completion")],
+        )
+        admitted = await calls.add_capped(
+            "mixed-old-reminder-first",
+            content="new-done",
+            source="task_completion",
+            max_pending=2,
+            fire_at=future,
+        )
+        assert admitted is not None
+        assert await states("mixed-old-reminder-first") == {
+            "old-rem": "cancelled",
+            "old-done": "pending",
+            "new-done": "pending",
+        }
+
+        await seed(
+            "all-completions",
+            [("done-1", "task_completion"), ("done-2", "task_completion")],
+        )
+        admitted = await calls.add_capped(
+            "all-completions",
+            content="done-3",
+            source="task_completion",
+            max_pending=2,
+            fire_at=future,
+        )
+        assert admitted is not None
+        assert await states("all-completions") == {
+            "done-1": "cancelled",
+            "done-2": "pending",
+            "done-3": "pending",
+        }
+
+        await seed(
+            "reminder-incoming-mixed",
+            [("old-done", "task_completion"), ("old-rem", "reminder")],
+        )
+        admitted = await calls.add_capped(
+            "reminder-incoming-mixed",
+            content="new-rem",
+            source="reminder",
+            max_pending=2,
+            fire_at=future,
+        )
+        assert admitted is not None
+        assert await states("reminder-incoming-mixed") == {
+            "old-done": "pending",
+            "old-rem": "cancelled",
+            "new-rem": "pending",
+        }
+
+        await seed(
+            "reminder-rejected-by-completions",
+            [("done-1", "task_completion"), ("done-2", "task_completion")],
+        )
+        rejected = await calls.add_capped(
+            "reminder-rejected-by-completions",
+            content="late-rem",
+            source="reminder",
+            max_pending=2,
+            fire_at=future,
+        )
+        assert rejected is None
+        assert await states("reminder-rejected-by-completions") == {
+            "done-1": "pending",
+            "done-2": "pending",
+        }
+    finally:
+        await db.dispose()
+
+
 async def test_cross_process_all_lease_failures_isolate_stale_execution(
     tmp_path,
 ) -> None:

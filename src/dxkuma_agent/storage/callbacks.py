@@ -120,7 +120,8 @@ class SqlCallbacks:
 
         incoming_source 为空时只保留本会话最新的 keep 条待发（keep<=0 清空）。
         指定 incoming_source 时，把待发压到至多 keep 条以容纳新登记：优先取消
-        不高于该来源优先级的最早记录；若可取消记录不足则不改动并返回 False。
+        不高于该来源优先级中优先级最低、同优先级最早的记录；若可取消记录不足
+        则不改动并返回 False。
         """
 
         async def run(s: AsyncSession) -> bool:
@@ -164,14 +165,15 @@ class SqlCallbacks:
             if needed <= 0:
                 return True
             priority = _source_priority(incoming_source)
-            evictable = [
-                row["id"] for row in rows if _source_priority(row["kind"]) <= priority
-            ]
+            evictable = sorted(
+                (row for row in rows if _source_priority(row["kind"]) <= priority),
+                key=lambda row: _source_priority(row["kind"]),
+            )
             if len(evictable) < needed:
                 return False
             await s.execute(
                 update(cb_t)
-                .where(cb_t.c.id.in_(evictable[:needed]))
+                .where(cb_t.c.id.in_([row["id"] for row in evictable[:needed]]))
                 .where(cb_t.c.state == "pending")
                 .values(state="cancelled")
             )
