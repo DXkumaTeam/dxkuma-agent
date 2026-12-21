@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
@@ -234,7 +235,13 @@ class Database:
             "sqlite_immediate"
         ):
             return False
-        await session.execute(text("BEGIN IMMEDIATE"))
+        try:
+            await session.execute(text("BEGIN IMMEDIATE"))
+        except OperationalError as exc:
+            # 事务已因先前的写语句取得 SQLite 写锁；BEGIN IMMEDIATE 会报
+            # cannot start a transaction within a transaction。
+            if "cannot start a transaction within a transaction" not in str(exc.orig):
+                raise
         session.info["sqlite_immediate"] = True
         return True
 

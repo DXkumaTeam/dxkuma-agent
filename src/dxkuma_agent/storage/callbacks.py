@@ -55,6 +55,41 @@ class SqlCallbacks:
             await s.execute(stmt)
         return callback_id
 
+    async def add_capped(
+        self,
+        chat_id: str,
+        *,
+        content: str,
+        max_pending: int = 0,
+        source: str = "task_completion",
+        fire_at: datetime | None = None,
+        session: AsyncSession | None = None,
+        guard: Guard | None = None,
+    ) -> str:
+        """按会话待发上限裁剪并登记；所有 Callback 来源共用同一保留策略。"""
+
+        async def run(s: AsyncSession) -> str:
+            if max_pending > 0:
+                await self.trim(
+                    chat_id,
+                    keep=max_pending - 1,
+                    session=s,
+                    guard=guard,
+                )
+            return await self.add(
+                chat_id,
+                content=content,
+                source=source,
+                fire_at=fire_at,
+                session=s,
+                guard=guard,
+            )
+
+        if session is not None:
+            return await run(session)
+        async with self._db.transaction() as s:
+            return await run(s)
+
     async def trim(
         self,
         chat_id: str,

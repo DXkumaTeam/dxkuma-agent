@@ -187,7 +187,7 @@ ASCII 词按边界匹配），用来修读音/错写；`【…】` 心理独白�
 | `DXKUMA_DELEGATE_MAX_ROUNDS` | `10` | 单次委托最大回合数 |
 | `DXKUMA_CALLBACK_MAX_ATTEMPTS` | `3` | Callback 最大重试次数 |
 | `DXKUMA_CALLBACK_RETRY_BASE_SECONDS` | `60` | Callback 重试退避基数（秒） |
-| `DXKUMA_CALLBACK_MAX_PENDING_PER_CHAT` | `3` | 每 chat 最终待发总数上限；`0` 不限 |
+| `DXKUMA_CALLBACK_MAX_PENDING_PER_CHAT` | `3` | 每 chat 最终待发总数上限（提醒登记、委托完成、恢复回投统一执行；超出按登记时间保留最新，新登记优先）；`0` 不限 |
 | `DXKUMA_COST_CAP_{REPLY,PROACTIVE,REFLECTION,MULTIMODAL,EMBEDDING,DELEGATE,TTS}` | `0` | 各成本池上限，按“次数 + tokens/1000”点数比较；`0` 为无限 |
 | `DXKUMA_DECISION_SNAPSHOT_RETAIN_PER_CHAT` | `50` | 每 chat 决策快照保留条数 |
 | `DXKUMA_AUDIT_EXPORT_DIR` | `data/audit` | 审计导出目录 |

@@ -101,6 +101,7 @@ class Delegator:
         cost=None,
         cap: int = 0,
         audit: AuditSink | None = None,
+        callback_max_pending: int = 0,
     ) -> None:
         self._db = db
         self._callbacks = callbacks
@@ -113,6 +114,7 @@ class Delegator:
         self._cost = cost
         self._cap = cap
         self._audit = audit
+        self._callback_max_pending = callback_max_pending
         self._locks: dict[str, asyncio.Lock] = {}
         self._instance_id = uuid.uuid4().hex
 
@@ -224,8 +226,11 @@ class Delegator:
                         row["id"], session=session
                     )
                     if changed:
-                        await self._callbacks.add(
-                            chat_id, content=content, session=session
+                        await self._callbacks.add_capped(
+                            chat_id,
+                            content=content,
+                            max_pending=self._callback_max_pending,
+                            session=session,
                         )
                         delivered += 1
             except Exception:
@@ -527,8 +532,11 @@ class Delegator:
                             session=session,
                         )
                     if changed:
-                        await self._callbacks.add(
-                            chat_id, content=content, session=session
+                        await self._callbacks.add_capped(
+                            chat_id,
+                            content=content,
+                            max_pending=self._callback_max_pending,
+                            session=session,
                         )
                     else:
                         # 取消请求落库失败、本地已决定停止或租约已失时，

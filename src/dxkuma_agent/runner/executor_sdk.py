@@ -769,16 +769,10 @@ class SdkRoundExecutor:
             await tx.check_owner()
             guard = tx.check_owner_in if tx.has_owner else None
             async with self._callbacks.transaction() as s:
-                if self._cfg.callback_max_pending > 0:
-                    await self._callbacks.trim(
-                        round.chat_id,
-                        keep=self._cfg.callback_max_pending - 1,
-                        session=s,
-                        guard=guard,
-                    )
-                callback_id = await self._callbacks.add(
+                callback_id = await self._callbacks.add_capped(
                     round.chat_id,
                     content=content,
+                    max_pending=self._cfg.callback_max_pending,
                     source="reminder",
                     fire_at=datetime.now(UTC) + timedelta(seconds=delay),
                     session=s,

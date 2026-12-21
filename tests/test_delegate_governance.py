@@ -1364,3 +1364,82 @@ async def test_stop_request_failure_swallowed_cancel_does_not_complete_callback(
     assert row["result"] is None
     assert due == []
     assert any(row_["kind"] == "delegate_stop_request_failed" for row_ in audit.rows)
+
+
+async def test_delegate_completion_and_recovery_respect_callback_limit(
+    tmp_path,
+) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import delegate_task as t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    reminder_id = await calls.add(
+        "c",
+        content="reminder",
+        source="reminder",
+        fire_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "done"
+
+    delegator = Delegator(store, calls, run, callback_max_pending=1)
+    try:
+        task_id = await delegator.start("c", "a")
+        assert task_id is not None
+        await delegator._tasks["c"]
+        async with db.session() as s:
+            rows = (
+                await s.execute(
+                    select(cb_t.c.id, cb_t.c.kind, cb_t.c.state).where(
+                        cb_t.c.chat_id == "c"
+                    )
+                )
+            ).all()
+        assert [(row[1], row[2]) for row in rows if row[0] == reminder_id] == [
+            ("reminder", "cancelled")
+        ]
+        pending = [row for row in rows if row[2] == "pending"]
+        assert [row[1] for row in pending] == ["task_completion"]
+
+        await calls.add(
+            "c2",
+            content="reminder-2",
+            source="reminder",
+            fire_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        async with db.session() as s:
+            await s.execute(
+                t.insert().values(
+                    id="pending-cb",
+                    chat_id="c2",
+                    prompt="p",
+                    state="callback_pending",
+                    pending_state="done",
+                    preemptible=False,
+                    cancel_requested=False,
+                    result="恢复结果",
+                )
+            )
+        recovered = await recover_delegates(db, MemoryAudit(), max_pending=1)
+        assert recovered == 1
+        async with db.session() as s:
+            c2_rows = (
+                await s.execute(
+                    select(cb_t.c.kind, cb_t.c.state).where(cb_t.c.chat_id == "c2")
+                )
+            ).all()
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert sorted((row[0], row[1]) for row in c2_rows) == [
+        ("reminder", "cancelled"),
+        ("task_completion", "pending"),
+    ]

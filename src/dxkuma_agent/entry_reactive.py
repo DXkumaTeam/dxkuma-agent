@@ -318,6 +318,7 @@ async def _start() -> None:
             cost=_cost,
             cap=SETTINGS.cost_cap_delegate,
             audit=_audit,
+            callback_max_pending=SETTINGS.callback_max_pending_per_chat,
         )
         if SETTINGS.delegate_enabled
         else None
@@ -479,7 +480,9 @@ async def _start() -> None:
     )
     # 启动时本进程尚不持有任何回合，10 分钟内的悬挂回合也要收。
     await recover_stale(_db, audit, minutes=0)
-    await recover_delegates(_db, audit)
+    await recover_delegates(
+        _db, audit, max_pending=SETTINGS.callback_max_pending_per_chat
+    )
     _cleanup_task = asyncio.create_task(_cleanup_loop())
     _escalation_task = asyncio.create_task(_escalation_loop())
     _linger_task = asyncio.create_task(_linger_loop())

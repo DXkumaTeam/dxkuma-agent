@@ -30,7 +30,11 @@ async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) ->
 
 
 async def recover_delegates(
-    db: Database, audit: AuditSink, *, now: datetime | None = None
+    db: Database,
+    audit: AuditSink,
+    *,
+    now: datetime | None = None,
+    max_pending: int = 0,
 ) -> int:
     """只接管租约已失效的 running 委托，不打断其他实例上的有效执行。"""
     store = SqlDelegate(db)
@@ -59,8 +63,11 @@ async def recover_delegates(
                     row["id"], session=session
                 )
                 if changed:
-                    await callbacks.add(
-                        row["chat_id"], content=content, session=session
+                    await callbacks.add_capped(
+                        row["chat_id"],
+                        content=content,
+                        max_pending=max_pending,
+                        session=session,
                     )
         except Exception:
             continue
