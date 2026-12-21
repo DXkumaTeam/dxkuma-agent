@@ -545,6 +545,46 @@ async def test_renew_failure_during_cancel_cleanup_blocks_overlap(
         await db.dispose()
 
 
+async def test_cancel_requested_crashed_delegate_reclaimed_after_lease_expiry(
+    tmp_path,
+) -> None:
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
+    await db.create_all()
+    store, calls = SqlDelegate(db), SqlCallbacks(db)
+    now = datetime.now(UTC)
+    task_id = await store.create(
+        "c",
+        "crashed",
+        owner_id="dead",
+        lease_until=now + timedelta(seconds=30),
+    )
+    assert await store.request_cancel(task_id)
+    assert await recover_delegates(db, MemoryAudit(), now=now) == 0
+    later = now + timedelta(seconds=31)
+    reclaimed = await store.reclaim_stale(now=later)
+    row = await store.by_id(task_id)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "new"
+
+    delegator = Delegator(store, calls, run)
+    try:
+        new_id = await delegator.start("c", "new")
+        assert new_id is not None
+        await asyncio.gather(*list(delegator._tasks.values()))
+        await asyncio.sleep(0)
+        new_row = await store.by_id(new_id)
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert [r["id"] for r in reclaimed] == [task_id]
+    assert row is not None and row["state"] == "interrupted"
+    assert new_row is not None and new_row["state"] == "done"
+
+
 async def test_renew_failure_without_cancel_request_blocks_overlap_until_stopped(
     monkeypatch, tmp_path
 ) -> None:

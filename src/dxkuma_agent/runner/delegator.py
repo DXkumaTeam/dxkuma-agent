@@ -120,9 +120,10 @@ class Delegator:
         return self._locks.setdefault(chat_id, asyncio.Lock())
 
     def _forget(
-        self, chat_id: str, task: asyncio.Task[None]
+        self, chat_id: str, task: asyncio.Task[None], task_id: str
     ) -> Callable[[asyncio.Task[None]], None]:
         def done(finished: asyncio.Task[None]) -> None:
+            delegate_store.unregister_delegate_execution(task_id)
             if self._tasks.get(chat_id) is finished:
                 self._tasks.pop(chat_id, None)
             lock = self._locks.get(chat_id)
@@ -171,11 +172,13 @@ class Delegator:
                 if not duplicate and await self._db.latest_running(chat_id) is None:
                     raise
                 return None
+            delegate_store.register_delegate_execution(task_id, self._instance_id)
             try:
                 if self._cost is not None:
                     await self._cost.add("delegate", chat_id=chat_id)
                 task = asyncio.create_task(self._work(chat_id, task_id, prompt))
             except BaseException as exc:
+                delegate_store.unregister_delegate_execution(task_id)
                 state = (
                     "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
                 )
@@ -189,7 +192,7 @@ class Delegator:
             self._tasks[chat_id] = task
             self._ids[chat_id] = task_id
             self._preemptible[chat_id] = preemptible
-            task.add_done_callback(self._forget(chat_id, task))
+            task.add_done_callback(self._forget(chat_id, task, task_id))
             return task_id
 
     async def flush_pending_callbacks(self, chat_id: str | None = None) -> int:
@@ -397,6 +400,7 @@ class Delegator:
 
     async def _request_stop(self, task_id: str) -> None:
         """停止路径先落库取消请求，再取消内部执行器，供其他实例识别收尾中。"""
+        delegate_store.mark_delegate_stopping(task_id)
         with suppress(Exception):
             await self._db.request_cancel(task_id, owner_id=self._instance_id)
 
@@ -430,6 +434,7 @@ class Delegator:
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat
+            delegate_store.unregister_delegate_execution(task_id)
 
     async def _admit(self, task_id: str) -> bool:
         row = await self._db.by_id(task_id)

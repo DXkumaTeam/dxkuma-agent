@@ -16,6 +16,34 @@ from dxkuma_agent.storage.tables import delegate_task as t
 
 DELEGATE_LEASE_SECONDS = 120.0
 
+# 同进程内仍存活的委托执行；仅用于判断取消收尾是否仍在占用行。
+_active_delegates: dict[str, str | None] = {}
+_stopping_delegates: set[str] = set()
+
+
+def register_delegate_execution(task_id: str, owner_id: str | None) -> None:
+    _active_delegates[task_id] = owner_id
+
+
+def mark_delegate_stopping(task_id: str) -> None:
+    if task_id in _active_delegates:
+        _stopping_delegates.add(task_id)
+
+
+def unregister_delegate_execution(task_id: str) -> None:
+    _active_delegates.pop(task_id, None)
+    _stopping_delegates.discard(task_id)
+
+
+def _reclaimable(row: dict) -> bool:
+    task_id = row["id"]
+    owner_id = row.get("owner_id")
+    if _active_delegates.get(task_id, object()) != owner_id:
+        return True
+    if row.get("cancel_requested"):
+        return False
+    return task_id not in _stopping_delegates
+
 
 class SqlDelegate:
     def __init__(self, db: Database) -> None:
@@ -104,7 +132,6 @@ class SqlDelegate:
                     await s.execute(
                         select(t)
                         .where(t.c.state == "running")
-                        .where(t.c.cancel_requested.is_(False))
                         .where(
                             or_(
                                 t.c.lease_until.is_(None),
@@ -118,7 +145,7 @@ class SqlDelegate:
                 .mappings()
                 .all()
             )
-        return [dict(row) for row in rows]
+        return [dict(row) for row in rows if _reclaimable(dict(row))]
 
     async def reclaim_stale(
         self, chat_id: str | None = None, *, now: datetime | None = None
@@ -129,25 +156,23 @@ class SqlDelegate:
             t.c.lease_until.is_(None),
             and_(t.c.lease_until.is_not(None), t.c.lease_until <= at),
         )
-        query = (
-            select(t)
-            .where(t.c.state == "running")
-            .where(t.c.cancel_requested.is_(False))
-            .where(stale)
-        )
+        query = select(t).where(t.c.state == "running").where(stale)
         if chat_id is not None:
             query = query.where(t.c.chat_id == chat_id)
         reclaimed: list[dict] = []
         async with self._db.session() as s:
             rows = (await s.execute(query)).mappings().all()
-            for row in rows:
+            for raw in rows:
+                row = dict(raw)
+                if not _reclaimable(row):
+                    continue
                 result = cast(
                     "CursorResult[Any]",
                     await s.execute(
                         update(t)
                         .where(t.c.id == row["id"])
                         .where(t.c.state == "running")
-                        .where(t.c.cancel_requested.is_(False))
+                        .where(t.c.cancel_requested.is_(bool(row["cancel_requested"])))
                         .where(stale)
                         .values(
                             state="interrupted",
@@ -158,7 +183,7 @@ class SqlDelegate:
                     ),
                 )
                 if result.rowcount:
-                    reclaimed.append(dict(row))
+                    reclaimed.append(row)
         return reclaimed
 
     async def finish(
