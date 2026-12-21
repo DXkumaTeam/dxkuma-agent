@@ -224,20 +224,6 @@ class SqlJobOutcomes:
             )
         return True
 
-    async def discard_started(self, job_id: str, *, round_id: str) -> bool:
-        """失主后撤销尚未完成的开始标记，交给新持有者重新执行。"""
-        async with self._db.transaction() as s:
-            result = cast(
-                "CursorResult[Any]",
-                await s.execute(
-                    delete(audit_t)
-                    .where(audit_t.c.kind == JOB_STARTED_KIND)
-                    .where(audit_t.c.payload["job_id"].as_string() == job_id)
-                    .where(audit_t.c.payload["round_id"].as_string() == round_id)
-                ),
-            )
-        return bool(result.rowcount)
-
     async def started(self, job_id: str) -> JobCompletion | None:
         """读取执行开始标记；遗忘版本已变化时视为已清除。"""
         async with self._db.session() as s:

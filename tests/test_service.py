@@ -3842,15 +3842,26 @@ async def test_stale_owner_stage_error_does_not_journal_pending(
     from dxkuma_agent.storage.claims import CLAIM_LEASE_SECONDS
     from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
     from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as callback_t
     from dxkuma_agent.storage.tables import event as event_t
 
     class CountingSilent:
-        def __init__(self, description: str) -> None:
+        def __init__(
+            self,
+            description: str,
+            *,
+            child_calls: SqlCallbacks | None = None,
+            chat_id: str | None = None,
+        ) -> None:
             self.description = description
+            self.child_calls = child_calls
+            self.chat_id = chat_id
             self.calls = 0
 
         async def execute(self, round, events, tx, *args, **kwargs) -> None:
             self.calls += 1
+            if self.child_calls is not None and self.chat_id is not None:
+                await self.child_calls.add(self.chat_id, content="child")
             await tx.commit(
                 CommitPayload(
                     events=[
@@ -3894,7 +3905,7 @@ async def test_stale_owner_stage_error_does_not_journal_pending(
         return await original_stage(self, job_id, *args, **kwargs)
 
     monkeypatch.setattr(SqlJobOutcomes, "stage", racing_stage)
-    exec_a = CountingSilent("from-a")
+    exec_a = CountingSilent("from-a", child_calls=calls_a, chat_id=chat_id)
     svc_a, _ = service(exec_a, db=db_a, sent_log=SqlSentLog(db_a))
     old_var = claim_cfg.current_claim.set((cb_id, old_token))
     new_var = None
@@ -3909,9 +3920,20 @@ async def test_stale_owner_stage_error_does_not_journal_pending(
         finally:
             await svc_b.close()
         completion = await outcomes.get(cb_id)
+        started_after_loss = await outcomes.started(cb_id)
         async with db_a.session() as s:
             descriptions = [
                 row[0] for row in (await s.execute(select(event_t.c.description))).all()
+            ]
+            child_callbacks = [
+                row[0]
+                for row in (
+                    await s.execute(
+                        select(callback_t.c.payload).where(
+                            callback_t.c.payload["content"].as_string() == "child"
+                        )
+                    )
+                ).all()
             ]
     finally:
         if new_var is not None:
@@ -3921,10 +3943,12 @@ async def test_stale_owner_stage_error_does_not_journal_pending(
         await db_a.dispose()
         await db_b.dispose()
     assert result_a is CallbackResult.FAILED
-    assert result_b is CallbackResult.DELIVERED
-    assert exec_a.calls == 1 and exec_b.calls == 1
-    assert completion is not None and completion.outcome == "silent"
-    assert descriptions == ["from-b"]
+    assert result_b is CallbackResult.FAILED
+    assert started_after_loss is not None
+    assert exec_a.calls == 1 and exec_b.calls == 0
+    assert completion is None
+    assert descriptions == []
+    assert len(child_callbacks) == 1
 
 
 async def test_forget_during_stage_failure_does_not_write_journal(

@@ -1623,11 +1623,6 @@ class RoundService:
                                 else None
                             ),
                         )
-                if idempotency_scope is not None and self._job_outcomes is not None:
-                    with suppress(Exception):
-                        await self._job_outcomes.discard_started(
-                            idempotency_scope, round_id=rnd.id
-                        )
                 with suppress(Exception):
                     await tx.degrade("owner_lost")
             except Exception as exc:
