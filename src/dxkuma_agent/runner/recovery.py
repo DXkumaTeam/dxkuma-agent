@@ -43,6 +43,7 @@ async def recover_delegates(
             state="interrupted",
             result=None,
             require_stale=True,
+            require_no_cancel=True,
             now=at,
         ):
             continue

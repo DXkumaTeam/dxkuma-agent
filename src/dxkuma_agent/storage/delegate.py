@@ -105,6 +105,7 @@ class SqlDelegate:
                     await s.execute(
                         select(t)
                         .where(t.c.state == "running")
+                        .where(t.c.cancel_requested.is_(False))
                         .where(
                             or_(
                                 t.c.lease_until.is_(None),
