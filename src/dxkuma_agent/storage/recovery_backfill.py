@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,20 +18,62 @@ _STARTED = "job_execution_started"
 _JOURNAL = "job_pending_recovery"
 _DEFAULT_BATCH_SIZE = 1000
 
-_STARTED_FIELDS = {
-    "round_id": "started_round_id",
-    "owner_token": "started_owner_token",
-    "forget_version": "started_forget_version",
+
+@dataclass(frozen=True)
+class _SideSpec:
+    kind: str
+    side: str
+    fields: dict[str, str]
+    json_columns: frozenset[str]
+    at_column: str
+    complete_fields: tuple[str, ...]
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        return tuple(self.fields.values())
+
+
+_STARTED_SPEC = _SideSpec(
+    kind=_STARTED,
+    side="started",
+    fields={
+        "round_id": "started_round_id",
+        "owner_token": "started_owner_token",
+        "forget_version": "started_forget_version",
+    },
+    json_columns=frozenset(),
+    at_column="started_at",
+    complete_fields=("owner_token",),
+)
+_JOURNAL_SPEC = _SideSpec(
+    kind=_JOURNAL,
+    side="journal",
+    fields={
+        "round_id": "journal_round_id",
+        "pending_outcome": "journal_pending_outcome",
+        "payload": "journal_payload",
+        "senders": "journal_senders",
+        "profiles": "journal_profiles",
+        "owner_token": "journal_owner_token",
+        "forget_version": "journal_forget_version",
+    },
+    json_columns=frozenset(
+        {
+            "journal_payload",
+            "journal_senders",
+            "journal_profiles",
+        }
+    ),
+    at_column="journal_at",
+    complete_fields=("payload", "senders", "profiles", "owner_token"),
+)
+_SIDE_SPECS = {
+    _STARTED: _STARTED_SPEC,
+    _JOURNAL: _JOURNAL_SPEC,
 }
-_JOURNAL_FIELDS = {
-    "round_id": "journal_round_id",
-    "pending_outcome": "journal_pending_outcome",
-    "payload": "journal_payload",
-    "senders": "journal_senders",
-    "profiles": "journal_profiles",
-    "owner_token": "journal_owner_token",
-    "forget_version": "journal_forget_version",
-}
+_JSON_COLUMNS = frozenset(
+    column for spec in _SIDE_SPECS.values() for column in spec.json_columns
+)
 
 
 def _as_datetime(value: Any) -> Any:
@@ -70,21 +113,16 @@ def _summary(kind: str, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _mapping(kind: str) -> dict[str, str]:
-    return _STARTED_FIELDS if kind == _STARTED else _JOURNAL_FIELDS
+def _field_view(spec: _SideSpec, values: dict[str, Any]) -> dict[str, Any]:
+    return {
+        source: values[source]
+        for source in spec.fields
+        if values.get(source) is not None
+    }
 
 
-def _is_complete(kind: str, payload: dict[str, Any]) -> bool:
-    if kind == _STARTED:
-        return "owner_token" in payload
-    return any(
-        key in payload for key in ("payload", "senders", "profiles", "owner_token")
-    )
-
-
-def _field_view(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-    mapping = _mapping(kind)
-    return {source: payload[source] for source in mapping if source in payload}
+def _is_complete(spec: _SideSpec, fields: dict[str, Any]) -> bool:
+    return any(fields.get(source) is not None for source in spec.complete_fields)
 
 
 def _canonical(view: dict[str, Any]) -> str:
@@ -106,11 +144,10 @@ def _ts_key(ts: Any) -> float:
 
 
 def _record_order(
-    kind: str, ts: Any, payload: dict[str, Any], *, complete: bool | None = None
+    spec: _SideSpec, ts: Any, fields: dict[str, Any]
 ) -> tuple[int, float, str]:
-    if complete is None:
-        complete = _is_complete(kind, payload)
-    return (1 if complete else 0, _ts_key(ts), _canonical(payload))
+    complete = _is_complete(spec, fields)
+    return (1 if complete else 0, _ts_key(ts), _canonical(fields))
 
 
 def _earlier(current: Any, incoming: Any) -> Any:
@@ -138,6 +175,7 @@ def _merge_incoming(
     ts: Any,
     payload: dict[str, Any],
 ) -> None:
+    spec = _SIDE_SPECS[kind]
     entry = entries.setdefault(
         job_id,
         {
@@ -151,142 +189,108 @@ def _merge_incoming(
     entry["chat_id"] = chat_id
     entry["created_at"] = _earlier(entry["created_at"], ts)
     entry["updated_at"] = _later(entry["updated_at"], ts)
-    fields = _field_view(kind, payload)
-    complete = _is_complete(kind, payload)
+    fields = _field_view(spec, payload)
     record = {
         "at": ts,
         "fields": fields,
-        "order": _record_order(kind, ts, fields, complete=complete),
+        "order": _record_order(spec, ts, fields),
     }
-    side = "started" if kind == _STARTED else "journal"
-    current = entry[side]
+    current = entry[spec.side]
     if current is None or record["order"] > current["order"]:
-        entry[side] = record
+        entry[spec.side] = record
 
 
-def _existing_payload(kind: str, row: dict[str, Any]) -> dict[str, Any]:
-    if kind == _STARTED:
-        return {
-            "round_id": row.get("started_round_id"),
-            "owner_token": row.get("started_owner_token"),
-            "forget_version": row.get("started_forget_version"),
-        }
-    return {
-        "round_id": row.get("journal_round_id"),
-        "pending_outcome": row.get("journal_pending_outcome"),
-        "payload": _decode_json(row.get("journal_payload")),
-        "senders": _decode_json(row.get("journal_senders")),
-        "profiles": _decode_json(row.get("journal_profiles")),
-        "owner_token": row.get("journal_owner_token"),
-        "forget_version": row.get("journal_forget_version"),
-    }
+def _existing_fields(spec: _SideSpec, row: dict[str, Any]) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for source, column in spec.fields.items():
+        value = row.get(column)
+        if column in spec.json_columns:
+            value = _decode_json(value)
+        values[source] = value
+    return _field_view(spec, values)
 
 
 def _existing_side(
-    kind: str, row: dict[str, Any]
+    spec: _SideSpec, row: dict[str, Any]
 ) -> tuple[dict[str, Any], Any, bool, bool]:
-    payload = _existing_payload(kind, row)
-    mapping = _mapping(kind)
-    columns = {source: mapping[source] for source in mapping}
-    if kind == _STARTED:
-        at_column = "started_at"
-        complete = row.get("started_owner_token") is not None
-    else:
-        at_column = "journal_at"
-        complete = any(
-            row.get(columns[source]) is not None
-            for source in ("payload", "senders", "profiles", "owner_token")
-        )
-    at = _as_datetime(row.get(at_column))
+    fields = _existing_fields(spec, row)
+    at = _as_datetime(row.get(spec.at_column))
+    complete = _is_complete(spec, fields)
     present = at is not None or any(
-        row.get(column) is not None for column in columns.values()
+        row.get(column) is not None for column in spec.columns
     )
-    return payload, at, complete, present
+    return fields, at, complete, present
 
 
 def _apply_side(
-    kind: str,
+    spec: _SideSpec,
     current: dict[str, Any],
     *,
     incoming_side: dict[str, Any],
     changes: dict[str, Any],
 ) -> None:
-    mapping = _mapping(kind)
-    payload, at, complete, present = _existing_side(kind, current)
-    fields = incoming_side["fields"]
+    _existing_fields, at, complete, present = _existing_side(spec, current)
+    existing_order = _record_order(spec, at, _existing_fields)
+    incoming_fields = incoming_side["fields"]
     incoming_order = incoming_side["order"]
     if not present:
-        for source, column in mapping.items():
-            if source in fields:
-                changes[column] = fields[source]
-                current[column] = fields[source]
+        for source, column in spec.fields.items():
+            if source in incoming_fields:
+                changes[column] = incoming_fields[source]
+                current[column] = incoming_fields[source]
         if incoming_side["at"] is not None:
-            at_column = "started_at" if kind == _STARTED else "journal_at"
-            changes[at_column] = incoming_side["at"]
-            current[at_column] = incoming_side["at"]
+            changes[spec.at_column] = incoming_side["at"]
+            current[spec.at_column] = incoming_side["at"]
         return
-    existing_order = _record_order(kind, at, payload, complete=complete)
     if incoming_order > existing_order:
-        incoming_complete = _is_complete(kind, fields)
-        for source, column in mapping.items():
+        incoming_complete = _is_complete(spec, incoming_fields)
+        for source, column in spec.fields.items():
             if incoming_complete:
-                value = fields.get(source)
-            elif source in fields:
-                value = fields[source]
+                value = incoming_fields.get(source)
+            elif source in incoming_fields:
+                value = incoming_fields[source]
             else:
                 continue
             if current.get(column) != value:
                 changes[column] = value
                 current[column] = value
         if incoming_side["at"] is not None:
-            at_column = "started_at" if kind == _STARTED else "journal_at"
-            if _as_datetime(current.get(at_column)) != incoming_side["at"]:
-                changes[at_column] = incoming_side["at"]
-                current[at_column] = incoming_side["at"]
+            if _as_datetime(current.get(spec.at_column)) != incoming_side["at"]:
+                changes[spec.at_column] = incoming_side["at"]
+                current[spec.at_column] = incoming_side["at"]
         return
     if not complete:
         # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次。
-        for source, column in mapping.items():
-            if source in fields and current.get(column) is None:
-                value = fields[source]
+        for source, column in spec.fields.items():
+            if source in incoming_fields and current.get(column) is None:
+                value = incoming_fields[source]
                 if value is not None:
                     changes[column] = value
                     current[column] = value
         if at is None and incoming_side["at"] is not None:
-            at_column = "started_at" if kind == _STARTED else "journal_at"
-            changes[at_column] = incoming_side["at"]
-            current[at_column] = incoming_side["at"]
+            changes[spec.at_column] = incoming_side["at"]
+            current[spec.at_column] = incoming_side["at"]
 
 
 def _merge_existing(
     existing: dict[str, Any], incoming: dict[str, Any], job_id: str
 ) -> dict[str, Any]:
     current = dict(existing)
-    for column in (
-        "started_round_id",
-        "started_owner_token",
-        "started_forget_version",
-        "started_at",
-        "journal_round_id",
-        "journal_pending_outcome",
-        "journal_payload",
-        "journal_senders",
-        "journal_profiles",
-        "journal_owner_token",
-        "journal_forget_version",
-        "journal_at",
+    restored_columns = (
+        *(
+            column
+            for spec in _SIDE_SPECS.values()
+            for column in (*spec.columns, spec.at_column)
+        ),
         "created_at",
         "updated_at",
         "chat_id",
-    ):
+    )
+    for column in restored_columns:
         if column in current and current[column] is not None:
             if column.endswith("_at") or column in {"created_at", "updated_at"}:
                 current[column] = _as_datetime(current[column])
-            elif column in {
-                "journal_payload",
-                "journal_senders",
-                "journal_profiles",
-            }:
+            elif column in _JSON_COLUMNS:
                 current[column] = _decode_json(current[column])
     changes: dict[str, Any] = {}
     if incoming.get("chat_id") and current.get("chat_id") != incoming["chat_id"]:
@@ -308,14 +312,14 @@ def _merge_existing(
         current["updated_at"] = incoming_updated
     if incoming.get("started") is not None:
         _apply_side(
-            _STARTED,
+            _STARTED_SPEC,
             current,
             incoming_side=incoming["started"],
             changes=changes,
         )
     if incoming.get("journal") is not None:
         _apply_side(
-            _JOURNAL,
+            _JOURNAL_SPEC,
             current,
             incoming_side=incoming["journal"],
             changes=changes,
@@ -331,17 +335,13 @@ def _insert_values(incoming: dict[str, Any], job_id: str) -> dict[str, Any]:
         "created_at": incoming.get("created_at") or now,
         "updated_at": incoming.get("updated_at") or now,
     }
-    for kind, side_name, mapping in (
-        (_STARTED, "started", _STARTED_FIELDS),
-        (_JOURNAL, "journal", _JOURNAL_FIELDS),
-    ):
-        side = incoming.get(side_name)
+    for spec in _SIDE_SPECS.values():
+        side = incoming.get(spec.side)
         if side is None:
             continue
-        at_column = "started_at" if kind == _STARTED else "journal_at"
         if side["at"] is not None:
-            values[at_column] = side["at"]
-        for source, column in mapping.items():
+            values[spec.at_column] = side["at"]
+        for source, column in spec.fields.items():
             if source in side["fields"]:
                 values[column] = side["fields"][source]
     return values
@@ -420,22 +420,19 @@ def backfill_job_recovery(
     return inserted
 
 
-_RESTORE_STARTED_COLUMNS = (
-    "started_round_id",
-    "started_owner_token",
-    "started_forget_version",
-    "started_at",
-)
-_RESTORE_JOURNAL_COLUMNS = (
-    "journal_round_id",
-    "journal_pending_outcome",
-    "journal_payload",
-    "journal_senders",
-    "journal_profiles",
-    "journal_owner_token",
-    "journal_forget_version",
-    "journal_at",
-)
+_RESTORE_COLUMNS = {
+    spec.kind: (*spec.columns, spec.at_column) for spec in _SIDE_SPECS.values()
+}
+
+
+def _restore_body(spec: _SideSpec, job_id: str, row: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {"job_id": job_id}
+    for source, column in spec.fields.items():
+        value = row.get(column)
+        if column in spec.json_columns:
+            value = _decode_json(value)
+        body[source] = value
+    return body
 
 
 def restore_job_recovery_to_audit(
@@ -459,38 +456,18 @@ def restore_job_recovery_to_audit(
         for row in rows:
             job_id = row["job_id"]
             chat_id = row["chat_id"]
-            if any(row.get(column) is not None for column in _RESTORE_STARTED_COLUMNS):
-                body = {
-                    "job_id": job_id,
-                    "round_id": row.get("started_round_id"),
-                    "owner_token": row.get("started_owner_token"),
-                    "forget_version": row.get("started_forget_version"),
-                }
+            for spec in _SIDE_SPECS.values():
+                if not any(
+                    row.get(column) is not None
+                    for column in _RESTORE_COLUMNS[spec.kind]
+                ):
+                    continue
                 audit_rows.append(
                     {
-                        "kind": _STARTED,
+                        "kind": spec.kind,
                         "chat_id": chat_id,
-                        "ts": _as_datetime(row.get("started_at")) or fallback_ts,
-                        "payload": body,
-                    }
-                )
-            if any(row.get(column) is not None for column in _RESTORE_JOURNAL_COLUMNS):
-                body = {
-                    "job_id": job_id,
-                    "round_id": row.get("journal_round_id"),
-                    "pending_outcome": row.get("journal_pending_outcome"),
-                    "payload": _decode_json(row.get("journal_payload")),
-                    "senders": _decode_json(row.get("journal_senders")),
-                    "profiles": _decode_json(row.get("journal_profiles")),
-                    "owner_token": row.get("journal_owner_token"),
-                    "forget_version": row.get("journal_forget_version"),
-                }
-                audit_rows.append(
-                    {
-                        "kind": _JOURNAL,
-                        "chat_id": chat_id,
-                        "ts": _as_datetime(row.get("journal_at")) or fallback_ts,
-                        "payload": body,
+                        "ts": _as_datetime(row.get(spec.at_column)) or fallback_ts,
+                        "payload": _restore_body(spec, job_id, row),
                     }
                 )
         for start in range(0, len(audit_rows), 500):

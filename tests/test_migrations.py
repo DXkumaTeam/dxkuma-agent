@@ -614,3 +614,150 @@ def test_restore_job_recovery_batches_bounded_memory() -> None:
     assert journal["payload"] == {"events": [{"description": "x" * 200}]}
     assert journal["senders"] == [["u1", "甲"]]
     assert journal["profiles"] == [{"key": "k", "value": "v"}]
+
+
+def test_backfill_explicit_null_fields_keep_execution_identity_across_batches() -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    def seed(conn) -> None:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        conn.execute(
+            audit_t.insert(),
+            [
+                {
+                    "kind": "job_execution_started",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-started",
+                        "round_id": "round-new",
+                        "owner_token": None,
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_execution_started",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-started",
+                        "round_id": "round-old",
+                        "owner_token": "tok-old",
+                        "forget_version": 1,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 4, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-journal",
+                        "round_id": "new-null",
+                        "pending_outcome": "silent",
+                        "payload": None,
+                        "senders": None,
+                        "profiles": None,
+                        "owner_token": None,
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 3, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-journal",
+                        "round_id": "new-summary",
+                        "pending_outcome": "sent",
+                        "forget_version": 2,
+                    },
+                },
+                {
+                    "kind": "job_pending_recovery",
+                    "chat_id": "c1",
+                    "ts": datetime(2026, 1, 1, tzinfo=UTC),
+                    "payload": {
+                        "job_id": "j-journal",
+                        "round_id": "old-full",
+                        "pending_outcome": "memory_failed",
+                        "payload": {"events": [{"description": "旧正文"}]},
+                        "senders": [["u1", "旧"]],
+                        "profiles": [{"key": "k", "value": "old"}],
+                        "owner_token": "tok-old-journal",
+                        "forget_version": 1,
+                    },
+                },
+            ],
+        )
+
+    def read(conn) -> tuple[dict, dict]:
+        started = (
+            conn.execute(
+                sa.text(
+                    "SELECT started_round_id, started_owner_token, "
+                    "started_forget_version FROM job_recovery "
+                    "WHERE job_id = 'j-started'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        journal = (
+            conn.execute(
+                sa.text(
+                    "SELECT journal_round_id, journal_pending_outcome, "
+                    "journal_payload, journal_senders, journal_profiles, "
+                    "journal_owner_token, journal_forget_version "
+                    "FROM job_recovery WHERE job_id = 'j-journal'"
+                )
+            )
+            .mappings()
+            .one()
+        )
+        journal_data = dict(journal)
+        for column in ("journal_payload", "journal_senders", "journal_profiles"):
+            value = journal_data[column]
+            if isinstance(value, str):
+                journal_data[column] = json.loads(value)
+        return dict(started), journal_data
+
+    patterns: tuple[tuple[int | None, ...], ...] = (
+        (1,),
+        (None,),
+        (1000,),
+        (1, 1000, 1),
+    )
+    for batches in patterns:
+        engine = sa.create_engine("sqlite://")
+        with engine.begin() as conn:
+            seed(conn)
+            for size in batches:
+                if size is None:
+                    backfill_job_recovery(conn)
+                else:
+                    backfill_job_recovery(conn, batch_size=size)
+            first_started, first_journal = read(conn)
+            assert backfill_job_recovery(conn) == 0, batches
+            repeated_started, repeated_journal = read(conn)
+        expected_started = {
+            "started_round_id": "round-old",
+            "started_owner_token": "tok-old",
+            "started_forget_version": 1,
+        }
+        expected_journal = {
+            "journal_round_id": "old-full",
+            "journal_pending_outcome": "memory_failed",
+            "journal_payload": {"events": [{"description": "旧正文"}]},
+            "journal_senders": [["u1", "旧"]],
+            "journal_profiles": [{"key": "k", "value": "old"}],
+            "journal_owner_token": "tok-old-journal",
+            "journal_forget_version": 1,
+        }
+        assert first_started == repeated_started == expected_started, batches
+        assert first_journal == repeated_journal == expected_journal, batches
