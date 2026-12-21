@@ -2441,6 +2441,89 @@ async def test_delegate_cancel_records_runner_tokens_with_task_id(tmp_path) -> N
     assert usage[0]["cache_creation_tokens"] == 2
 
 
+async def test_delegate_cancel_late_result_charges_missing_usage(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-late-cancel.db'}")
+    await db.create_all()
+    created = asyncio.Event()
+    after_message = asyncio.Event()
+    release = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self, usage: dict[str, int]) -> None:
+            self.usage = usage
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            pass
+
+        def receive_response(self):
+            async def stream():
+                yield FakeMessage({"input_tokens": 6})
+                after_message.set()
+                await release.wait()
+                yield FakeMessage({"input_tokens": 9})
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_READER_CANCEL_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_LATE_RESULT_TIMEOUT", 1.0, raising=False)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    cost = SqlCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), runner, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(created.wait(), timeout=5)
+        await asyncio.wait_for(after_message.wait(), timeout=5)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        status = await delegator.cancel("c")
+        assert status == "cancelled"
+        assert await cost.used_tokens("delegate") == 6
+        release.set()
+        for _ in range(200):
+            if await cost.used_tokens("delegate") == 15:
+                break
+            await asyncio.sleep(0.01)
+        used = await cost.used_tokens("delegate")
+        pending = list(getattr(delegator, "_late_tasks", ()))
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+    finally:
+        release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        late_tasks = list(getattr(delegator, "_late_tasks", ()))
+        if late_tasks:
+            await asyncio.gather(*late_tasks, return_exceptions=True)
+        await db.dispose()
+    assert status == "cancelled"
+    assert used == 15
+
+
 async def test_delegate_stop_after_result_records_tokens_with_task_id(
     monkeypatch, tmp_path
 ) -> None:

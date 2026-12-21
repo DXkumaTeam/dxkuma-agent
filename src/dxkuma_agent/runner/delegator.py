@@ -32,6 +32,7 @@ DELEGATE_CANCEL_WAIT_SECONDS = 5.0
 SDK_INTERRUPT_TIMEOUT = 2.0
 SDK_RESULT_DRAIN_TIMEOUT = 2.0
 SDK_READER_CANCEL_TIMEOUT = 0.5
+SDK_LATE_RESULT_TIMEOUT = 2.0
 
 # 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
 # 工作目录与 Callback 元数据据此区分不同代次。
@@ -73,6 +74,7 @@ def _attach_usage(exc: BaseException, usage: Usage) -> None:
     target.tokens = usage.total
     target.cache_read = usage.cache_read
     target.cache_creation = usage.cache_creation
+    target.usage = usage
 
 
 def _silence_reader(reader: asyncio.Task[Any]) -> None:
@@ -96,10 +98,61 @@ async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
         _silence_reader(reader)
 
 
+def _reader_outcome(reader: asyncio.Task[Any]) -> tuple[bool, str | None]:
+    if reader.cancelled():
+        return False, "CancelledError: reader cancelled"
+    try:
+        error = reader.exception()
+    except BaseException as err:
+        return False, f"{type(err).__name__}: {err}"[:300]
+    if error is not None:
+        return False, f"{type(error).__name__}: {error}"[:300]
+    return True, None
+
+
+def _start_late_settlement(
+    reader: asyncio.Task[Any],
+    usage: Usage,
+    exc: asyncio.CancelledError,
+) -> asyncio.Future[Usage]:
+    """有界等待中断后迟到的最终 result，并更新异常上的用量与诊断。"""
+
+    loop = asyncio.get_running_loop()
+    settled: asyncio.Future[Usage] = loop.create_future()
+    target = cast("Any", exc)
+
+    async def settle() -> None:
+        drained = False
+        error: str | None = None
+        try:
+            async with asyncio.timeout(SDK_LATE_RESULT_TIMEOUT):
+                await asyncio.shield(reader)
+            drained = True
+        except TimeoutError:
+            error = "TimeoutError: late interrupt result timed out"
+            await _cancel_reader_bounded(reader)
+        except BaseException as err:
+            error = f"{type(err).__name__}: {err}"[:300]
+        if drained or reader.done():
+            drained, reader_error = _reader_outcome(reader)
+            error = reader_error
+        target.result_drained = drained
+        target.result_error = error
+        _attach_usage(exc, usage)
+        if not settled.done():
+            settled.set_result(usage)
+
+    task = asyncio.create_task(settle())
+    target.usage_task = task
+    target.usage_settled = settled
+    return settled
+
+
 async def _cancel_sdk_call(
     client: Any,
     reader: asyncio.Task[Any] | None,
     exc: asyncio.CancelledError,
+    usage: Usage,
 ) -> None:
     target = cast("Any", exc)
     interrupt_ok = True
@@ -112,12 +165,10 @@ async def _cancel_sdk_call(
         interrupt_error = f"{type(err).__name__}: {err}"[:300]
     result_drained = reader is None
     result_error: str | None = None
+    start_late = False
     if reader is not None:
         if reader.done():
-            result_drained = not reader.cancelled() and reader.exception() is None
-            if reader.exception() is not None:
-                error = reader.exception()
-                result_error = f"{type(error).__name__}: {error}"[:300]
+            result_drained, result_error = _reader_outcome(reader)
         else:
             try:
                 async with asyncio.timeout(SDK_RESULT_DRAIN_TIMEOUT):
@@ -125,15 +176,19 @@ async def _cancel_sdk_call(
                 result_drained = True
             except TimeoutError:
                 result_error = "TimeoutError: interrupt result drain timed out"
-                await _cancel_reader_bounded(reader)
+                start_late = True
             except BaseException as err:
                 result_error = f"{type(err).__name__}: {err}"[:300]
-                if reader.done() and not reader.cancelled():
-                    result_drained = reader.exception() is None
+                if reader.done():
+                    result_drained, reader_error = _reader_outcome(reader)
+                    if reader_error is not None:
+                        result_error = reader_error
     target.interrupt_ok = interrupt_ok
     target.interrupt_error = interrupt_error
     target.result_drained = result_drained
     target.result_error = result_error
+    if start_late and reader is not None:
+        _start_late_settlement(reader, usage, exc)
 
 
 def sdk_runner(
@@ -180,7 +235,7 @@ def sdk_runner(
                 # 消费 interrupt 收束的最终 result，补齐其中携带的用量。
                 return await asyncio.shield(reader)
             except asyncio.CancelledError as exc:
-                await _cancel_sdk_call(client, reader, exc)
+                await _cancel_sdk_call(client, reader, exc, usage)
                 _attach_usage(exc, usage)
                 raise
             except Exception as exc:
@@ -220,6 +275,7 @@ class Delegator:
         self._audit = audit
         self._callback_max_pending = callback_max_pending
         self._locks: dict[str, asyncio.Lock] = {}
+        self._late_tasks: set[asyncio.Task[None]] = set()
         self._instance_id = uuid.uuid4().hex
 
     def _lock(self, chat_id: str) -> asyncio.Lock:
@@ -733,14 +789,88 @@ class Delegator:
                 reason=f"{type(exc).__name__}: {exc}"[:300],
             )
 
-    async def _charge_tokens(self, chat_id: str, task_id: str, source: Any) -> bool:
-        if self._cost is None:
-            return True
+    @staticmethod
+    def _usage_values(source: Any) -> tuple[int, int, int]:
         tokens = int(getattr(source, "tokens", 0) or 0)
-        if tokens <= 0:
-            return True
         cache_read = int(getattr(source, "cache_read", 0) or 0)
         cache_creation = int(getattr(source, "cache_creation", 0) or 0)
+        return tokens, cache_read, cache_creation
+
+    def _schedule_late_usage(
+        self,
+        chat_id: str,
+        task_id: str,
+        exc: BaseException,
+        charged: tuple[int, int, int],
+    ) -> None:
+        if self._cost is None:
+            return
+        settled = getattr(exc, "usage_settled", None)
+        if not isinstance(settled, asyncio.Future) or settled.done():
+            return
+        task = asyncio.create_task(
+            self._charge_late_usage(chat_id, task_id, exc, settled, charged)
+        )
+        self._late_tasks.add(task)
+        task.add_done_callback(self._late_tasks.discard)
+
+    async def _charge_late_usage(
+        self,
+        chat_id: str,
+        task_id: str,
+        exc: BaseException,
+        settled: asyncio.Future[Usage],
+        charged: tuple[int, int, int],
+    ) -> None:
+        try:
+            await settled
+        except BaseException:
+            return
+        if self._cost is None:
+            return
+        final_tokens, final_read, final_creation = self._usage_values(exc)
+        base_tokens, base_read, base_creation = charged
+        tokens = max(0, final_tokens - base_tokens)
+        cache_read = max(0, final_read - base_read)
+        cache_creation = max(0, final_creation - base_creation)
+        if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
+            return
+        try:
+            await self._cost.add(
+                "delegate",
+                amount=0.0,
+                tokens=tokens,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                chat_id=chat_id,
+                task_id=task_id,
+            )
+        except Exception as err:
+            await self._report_cost_failure(
+                chat_id,
+                task_id,
+                tokens=tokens,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                exc=err,
+            )
+
+    async def _charge_tokens(
+        self,
+        chat_id: str,
+        task_id: str,
+        source: Any,
+        *,
+        values: tuple[int, int, int] | None = None,
+    ) -> bool:
+        if self._cost is None:
+            return True
+        if values is None:
+            tokens, cache_read, cache_creation = self._usage_values(source)
+        else:
+            tokens, cache_read, cache_creation = values
+        if tokens <= 0:
+            return True
         operation = asyncio.create_task(
             self._cost.add(
                 "delegate",
@@ -841,8 +971,10 @@ class Delegator:
                     stop_decided=stop_decided,
                 )
         except asyncio.CancelledError as exc:
+            charged = self._usage_values(exc)
             with suppress(Exception):
-                await self._charge_tokens(chat_id, task_id, exc)
+                await self._charge_tokens(chat_id, task_id, exc, values=charged)
+            self._schedule_late_usage(chat_id, task_id, exc, charged)
             await self._db.finish(
                 task_id,
                 state="cancelled",
