@@ -152,3 +152,38 @@ async def test_prune_active_excludes_running_delegate_from_other_instance(
     finally:
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_prune_active_deletes_directories_off_event_loop(
+    tmp_path, monkeypatch
+) -> None:
+    import threading
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import prune_active
+    from dxkuma_agent.storage.engine import Database
+
+    chat = ChatKey("onebot12", Scope.PRIVATE, "thread-prune")
+    old = ensure(tmp_path, chat)
+    stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(old, (stamp, stamp))
+    idents: list[int] = []
+    original = workspace_mod.shutil.rmtree
+
+    def recording_rmtree(path, ignore_errors: bool = False) -> None:
+        idents.append(threading.get_ident())
+        original(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(workspace_mod.shutil, "rmtree", recording_rmtree)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    try:
+        removed = await prune_active(
+            db, tmp_path, datetime.now(UTC) - timedelta(days=30)
+        )
+    finally:
+        await db.dispose()
+    assert removed == 1
+    assert not old.exists()
+    assert idents
+    assert all(ident != threading.get_ident() for ident in idents)

@@ -89,6 +89,8 @@ from dxkuma_agent.storage.tables import (
     unanswered as unanswered_t,
 )
 
+_GC_COLLECT_BATCHES = 8
+
 SHORT_TABLES = (
     sent_t,
     action_t,
@@ -307,8 +309,6 @@ async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) 
                 ),
             )
             removed += result.rowcount or 0
-        # 及时回收上一批 SQLAlchemy 异步会话循环引用持有的键列表，保持峰值有界。
-        gc.collect()
     return removed
 
 
@@ -341,7 +341,10 @@ class _CandidateStore:
     def _ensure(self) -> sqlite3.Connection:
         if self._conn is None:
             self._tmp = tempfile.TemporaryDirectory(prefix="dxkuma-cleanup-")
-            conn = sqlite3.connect(Path(self._tmp.name) / "candidates.sqlite3")
+            conn = sqlite3.connect(
+                Path(self._tmp.name) / "candidates.sqlite3",
+                check_same_thread=False,
+            )
             conn.execute("PRAGMA journal_mode=OFF")
             conn.execute("PRAGMA synchronous=OFF")
             conn.execute(
@@ -354,13 +357,19 @@ class _CandidateStore:
         return self._conn
 
     def add_candidate(self, key: str, *, expired: bool, confirmed: bool) -> None:
-        cursor = self._ensure().execute(
+        self.add_candidates([(key, expired, confirmed)])
+
+    def add_candidates(self, rows: list[tuple[str, bool, bool]]) -> None:
+        if not rows:
+            return
+        conn = self._ensure()
+        before = conn.total_changes
+        conn.executemany(
             "INSERT OR IGNORE INTO candidates (key, expired, confirmed) "
             "VALUES (?, ?, ?)",
-            (key, int(expired), int(confirmed)),
+            [(key, int(expired), int(confirmed)) for key, expired, confirmed in rows],
         )
-        if cursor.rowcount:
-            self._count += 1
+        self._count += conn.total_changes - before
 
     def empty(self) -> bool:
         return self._count <= 0
@@ -424,6 +433,7 @@ class _ActiveChat:
     job_ids: set[str]
     candidates: _CandidateStore
     evidence_by_job: dict[str, str] = field(default_factory=dict)
+    pending_candidates: list[tuple[str, bool, bool]] = field(default_factory=list)
 
 
 def _feed_active_chat(
@@ -445,8 +455,27 @@ def _feed_active_chat(
     if role == "ordinary":
         return expired
     confirmed = bool(row["delivered"]) or row["message_id"] is not None
-    state.candidates.add_candidate(key, expired=expired, confirmed=confirmed)
+    state.pending_candidates.append((key, expired, confirmed))
     return False
+
+
+async def _flush_candidates(state: _ActiveChat) -> None:
+    if not state.pending_candidates:
+        return
+    pending = state.pending_candidates
+    state.pending_candidates = []
+    await asyncio.to_thread(state.candidates.add_candidates, pending)
+
+
+def _match_key_chunk(
+    store: _CandidateStore,
+    chat_id: str,
+    job_id: str,
+    start: int,
+    end: int,
+) -> list[str]:
+    keys = [idempotency_key(chat_id, job_id, index) for index in range(start, end)]
+    return store.take_matching(keys)
 
 
 async def _match_active_candidates(state: _ActiveChat) -> None:
@@ -457,20 +486,15 @@ async def _match_active_candidates(state: _ActiveChat) -> None:
     chunk = 512
     for job_id in sorted(state.job_ids):
         anchor = state.evidence_by_job.get(job_id)
-        batches = 0
         for start in range(0, cap + 1, chunk):
-            keys = [
-                idempotency_key(state.chat_id, job_id, index)
-                for index in range(start, min(start + chunk, cap + 1))
-            ]
-            matched = state.candidates.take_matching(keys)
+            end = min(start + chunk, cap + 1)
+            matched = await asyncio.to_thread(
+                _match_key_chunk, state.candidates, state.chat_id, job_id, start, end
+            )
             if matched and anchor is None:
                 anchor = min(matched)
-            batches += 1
             if state.candidates.empty():
                 break
-            if batches % 16 == 0:
-                await asyncio.sleep(0)
         if anchor is not None:
             state.evidence_by_job.setdefault(job_id, anchor)
         if state.candidates.empty():
@@ -481,8 +505,12 @@ async def _finish_active_chat(
     db: Database, state: _ActiveChat, cutoff: datetime
 ) -> int:
     """匹配候选证据，标记不确定作业并删除未命中的过期候选。"""
+    await _flush_candidates(state)
     await _match_active_candidates(state)
-    if state.candidates.has_unconfirmed_expired() and state.evidence_by_job:
+    if (
+        await asyncio.to_thread(state.candidates.has_unconfirmed_expired)
+        and state.evidence_by_job
+    ):
         await _commit_active_chat(
             db,
             state.chat_id,
@@ -490,12 +518,17 @@ async def _finish_active_chat(
             state.evidence_by_job,
         )
     removed = 0
+    batches = 0
     while True:
-        keys = state.candidates.pop_expired(limit=500)
+        keys = await asyncio.to_thread(state.candidates.pop_expired, limit=500)
         if not keys:
             break
         removed += await _delete_legacy_batch(db, cutoff, keys)
-    state.candidates.clear()
+        batches += 1
+        if batches % _GC_COLLECT_BATCHES == 0:
+            # 周期性回收异步会话循环引用，避免每批都触发全解释器 GC。
+            await asyncio.to_thread(gc.collect)
+    await asyncio.to_thread(state.candidates.clear)
     return removed
 
 
@@ -612,9 +645,12 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     pending_delete.append(row["key"])
                 if len(pending_delete) >= 500:
                     await flush_delete()
+            if active_state is not None:
+                await _flush_candidates(active_state)
             await asyncio.sleep(0)
         await flush_active()
         await flush_delete()
+        await asyncio.to_thread(candidates.close)
 
         async with db.transaction() as s:
             active_job_subq = select(scheduled_job_t.c.id).where(

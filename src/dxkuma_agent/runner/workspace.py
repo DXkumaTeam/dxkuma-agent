@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import shutil
@@ -70,4 +71,4 @@ async def prune_active(db: Database, root: str | Path, before: datetime) -> int:
     """按数据库仍为 running 的委托行保护活跃代次工作目录（跨实例可见）。"""
     rows = await SqlDelegate(db).running()
     active = [ChatKey.parse(str(row["chat_id"])) for row in rows]
-    return prune(root, before, active_chats=active)
+    return await asyncio.to_thread(prune, root, before, active_chats=active)

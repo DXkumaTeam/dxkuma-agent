@@ -1066,3 +1066,47 @@ async def test_cost_scopes_delegate_generations_for_non_admin(monkeypatch) -> No
     assert "gen-own：" in text
     assert "gen-other" not in text
     await db.dispose()
+
+
+async def test_forget_removes_workspace_off_event_loop(monkeypatch, tmp_path) -> None:
+    import threading
+
+    import pytest
+    from nonebot.exception import FinishedException
+
+    import dxkuma_agent.entry_commands as ec
+    import dxkuma_agent.entry_reactive as er
+
+    done: list[str] = []
+    idents: list[int] = []
+
+    async def finish(msg: str) -> None:
+        done.append(msg)
+        raise FinishedException
+
+    async def fake_forget(db, vectors, chat_id) -> None:
+        return None
+
+    def fake_remove(root, chat) -> None:
+        idents.append(threading.get_ident())
+
+    class Settings:
+        workspace_isolation = True
+        workspace_root = str(tmp_path)
+
+    monkeypatch.setattr(ec.forget_cmd, "finish", finish)
+    monkeypatch.setattr(er, "_db", object())
+    monkeypatch.setattr(er, "_vectors", object())
+    monkeypatch.setattr(er, "forget_chat", fake_forget)
+    monkeypatch.setattr(er, "SETTINGS", Settings())
+    monkeypatch.setattr(ec, "remove_workspace", fake_remove)
+    raw = {
+        "message_id": "m-forget",
+        "user_id": "u1",
+        "message": [{"type": "text", "data": {"text": "/forget"}}],
+    }
+    with pytest.raises(FinishedException):
+        await ec._on_forget(FakeBot(), FakeEvent(raw))
+    assert done
+    assert idents
+    assert all(ident != threading.get_ident() for ident in idents)

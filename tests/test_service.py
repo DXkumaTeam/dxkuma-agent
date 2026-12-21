@@ -7096,6 +7096,116 @@ async def test_cleanup_real_scan_does_not_block_concurrent_lease_renewal(
     assert elapsed < 60
 
 
+async def test_cleanup_avoids_per_batch_global_gc(monkeypatch) -> None:
+    import gc
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    rows = [
+        {
+            "key": idempotency_key("gc-chat", f"round-{i}", 0),
+            "round_id": f"round-{i}",
+            "chat_id": "gc-chat",
+            "job_id": None,
+            "message_id": f"out-{i}",
+            "delivered": True,
+            "content": "旧行",
+            "expects_reply": False,
+            "recalled": False,
+            "edit_count": 0,
+            "created_at": old,
+        }
+        for i in range(4500)
+    ]
+    async with db.session() as s:
+        await s.execute(sent_t.insert(), rows)
+    calls: list[tuple] = []
+    original = gc.collect
+
+    def tracking_collect(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(gc, "collect", tracking_collect)
+    try:
+        removed = await cleanup(db, FakeVectors(), days=30)
+    finally:
+        await db.dispose()
+    assert removed == 4500
+    assert len(calls) <= 2
+
+
+async def test_cleanup_candidate_index_runs_off_event_loop(monkeypatch) -> None:
+    import threading
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.storage.cleanup as cleanup_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    chat_id = "thread-candidate-chat"
+    job_id = "thread-candidate-job"
+    async with db.session() as s:
+        await s.execute(
+            job_t.insert().values(
+                id=job_id,
+                kind="linger",
+                chat_id=chat_id,
+                fire_at=now + timedelta(hours=1),
+                payload={},
+                state="pending",
+                attempts=0,
+            )
+        )
+        await s.execute(
+            sent_t.insert(),
+            [
+                {
+                    "key": idempotency_key(chat_id, f"off-{i}", 0),
+                    "round_id": f"off-round-{i}",
+                    "chat_id": chat_id,
+                    "job_id": None,
+                    "message_id": f"out-{i}",
+                    "delivered": True,
+                    "content": "候选",
+                    "expects_reply": False,
+                    "recalled": False,
+                    "edit_count": 0,
+                    "created_at": old,
+                }
+                for i in range(4)
+            ],
+        )
+    idents: list[int] = []
+    original = cleanup_mod._CandidateStore.take_matching
+
+    def recording_take(self, keys: list[str]) -> list[str]:
+        idents.append(threading.get_ident())
+        return original(self, keys)
+
+    monkeypatch.setattr(cleanup_mod._CandidateStore, "take_matching", recording_take)
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+    finally:
+        await db.dispose()
+    main_thread = threading.get_ident()
+    assert idents
+    assert all(ident != main_thread for ident in idents)
+
+
 async def test_cleanup_single_active_chat_many_legacy_sends_bounded_memory() -> None:
     import time
     import tracemalloc
@@ -7314,7 +7424,7 @@ async def test_cleanup_candidate_very_dense_active_chat_bounded_memory() -> None
             "edit_count": 0,
             "created_at": old,
         }
-        for i in range(24000)
+        for i in range(48000)
     ]
     for key, round_id, message_id, delivered, content in (
         (evidence, "evidence-round", "out-evidence", True, "匹配证据"),
@@ -7367,7 +7477,7 @@ async def test_cleanup_candidate_very_dense_active_chat_bounded_memory() -> None
         completion = await SqlJobOutcomes(db).get(job_id)
     finally:
         await db.dispose()
-    assert removed == 24001
+    assert removed == 48001
     assert remaining == {evidence}
     assert completion is not None and completion.outcome == "uncertain"
     assert peak < 1_300_000, f"peak={peak}"

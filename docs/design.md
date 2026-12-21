@@ -66,7 +66,7 @@ flowchart TD
 - **遗忘**：低 importance＋高 age 自然降权；`/forget` 清短期记录；长期走曲线。
 - **Embedding**：每回合最多一次、最多 16 条；超出只存文本，下次补。
 - **归档**：episodic 与 checkpoint 分 collection、分条化；压缩前 `PreCompact` 收割。
-- **保留**：非必要信息一律 30 天（`sent`、action、转录、决策、成本、普通日志、审计）；必要＝profile/event/relation/knowledge/skill/affect/alias，至 `/forget` 或遗忘曲线。清理活跃作业候选使用系统 temp 下的临时 SQLite 索引（前缀 dxkuma-cleanup-），正常与大候选规模下 Python 峰值有界并随上下文退出清理；进程被强杀时可能残留该临时目录，仅含候选键索引，可直接删除。
+- **保留**：非必要信息一律 30 天（`sent`、action、转录、决策、成本、普通日志、审计）；必要＝profile/event/relation/knowledge/skill/affect/alias，至 `/forget` 或遗忘曲线。清理活跃作业候选使用系统 temp 下的临时 SQLite 索引（前缀 dxkuma-cleanup-），索引读写、周期性循环引用回收与闲置工作目录删除都在工作线程执行，循环引用回收按有界间隔进行、不再每批触发；本轮本机标定（内存 SQLite、tracemalloc）：48000 候选清理峰值约 1.05 MB、耗时约 19 秒，CI 用例以峰值低于 1.3 MB、耗时低于 60 秒为界（单次实测口径，非耗时硬保证，耗时随候选数增长）；临时索引随上下文退出清理；进程被强杀时可能残留该临时目录，仅含候选键索引，可直接删除。
 
 ## 5. 存在感（Presence）
 

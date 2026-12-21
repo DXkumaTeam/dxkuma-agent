@@ -121,7 +121,9 @@ async def _on_forget(bot: Bot, event: Event) -> None:
         await forget_cmd.finish("还没准备好。")
     await er.forget_chat(er._db, er._vectors, str(inbound.chat))
     if er.SETTINGS.workspace_isolation:
-        remove_workspace(er.SETTINGS.workspace_root, inbound.chat)
+        await asyncio.to_thread(
+            remove_workspace, er.SETTINGS.workspace_root, inbound.chat
+        )
     await forget_cmd.finish(
         "清掉了本会话的短期上下文；画像和长期记忆只是降权，不物理删除。"
     )
