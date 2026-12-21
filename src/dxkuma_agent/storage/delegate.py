@@ -81,20 +81,19 @@ class SqlDelegate:
         task_id: str,
         *,
         now: datetime | None = None,
+        owner_id: str | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> bool:
         """向仍持有执行权的旧实例发出取消请求；状态由旧实例停止后确认。"""
         at = now or datetime.now(UTC)
         async with self._db.transaction() as s:
             await self._db.guard_write(s, guard)
+            stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
+            if owner_id is not None:
+                stmt = stmt.where(t.c.owner_id == owner_id)
             result = cast(
                 "CursorResult[Any]",
-                await s.execute(
-                    update(t)
-                    .where(t.c.id == task_id)
-                    .where(t.c.state == "running")
-                    .values(cancel_requested=True, updated_at=at)
-                ),
+                await s.execute(stmt.values(cancel_requested=True, updated_at=at)),
             )
         return bool(result.rowcount)
 

@@ -395,6 +395,11 @@ class Delegator:
                 lost.set()
                 return
 
+    async def _request_stop(self, task_id: str) -> None:
+        """停止路径先落库取消请求，再取消内部执行器，供其他实例识别收尾中。"""
+        with suppress(Exception):
+            await self._db.request_cancel(task_id, owner_id=self._instance_id)
+
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
         lost = asyncio.Event()
         finalizing = asyncio.Event()
@@ -407,6 +412,7 @@ class Delegator:
             await asyncio.wait({inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
             if lost.is_set():
                 if not inner.done():
+                    await self._request_stop(task_id)
                     inner.cancel()
                 with suppress(BaseException):
                     await inner
@@ -417,6 +423,7 @@ class Delegator:
             with suppress(asyncio.CancelledError):
                 await lost_wait
             if not inner.done():
+                await self._request_stop(task_id)
                 inner.cancel()
                 with suppress(BaseException):
                     await inner
