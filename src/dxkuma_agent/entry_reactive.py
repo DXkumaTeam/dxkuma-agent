@@ -57,7 +57,7 @@ from dxkuma_agent.runner.side_llm import (
 from dxkuma_agent.runner.speech import SpeechFormatter
 from dxkuma_agent.runner.sticker_learner import StickerLearner
 from dxkuma_agent.runner.tts import AnyLlmTts
-from dxkuma_agent.runner.workspace import prune as prune_workspaces
+from dxkuma_agent.runner.workspace import prune_active as prune_active_workspaces
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.ambient import SqlAmbient
 from dxkuma_agent.storage.audit import SqlAudit
@@ -508,7 +508,8 @@ async def _cleanup_loop() -> None:
             if SETTINGS.workspace_isolation:
                 from datetime import UTC, datetime, timedelta
 
-                prune_workspaces(
+                await prune_active_workspaces(
+                    _db,
                     SETTINGS.workspace_root,
                     datetime.now(UTC) - timedelta(days=SETTINGS.retention_days),
                 )

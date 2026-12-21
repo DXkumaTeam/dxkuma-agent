@@ -34,3 +34,50 @@ def test_prune_only_old(tmp_path) -> None:
     assert prune(tmp_path, datetime.now(UTC) - timedelta(days=30)) == 1
     assert not old.exists() and new.exists()
     assert prune(tmp_path / "missing", datetime.now(UTC)) == 0
+
+
+def test_delegate_generation_refreshes_chat_activity_before_prune(tmp_path) -> None:
+    from dxkuma_agent.runner.workspace import ensure_delegate
+
+    chat = ChatKey("onebot12", Scope.GROUP, "delegate-active")
+    previous = ensure_delegate(tmp_path, chat, "previous-generation")
+    stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(previous, (stamp, stamp))
+    os.utime(previous.parent, (stamp, stamp))
+    os.utime(path_for(tmp_path, chat), (stamp, stamp))
+
+    current = ensure_delegate(tmp_path, chat, "current-generation")
+    assert current.is_dir()
+    assert prune(tmp_path, datetime.now(UTC) - timedelta(days=30)) == 0
+    assert current.is_dir()
+    assert previous.is_dir()
+
+
+async def test_prune_active_excludes_running_delegate_from_other_instance(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.workspace import ensure_delegate, prune_active
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+
+    db_path = tmp_path / "workspace-active.db"
+    db_a = Database(f"sqlite+aiosqlite:///{db_path}")
+    db_b = Database(f"sqlite+aiosqlite:///{db_path}")
+    await db_a.create_all()
+    try:
+        chat = ChatKey("onebot12", Scope.GROUP, "delegate-running")
+        task_id = await SqlDelegate(db_a).create(str(chat), "后台任务")
+        generation = ensure_delegate(tmp_path, chat, task_id)
+        stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+        os.utime(path_for(tmp_path, chat), (stamp, stamp))
+        before = datetime.now(UTC) - timedelta(days=30)
+
+        assert await prune_active(db_b, tmp_path, before) == 0
+        assert generation.is_dir()
+
+        assert await SqlDelegate(db_a).finish(task_id, state="done", result="ok")
+        assert await prune_active(db_b, tmp_path, before) == 1
+        assert not path_for(tmp_path, chat).exists()
+    finally:
+        await db_a.dispose()
+        await db_b.dispose()
