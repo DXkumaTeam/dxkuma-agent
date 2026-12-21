@@ -2736,6 +2736,47 @@ async def test_delegate_cost_and_audit_failure_still_persists_pending_usage(
     assert used_after == 17
 
 
+async def test_cleanup_preserves_callback_pending_delegate_result(tmp_path) -> None:
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cleanup.db'}")
+    await db.create_all()
+    store = SqlDelegate(db)
+    now = datetime.now(UTC)
+    pending_id = await store.create("c1", "后台任务")
+    assert await store.finish(
+        pending_id,
+        state="callback_pending",
+        result="待回投结果",
+        pending_state="done",
+    )
+    done_id = await store.create("c2", "后台任务")
+    assert await store.finish(done_id, state="done", result="已回投")
+    async with db.session() as s:
+        await s.execute(
+            update(dt_t)
+            .where(dt_t.c.id.in_((pending_id, done_id)))
+            .values(created_at=now - timedelta(days=40))
+        )
+    try:
+        await cleanup(db, NoopVectors(), days=30)
+        pending = await store.by_id(pending_id)
+        done = await store.by_id(done_id)
+    finally:
+        await db.dispose()
+    assert pending is not None
+    assert pending["state"] == "callback_pending"
+    assert pending["pending_state"] == "done"
+    assert pending["result"] == "待回投结果"
+    assert done is None
+
+
 async def test_delegate_done_cost_records_task_id(tmp_path) -> None:
     from sqlalchemy import select
 

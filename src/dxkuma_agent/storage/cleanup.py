@@ -635,8 +635,15 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     continue
                 stmt = delete(table).where(table.c.created_at < cutoff)
                 if table.name == "delegate_task":
-                    # 仍在运行的委托行由工作目录保护依赖；定期清理只删终态旧行。
-                    stmt = stmt.where(table.c.state != "running")
+                    # 运行中、待回投及待记账补偿的委托行尚未履约，定期清理
+                    # 只删已无待办事项的旧终态行。
+                    pending_retry = or_(
+                        table.c.state.in_(("running", "callback_pending")),
+                        table.c.cost_tokens.is_not(None),
+                        table.c.cost_cache_read.is_not(None),
+                        table.c.cost_cache_creation.is_not(None),
+                    )
+                    stmt = stmt.where(~pending_retry)
                 if table.name in {"job_completion", "job_recovery"}:
                     stmt = stmt.where(
                         ~and_(
