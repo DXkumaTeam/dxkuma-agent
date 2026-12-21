@@ -413,7 +413,7 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
     import asyncio
     from datetime import timedelta
 
-    from sqlalchemy import delete, select
+    from sqlalchemy import delete, select, text
 
     from dxkuma_agent.storage.callbacks import SqlCallbacks
     from dxkuma_agent.storage.cleanup import forget_chat, forget_version
@@ -422,7 +422,6 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
     from dxkuma_agent.storage.tables import audit as audit_t
     from dxkuma_agent.storage.tables import callback as cb_t
     from dxkuma_agent.storage.tables import chat_forget as cf_t
-    from dxkuma_agent.storage.tables import job_recovery as recovery_t
 
     class Vec:
         async def delete(self, collection: str, point: object) -> None: ...
@@ -470,12 +469,14 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
                     )
                 )
             ).all()
+        assert rows == []
+        async with db_a.session() as s:
             recovery_rows = (
                 await s.execute(
-                    select(recovery_t.c.job_id).where(recovery_t.c.job_id == job_id)
+                    text("SELECT job_id FROM job_recovery WHERE job_id = :job_id"),
+                    {"job_id": job_id},
                 )
             ).all()
-        assert rows == []
         assert recovery_rows == []
         assert await forget_version(db_a, chat_id) == 1
         assert await calls.state(cb_id) is None
@@ -483,19 +484,24 @@ async def test_postgres_forget_serializes_with_pending_journal() -> None:
         async with db_a.session() as s:
             await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
             await s.execute(delete(cb_t).where(cb_t.c.chat_id == chat_id))
-            await s.execute(delete(recovery_t).where(recovery_t.c.chat_id == chat_id))
+            if (
+                await s.execute(text("SELECT to_regclass('job_recovery')"))
+            ).scalar_one() is not None:
+                await s.execute(
+                    text("DELETE FROM job_recovery WHERE chat_id = :chat_id"),
+                    {"chat_id": chat_id},
+                )
             await s.execute(delete(cf_t).where(cf_t.c.chat_id == chat_id))
         await db_a.dispose()
         await db_b.dispose()
 
 
 async def test_postgres_job_recovery_roundtrip() -> None:
-    from sqlalchemy import delete
+    from sqlalchemy import delete, select, text
 
     from dxkuma_agent.storage.engine import Database
     from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
     from dxkuma_agent.storage.tables import audit as audit_t
-    from dxkuma_agent.storage.tables import job_recovery as recovery_t
 
     alembic("upgrade", "head")
     db = Database(PG_DSN)
@@ -543,8 +549,28 @@ async def test_postgres_job_recovery_roundtrip() -> None:
         assert journal.payload == {"events": [{"description": "更新"}]}
         assert journal.senders == [["u2", "乙"]]
         assert journal.profiles == [{"key": "k2", "value": "v2"}]
+        async with db.session() as s:
+            trace = (
+                (
+                    await s.execute(
+                        select(audit_t.c.payload).where(
+                            audit_t.c.kind == "job_pending_recovery",
+                            audit_t.c.chat_id == chat_id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert trace and all("payload" not in body for body in trace)
     finally:
         async with db.session() as s:
             await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
-            await s.execute(delete(recovery_t).where(recovery_t.c.chat_id == chat_id))
+            if (
+                await s.execute(text("SELECT to_regclass('job_recovery')"))
+            ).scalar_one() is not None:
+                await s.execute(
+                    text("DELETE FROM job_recovery WHERE chat_id = :chat_id"),
+                    {"chat_id": chat_id},
+                )
         await db.dispose()
