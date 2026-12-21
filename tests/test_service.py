@@ -5647,3 +5647,53 @@ async def test_legacy_unattributed_row_after_cap_match_is_uncertain(
         await svc.close()
         await db.dispose()
     assert state == "uncertain"
+
+
+async def test_cleanup_drops_unrelated_legacy_rows_and_keeps_active_high_index() -> (
+    None
+):
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        chat_id, fire_at=now + timedelta(hours=1), payload={}
+    )
+    sent_log = SqlSentLog(db)
+    ordinary_key = idempotency_key(chat_id, "ordinary", 5)
+    other_key = idempotency_key(chat_id, "other-job", 0)
+    own_key = idempotency_key(chat_id, job_id, 262145)
+    for key, round_id, message_id in (
+        (ordinary_key, "ordinary", "ordinary-out"),
+        (other_key, "old-round", "other-out"),
+        (own_key, "job-round", "own-out"),
+    ):
+        await sent_log.reserve(
+            key, round_id=round_id, chat_id=chat_id, content="旧发送"
+        )
+        await sent_log.commit(key, message_id)
+    old = now - timedelta(days=40)
+    async with db.session() as s:
+        await s.execute(sent_t.update().values(created_at=old))
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+        async with db.session() as s:
+            remaining = [
+                r[0]
+                for r in (
+                    await s.execute(select(sent_t.c.key).order_by(sent_t.c.key))
+                ).all()
+            ]
+    finally:
+        await db.dispose()
+    assert remaining == [own_key]

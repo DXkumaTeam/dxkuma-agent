@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, exists, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from dxkuma_agent.memory.sent_log import is_ordinary_legacy_key
+from dxkuma_agent.memory.sent_log import (
+    LEGACY_INDEX_SEARCH_CAP,
+    idempotency_key,
+    is_ordinary_legacy_key,
+)
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import (
     bump_forget_version,
@@ -129,6 +136,27 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
     return counts
 
 
+async def _legacy_sent_pages(
+    session: AsyncSession, cutoff: datetime
+) -> AsyncIterator[list[Any]]:
+    after: str | None = None
+    while True:
+        stmt = (
+            select(sent_t.c.key, sent_t.c.chat_id, sent_t.c.round_id)
+            .where(sent_t.c.job_id.is_(None))
+            .where(sent_t.c.created_at < cutoff)
+        )
+        if after is not None:
+            stmt = stmt.where(sent_t.c.key > after)
+        stmt = stmt.order_by(sent_t.c.key).limit(512)
+        rows = list((await session.execute(stmt)).mappings().all())
+        if not rows:
+            return
+        yield rows
+        after = rows[-1]["key"]
+        await asyncio.sleep(0)
+
+
 async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=days)
     held = exists(
@@ -161,30 +189,44 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         )
         legacy_delete_keys: list[str] = []
         if active_chat_jobs:
-            legacy_rows = (
-                (
-                    await s.execute(
-                        select(sent_t.c.key, sent_t.c.chat_id, sent_t.c.round_id)
-                        .where(sent_t.c.job_id.is_(None))
-                        .where(sent_t.c.created_at < cutoff)
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            for row in legacy_rows:
-                jobs = active_chat_jobs.get(row["chat_id"])
-                if jobs and (
-                    row["round_id"] in jobs
-                    or not is_ordinary_legacy_key(
-                        row["chat_id"],
-                        row["round_id"],
-                        row["key"],
-                        max_sends=max_sends,
-                    )
-                ):
-                    continue
-                legacy_delete_keys.append(row["key"])
+            active_legacy: dict[str, list[tuple[str, str]]] = {}
+            async for page in _legacy_sent_pages(s, cutoff):
+                for row in page:
+                    chat_id = row["chat_id"]
+                    if chat_id in active_chat_jobs:
+                        active_legacy.setdefault(chat_id, []).append(
+                            (row["key"], row["round_id"])
+                        )
+                    else:
+                        legacy_delete_keys.append(row["key"])
+            for chat_id, rows in active_legacy.items():
+                jobs = active_chat_jobs[chat_id]
+                wanted: set[str] = set()
+                keep: set[str] = set()
+                for key, round_id in rows:
+                    if round_id in jobs:
+                        keep.add(key)
+                    elif is_ordinary_legacy_key(
+                        chat_id, round_id, key, max_sends=max_sends
+                    ):
+                        legacy_delete_keys.append(key)
+                    else:
+                        wanted.add(key)
+                if wanted:
+                    for job_id in jobs:
+                        if not wanted:
+                            break
+                        for start in range(0, LEGACY_INDEX_SEARCH_CAP + 1, 4096):
+                            end = min(start + 4096, LEGACY_INDEX_SEARCH_CAP + 1)
+                            for index in range(start, end):
+                                candidate = idempotency_key(chat_id, job_id, index)
+                                if candidate in wanted:
+                                    wanted.discard(candidate)
+                                    keep.add(candidate)
+                            await asyncio.sleep(0)
+                            if not wanted:
+                                break
+                legacy_delete_keys.extend(sorted(wanted))
         removed = 0
         for table in CLEAN_TABLES:
             if table.name == "sent":
