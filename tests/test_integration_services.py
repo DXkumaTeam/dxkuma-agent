@@ -1365,3 +1365,277 @@ async def test_postgres_relative_downgrade_targets_restore_job_recovery() -> Non
                 await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
             finally:
                 await admin.close()
+
+
+async def _pg_wait_for_lock_waiter() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    conn = await asyncpg.connect(admin_url)
+    try:
+        for _ in range(1000):
+            waiting = await conn.fetchval(
+                "SELECT COUNT(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock'"
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.01)
+    finally:
+        await conn.close()
+    raise TimeoutError("scheduling timeout: forget transaction did not block on lock")
+
+
+async def test_postgres_delegate_finish_forget_lock_order() -> None:
+    from sqlalchemy import delete, select, text
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    class Vec:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    db_forget = Database(PG_DSN)
+    chat_id = f"pg-lock-finish-{uuid.uuid4().hex[:8]}"
+    finished = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausingDelegate(SqlDelegate):
+        paused = False
+
+        async def finish(self, task_id: str, **kwargs):
+            result = await super().finish(task_id, **kwargs)
+            if (
+                result
+                and kwargs.get("state") == "done"
+                and kwargs.get("session") is not None
+                and not self.paused
+            ):
+                self.paused = True
+                finished.set()
+                await release.wait()
+            return result
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "done"
+
+    store = PausingDelegate(db)
+    calls = SqlCallbacks(db)
+    delegator = Delegator(store, calls, run, callback_max_pending=1)
+    task = None
+    try:
+        task_id = await delegator.start(chat_id, "p")
+        assert task_id is not None
+        task = delegator._tasks[chat_id]
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=15)
+        except TimeoutError as exc:
+            raise TimeoutError("scheduling timeout: delegate did not finish") from exc
+        forget_task = asyncio.create_task(forget_chat(db_forget, Vec(), chat_id))
+        await _pg_wait_for_lock_waiter()
+        release.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(task, forget_task, return_exceptions=True),
+            timeout=20,
+        )
+        errors = [item for item in results if isinstance(item, BaseException)]
+        async with db.session() as s:
+            delegate_row = (
+                (await s.execute(select(dt_t).where(dt_t.c.id == task_id)))
+                .mappings()
+                .first()
+            )
+            callbacks = (
+                await s.execute(select(cb_t.c.id).where(cb_t.c.chat_id == chat_id))
+            ).all()
+            version = (
+                await s.execute(select(cf_t.c.version).where(cf_t.c.chat_id == chat_id))
+            ).scalar_one_or_none()
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        async with db.session() as s:
+            await s.execute(delete(cb_t).where(cb_t.c.chat_id == chat_id))
+            await s.execute(delete(dt_t).where(dt_t.c.chat_id == chat_id))
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id == chat_id))
+            await s.execute(
+                text("DELETE FROM chat_forget WHERE chat_id = :chat_id"),
+                {"chat_id": chat_id},
+            )
+        await db_forget.dispose()
+        await db.dispose()
+    assert errors == []
+    assert version == 1
+    assert delegate_row is None
+    assert callbacks == []
+
+
+async def test_postgres_delegate_redelivery_and_recovery_forget_lock_order(
+    monkeypatch,
+) -> None:
+    from sqlalchemy import delete, select, text
+
+    from dxkuma_agent.ops.audit import MemoryAudit
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.recovery import recover_delegates
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    class Vec:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    db_forget = Database(PG_DSN)
+    calls = SqlCallbacks(db)
+    chat_id = f"pg-lock-redeliver-{uuid.uuid4().hex[:8]}"
+    task_id = f"task-{uuid.uuid4().hex[:8]}"
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    try:
+        async with db.transaction() as s:
+            await s.execute(
+                dt_t.insert().values(
+                    id=task_id,
+                    chat_id=chat_id,
+                    prompt="p",
+                    state="callback_pending",
+                    pending_state="done",
+                    preemptible=False,
+                    cancel_requested=False,
+                    result="恢复结果",
+                )
+            )
+        finished = asyncio.Event()
+        release = asyncio.Event()
+
+        class PausingDelegate(SqlDelegate):
+            paused = False
+
+            async def complete_pending_callback(
+                self, task_id: str, *, session=None
+            ) -> bool:
+                result = await super().complete_pending_callback(
+                    task_id, session=session
+                )
+                if result and session is not None and not self.paused:
+                    self.paused = True
+                    finished.set()
+                    await release.wait()
+                return result
+
+        delegator = Delegator(PausingDelegate(db), calls, run, callback_max_pending=1)
+        flush_task = asyncio.create_task(delegator.flush_pending_callbacks(chat_id))
+        await asyncio.wait_for(finished.wait(), timeout=15)
+        forget_task = asyncio.create_task(forget_chat(db_forget, Vec(), chat_id))
+        await _pg_wait_for_lock_waiter()
+        release.set()
+        results = await asyncio.wait_for(
+            asyncio.gather(flush_task, forget_task, return_exceptions=True),
+            timeout=20,
+        )
+        errors = [item for item in results if isinstance(item, BaseException)]
+        async with db.session() as s:
+            delegate_rows = (
+                await s.execute(select(dt_t.c.id).where(dt_t.c.chat_id == chat_id))
+            ).all()
+            callbacks = (
+                await s.execute(select(cb_t.c.id).where(cb_t.c.chat_id == chat_id))
+            ).all()
+            version = (
+                await s.execute(select(cf_t.c.version).where(cf_t.c.chat_id == chat_id))
+            ).scalar_one_or_none()
+        assert errors == []
+        assert version == 1
+        assert delegate_rows == []
+        assert callbacks == []
+
+        chat_id2 = f"pg-lock-recover-{uuid.uuid4().hex[:8]}"
+        task_id2 = f"task-{uuid.uuid4().hex[:8]}"
+        async with db.transaction() as s:
+            await s.execute(
+                dt_t.insert().values(
+                    id=task_id2,
+                    chat_id=chat_id2,
+                    prompt="p",
+                    state="callback_pending",
+                    pending_state="done",
+                    preemptible=False,
+                    cancel_requested=False,
+                    result="恢复结果2",
+                )
+            )
+        finished2 = asyncio.Event()
+        release2 = asyncio.Event()
+        original = SqlDelegate.complete_pending_callback
+        state = {"paused": False}
+
+        async def pausing_complete(self, task_id: str, *, session=None) -> bool:
+            result = await original(self, task_id, session=session)
+            if result and session is not None and not state["paused"]:
+                state["paused"] = True
+                finished2.set()
+                await release2.wait()
+            return result
+
+        monkeypatch.setattr(SqlDelegate, "complete_pending_callback", pausing_complete)
+        recovery_task = asyncio.create_task(
+            recover_delegates(db, MemoryAudit(), max_pending=1)
+        )
+        await asyncio.wait_for(finished2.wait(), timeout=15)
+        forget_task2 = asyncio.create_task(forget_chat(db_forget, Vec(), chat_id2))
+        await _pg_wait_for_lock_waiter()
+        release2.set()
+        results2 = await asyncio.wait_for(
+            asyncio.gather(recovery_task, forget_task2, return_exceptions=True),
+            timeout=20,
+        )
+        errors2 = [item for item in results2 if isinstance(item, BaseException)]
+        async with db.session() as s:
+            delegate_rows2 = (
+                await s.execute(select(dt_t.c.id).where(dt_t.c.chat_id == chat_id2))
+            ).all()
+            callbacks2 = (
+                await s.execute(select(cb_t.c.id).where(cb_t.c.chat_id == chat_id2))
+            ).all()
+            version2 = (
+                await s.execute(
+                    select(cf_t.c.version).where(cf_t.c.chat_id == chat_id2)
+                )
+            ).scalar_one_or_none()
+        assert errors2 == []
+        assert version2 == 1
+        assert delegate_rows2 == []
+        assert callbacks2 == []
+    finally:
+        monkeypatch.undo()
+        async with db.session() as s:
+            await s.execute(delete(cb_t).where(cb_t.c.chat_id.like("pg-lock-%")))
+            await s.execute(delete(dt_t).where(dt_t.c.chat_id.like("pg-lock-%")))
+            await s.execute(delete(audit_t).where(audit_t.c.chat_id.like("pg-lock-%")))
+            await s.execute(
+                text("DELETE FROM chat_forget WHERE chat_id LIKE 'pg-lock-%'")
+            )
+        await db_forget.dispose()
+        await db.dispose()

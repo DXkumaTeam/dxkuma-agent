@@ -12,6 +12,7 @@ from sqlalchemy import CursorResult, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.tables import delegate_task as t
 
 DELEGATE_LEASE_SECONDS = 120.0
@@ -44,6 +45,15 @@ class SqlDelegate:
     async def transaction(self) -> AsyncGenerator[AsyncSession]:
         async with self._db.transaction() as session:
             yield session
+
+    async def lock_chat_forget(
+        self, chat_id: str, *, session: AsyncSession | None = None
+    ) -> int:
+        """修改委托行前先锁会话遗忘版本行，保持与 forget 一致的锁顺序。"""
+        if session is not None:
+            return await lock_forget_version(self._db, session, chat_id)
+        async with self._db.transaction() as s:
+            return await lock_forget_version(self._db, s, chat_id)
 
     async def create(
         self,

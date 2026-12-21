@@ -238,6 +238,7 @@ class Delegator:
             content = row.get("result") or "（没有产出结果）"
             try:
                 async with self._db.transaction() as session:
+                    await self._db.lock_chat_forget(chat_id, session=session)
                     changed = await self._db.complete_pending_callback(
                         row["id"], session=session
                     )
@@ -537,6 +538,7 @@ class Delegator:
         async with self._lock(chat_id):
             try:
                 async with self._db.transaction() as session:
+                    await self._db.lock_chat_forget(chat_id, session=session)
                     changed = False
                     if not force_cancel:
                         changed = await self._db.finish(

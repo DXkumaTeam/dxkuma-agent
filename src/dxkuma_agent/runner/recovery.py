@@ -42,13 +42,17 @@ async def recover_delegates(
     rows = await store.stale_running(at)
     recovered = 0
     for row in rows:
-        if not await store.finish(
-            row["id"],
-            state="interrupted",
-            result=None,
-            require_stale=True,
-            now=at,
-        ):
+        async with db.transaction() as session:
+            await store.lock_chat_forget(row["chat_id"], session=session)
+            changed = await store.finish(
+                row["id"],
+                state="interrupted",
+                result=None,
+                require_stale=True,
+                now=at,
+                session=session,
+            )
+        if not changed:
             continue
         recovered += 1
         await audit.write(
@@ -59,6 +63,7 @@ async def recover_delegates(
         content = row.get("result") or "（没有产出结果）"
         try:
             async with db.transaction() as session:
+                await store.lock_chat_forget(row["chat_id"], session=session)
                 changed = await store.complete_pending_callback(
                     row["id"], session=session
                 )
