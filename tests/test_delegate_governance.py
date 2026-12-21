@@ -937,6 +937,7 @@ async def test_cross_process_canceling_delegate_keeps_stop_lease_until_released(
         """
 import asyncio
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from dxkuma_agent.runner import delegator as delegator_mod
@@ -959,6 +960,16 @@ async def main() -> None:
             if (out_dir / "fail_renew").exists():
                 raise RuntimeError("renew down")
             return await super().renew(*args, **kwargs)
+
+        async def extend_lease(self, *args, **kwargs):
+            ok = await super().extend_lease(*args, **kwargs)
+            cutoff_file = out_dir / "cutoff"
+            now = kwargs.get("now")
+            if ok and now is not None and cutoff_file.exists():
+                cutoff = datetime.fromisoformat(cutoff_file.read_text())
+                if now >= cutoff:
+                    (out_dir / "stop_lease_kept").write_text("1")
+            return ok
 
     async def run(prompt: str, chat_id: str) -> str:
         (out_dir / "old_started").write_text("1")
@@ -1025,11 +1036,11 @@ asyncio.run(main())
     )
 
     async def wait_file(name: str) -> None:
-        for _ in range(300):
+        for _ in range(600):
             if (tmp_path / name).exists():
                 return
             await asyncio.sleep(0.02)
-        raise AssertionError(f"missing {name}")
+        raise TimeoutError(f"scheduling timeout waiting for {name}")
 
     async def run_new(*args: str) -> dict:
         proc = await asyncio.create_subprocess_exec(
@@ -1039,7 +1050,10 @@ asyncio.run(main())
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except TimeoutError as exc:
+            raise TimeoutError("scheduling timeout waiting for new process") from exc
         assert proc.returncode == 0, stderr.decode(errors="replace")
         return json.loads(stdout.decode().strip().splitlines()[-1])
 
@@ -1060,11 +1074,20 @@ asyncio.run(main())
         assert await store.request_cancel(task_id)
         await wait_file("cleanup_entered")
         (tmp_path / "fail_renew").write_text("1")
-        await asyncio.sleep(0.65)
+        row = await store.by_id(task_id)
+        assert row is not None and row["lease_until"] is not None
+        lease_until = row["lease_until"]
+        if lease_until.tzinfo is None:
+            lease_until = lease_until.replace(tzinfo=UTC)
+        (tmp_path / "cutoff").write_text(lease_until.isoformat())
+        await wait_file("stop_lease_kept")
         during = await run_new(dsn)
         assert during == {"recovered": 0, "new_id": None}
         (tmp_path / "release").write_text("1")
-        _stdout, stderr = await asyncio.wait_for(old_proc.communicate(), timeout=15)
+        try:
+            _stdout, stderr = await asyncio.wait_for(old_proc.communicate(), timeout=30)
+        except TimeoutError as exc:
+            raise TimeoutError("scheduling timeout waiting for old process") from exc
         assert old_proc.returncode == 0, stderr.decode(errors="replace")
         after = await run_new(dsn)
         assert after["new_id"] is not None, after
@@ -1237,11 +1260,27 @@ async def test_stop_request_failure_keeps_stopping_lease_for_other_process(
     await db.create_all()
 
     class FailingRenewAndStop(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.keep_past: datetime | None = None
+            self.kept_past = asyncio.Event()
+
         async def renew(self, *args, **kwargs) -> bool:
             raise RuntimeError("renew down")
 
         async def request_cancel(self, *args, **kwargs) -> bool:
             raise RuntimeError("stop write down")
+
+        async def extend_lease(
+            self, task_id, owner_id, *, lease_until, now=None
+        ) -> bool:
+            ok = await super().extend_lease(
+                task_id, owner_id, lease_until=lease_until, now=now
+            )
+            at = now or datetime.now(UTC)
+            if ok and self.keep_past is not None and at >= self.keep_past:
+                self.kept_past.set()
+            return ok
 
     store_a = FailingRenewAndStop(db)
     store_b = SqlDelegate(db)
@@ -1282,13 +1321,21 @@ async def test_stop_request_failure_keeps_stopping_lease_for_other_process(
     try:
         task_a = await first.start("c", "a")
         assert task_a is not None
+        store_a.keep_past = datetime.now(UTC) + timedelta(
+            seconds=delegate_mod.DELEGATE_LEASE_SECONDS
+        )
         await started_a.wait()
         await cleanup_entered.wait()
         # 另一个实例看不到本地登记；停止请求落库失败也不能提前放行并发资格。
         unregister = getattr(delegate_store, "unregister_delegate_execution", None)
         if unregister is not None:
             unregister(task_a)
-        await asyncio.sleep(0.6)
+        try:
+            await asyncio.wait_for(store_a.kept_past.wait(), timeout=20)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                "scheduling timeout waiting for stop lease extension"
+            ) from exc
         assert await store_b.reclaim_stale("c") == []
         assert await recover_delegates(db, audit) == 0
         assert await second.start("c", "b") is None
