@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, exists, or_, select, update
@@ -15,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dxkuma_agent.memory.sent_log import (
     LEGACY_INDEX_SEARCH_CAP,
     classify_legacy_mark,
-    match_legacy_keys,
+    idempotency_key,
 )
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import (
@@ -304,115 +307,203 @@ async def _delete_legacy_batch(db: Database, cutoff: datetime, keys: list[str]) 
     return removed
 
 
+class _CandidateStore:
+    """候选键的磁盘临时索引，使待匹配集合不随候选数量占用进程内存。"""
+
+    def __init__(self) -> None:
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> _CandidateStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        if self._tmp is not None:
+            self._tmp.cleanup()
+            self._tmp = None
+
+    def _ensure(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._tmp = tempfile.TemporaryDirectory(prefix="dxkuma-cleanup-")
+            conn = sqlite3.connect(Path(self._tmp.name) / "candidates.sqlite3")
+            conn.execute("PRAGMA journal_mode=OFF")
+            conn.execute("PRAGMA synchronous=OFF")
+            conn.execute(
+                "CREATE TABLE candidates ("
+                "key TEXT PRIMARY KEY, "
+                "expired INTEGER NOT NULL, "
+                "confirmed INTEGER NOT NULL)"
+            )
+            self._conn = conn
+        return self._conn
+
+    def add_candidate(self, key: str, *, expired: bool, confirmed: bool) -> None:
+        self._ensure().execute(
+            "INSERT OR IGNORE INTO candidates (key, expired, confirmed) "
+            "VALUES (?, ?, ?)",
+            (key, int(expired), int(confirmed)),
+        )
+
+    def take_matching(self, keys: list[str]) -> list[str]:
+        conn = self._ensure()
+        placeholders = ",".join("?" for _ in keys)
+        rows = conn.execute(
+            f"SELECT key FROM candidates WHERE key IN ({placeholders})",
+            keys,
+        ).fetchall()
+        if not rows:
+            return []
+        matched = [row[0] for row in rows]
+        delete_placeholders = ",".join("?" for _ in matched)
+        conn.execute(
+            f"DELETE FROM candidates WHERE key IN ({delete_placeholders})",
+            matched,
+        )
+        return matched
+
+    def has_unconfirmed_expired(self) -> bool:
+        if self._conn is None:
+            return False
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM candidates WHERE expired = 1 AND confirmed = 0 LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    def pop_expired(self, *, limit: int = 500) -> list[str]:
+        if self._conn is None:
+            return []
+        rows = self._conn.execute(
+            "SELECT key FROM candidates WHERE expired = 1 LIMIT ?",
+            (limit,),
+        ).fetchall()
+        keys = [row[0] for row in rows]
+        if keys:
+            placeholders = ",".join("?" for _ in keys)
+            self._conn.execute(
+                f"DELETE FROM candidates WHERE key IN ({placeholders})",
+                keys,
+            )
+        return keys
+
+    def clear(self) -> None:
+        if self._conn is not None:
+            self._conn.execute("DELETE FROM candidates")
+
+
 @dataclass(slots=True)
 class _ActiveChat:
     chat_id: str
-    wanted: set[str] = field(default_factory=set)
-    expired_wanted: dict[str, bool] = field(default_factory=dict)
-    anchors: dict[str, str] = field(default_factory=dict)
+    job_ids: set[str]
+    candidates: _CandidateStore
+    evidence_by_job: dict[str, str] = field(default_factory=dict)
 
 
 def _feed_active_chat(
     state: _ActiveChat,
-    jobs: set[str],
     row: Any,
     *,
     max_sends: int,
 ) -> bool:
-    """吸收一行旧发送，返回该行是否为可立即删除的普通过期行。"""
+    """吸收一行旧发送，返回普通过期行是否可立即删除。"""
     key = row["key"]
     round_id = row["round_id"]
     expired = bool(row["expired"])
-    role = classify_legacy_mark(state.chat_id, jobs, round_id, key, max_sends=max_sends)
+    role = classify_legacy_mark(
+        state.chat_id, state.job_ids, round_id, key, max_sends=max_sends
+    )
     if role == "direct":
-        state.anchors.setdefault(round_id, key)
+        state.evidence_by_job.setdefault(round_id, key)
         return False
     if role == "ordinary":
         return expired
-    state.wanted.add(key)
-    if expired:
-        confirmed = bool(row["delivered"]) or row["message_id"] is not None
-        state.expired_wanted[key] = confirmed
+    confirmed = bool(row["delivered"]) or row["message_id"] is not None
+    state.candidates.add_candidate(key, expired=expired, confirmed=confirmed)
     return False
 
 
+async def _match_active_candidates(state: _ActiveChat) -> None:
+    """按稳定作业 ID 枚举键并从磁盘候选索引中取出命中项。"""
+    cap = LEGACY_INDEX_SEARCH_CAP
+    chunk = 512
+    for job_id in sorted(state.job_ids):
+        anchor = state.evidence_by_job.get(job_id)
+        batches = 0
+        for start in range(0, cap + 1, chunk):
+            keys = [
+                idempotency_key(state.chat_id, job_id, index)
+                for index in range(start, min(start + chunk, cap + 1))
+            ]
+            matched = state.candidates.take_matching(keys)
+            if matched and anchor is None:
+                anchor = min(matched)
+            batches += 1
+            if batches % 16 == 0:
+                await asyncio.sleep(0)
+        if anchor is not None:
+            state.evidence_by_job.setdefault(job_id, anchor)
+
+
 async def _finish_active_chat(
-    db: Database,
-    state: _ActiveChat,
-    jobs: set[str],
-    cutoff: datetime,
+    db: Database, state: _ActiveChat, cutoff: datetime
 ) -> int:
-    """按该 chat 全部现存旧发送证据计算删除键与需持久化的不确定作业。"""
-    if state.wanted:
-        for job_id in jobs:
-            if not state.wanted:
-                break
-            matched = await match_legacy_keys(
-                state.chat_id,
-                job_id,
-                state.wanted,
-                cap=LEGACY_INDEX_SEARCH_CAP,
-            )
-            for key in matched:
-                state.expired_wanted.pop(key, None)
-                state.anchors.setdefault(job_id, key)
-    uncertain_jobs = (
-        list(state.anchors)
-        if state.expired_wanted
-        and any(not confirmed for confirmed in state.expired_wanted.values())
-        and state.anchors
-        else []
-    )
-    delete_keys = sorted(state.expired_wanted)
-    return await _commit_active_chat(
-        db,
-        state.chat_id,
-        delete_keys,
-        uncertain_jobs,
-        state.anchors,
-        cutoff,
-    )
+    """匹配候选证据，标记不确定作业并删除未命中的过期候选。"""
+    await _match_active_candidates(state)
+    if state.candidates.has_unconfirmed_expired() and state.evidence_by_job:
+        await _commit_active_chat(
+            db,
+            state.chat_id,
+            list(state.evidence_by_job),
+            state.evidence_by_job,
+        )
+    removed = 0
+    while True:
+        keys = state.candidates.pop_expired(limit=500)
+        if not keys:
+            break
+        removed += await _delete_legacy_batch(db, cutoff, keys)
+    state.candidates.clear()
+    return removed
 
 
 async def _commit_active_chat(
     db: Database,
     chat_id: str,
-    delete_keys: list[str],
     uncertain_jobs: list[str],
-    anchors: dict[str, str],
-    cutoff: datetime,
-) -> int:
-    removed = 0
-    if uncertain_jobs:
-        async with db.transaction() as s:
-            active = {
-                row[0]
-                for row in (
-                    await s.execute(
-                        select(scheduled_job_t.c.id)
-                        .where(scheduled_job_t.c.chat_id == chat_id)
-                        .where(scheduled_job_t.c.state.in_(("pending", "claimed")))
-                    )
-                ).all()
-            }
-            jobs = [job_id for job_id in uncertain_jobs if job_id in active]
-            if jobs:
-                keys = [anchors[job_id] for job_id in jobs]
-                present = {
-                    row[0]
-                    for row in (
-                        await s.execute(
-                            select(sent_t.c.key).where(sent_t.c.key.in_(keys))
-                        )
-                    ).all()
-                }
-                for job_id in jobs:
-                    if anchors[job_id] not in present:
-                        continue
-                    await _mark_job_uncertain(db, s, job_id, chat_id)
-    if delete_keys:
-        removed += await _delete_legacy_batch(db, cutoff, delete_keys)
-    return removed
+    evidence_by_job: dict[str, str],
+) -> None:
+    async with db.transaction() as s:
+        active = {
+            row[0]
+            for row in (
+                await s.execute(
+                    select(scheduled_job_t.c.id)
+                    .where(scheduled_job_t.c.chat_id == chat_id)
+                    .where(scheduled_job_t.c.state.in_(("pending", "claimed")))
+                )
+            ).all()
+        }
+        jobs = [job_id for job_id in uncertain_jobs if job_id in active]
+        if not jobs:
+            return
+        keys = [evidence_by_job[job_id] for job_id in jobs]
+        present = {
+            row[0]
+            for row in (
+                await s.execute(select(sent_t.c.key).where(sent_t.c.key.in_(keys)))
+            ).all()
+        }
+        for job_id in jobs:
+            if evidence_by_job[job_id] not in present:
+                continue
+            await _mark_job_uncertain(db, s, job_id, chat_id)
 
 
 async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) -> int:
@@ -444,114 +535,115 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             active_chat_jobs.setdefault(chat_id, set()).add(job_id)
     removed = 0
 
-    after_chat: str | None = None
-    after_key: str | None = None
-    current_chat: str | None = None
-    active_state: _ActiveChat | None = None
-    pending_delete: list[str] = []
+    with _CandidateStore() as candidates:
+        after_chat: str | None = None
+        after_key: str | None = None
+        current_chat: str | None = None
+        active_state: _ActiveChat | None = None
+        pending_delete: list[str] = []
 
-    async def flush_delete() -> None:
-        nonlocal pending_delete, removed
-        if pending_delete:
-            removed += await _delete_legacy_batch(db, cutoff, pending_delete)
-            pending_delete = []
+        async def flush_delete() -> None:
+            nonlocal pending_delete, removed
+            if pending_delete:
+                removed += await _delete_legacy_batch(db, cutoff, pending_delete)
+                pending_delete = []
 
-    async def flush_active() -> None:
-        nonlocal active_state, removed
-        if active_state is None:
-            return
-        state = active_state
-        active_state = None
-        removed += await _finish_active_chat(
-            db,
-            state,
-            active_chat_jobs[state.chat_id],
-            cutoff,
-        )
+        async def flush_active() -> None:
+            nonlocal active_state, removed
+            if active_state is None:
+                return
+            state = active_state
+            active_state = None
+            removed += await _finish_active_chat(db, state, cutoff)
 
-    while True:
-        page = await _legacy_sent_page(db, cutoff, after_chat, after_key)
-        if not page:
-            break
-        after_chat = page[-1]["chat_id"]
-        after_key = page[-1]["key"]
-        for row in page:
-            chat_id = row["chat_id"]
-            if current_chat != chat_id:
-                await flush_active()
-                current_chat = chat_id
-            if chat_id in active_chat_jobs:
-                state = active_state
-                if state is None:
-                    state = _ActiveChat(chat_id)
-                    active_state = state
-                if _feed_active_chat(
-                    state,
-                    active_chat_jobs[chat_id],
-                    row,
-                    max_sends=max_sends,
-                ):
+        while True:
+            page = await _legacy_sent_page(db, cutoff, after_chat, after_key)
+            if not page:
+                break
+            after_chat = page[-1]["chat_id"]
+            after_key = page[-1]["key"]
+            for row in page:
+                chat_id = row["chat_id"]
+                if current_chat != chat_id:
+                    await flush_active()
+                    current_chat = chat_id
+                if chat_id in active_chat_jobs:
+                    state = active_state
+                    if state is None:
+                        state = _ActiveChat(
+                            chat_id,
+                            active_chat_jobs[chat_id],
+                            candidates,
+                        )
+                        active_state = state
+                    if _feed_active_chat(
+                        state,
+                        row,
+                        max_sends=max_sends,
+                    ):
+                        pending_delete.append(row["key"])
+                elif bool(row["expired"]):
                     pending_delete.append(row["key"])
-            elif bool(row["expired"]):
-                pending_delete.append(row["key"])
-            if len(pending_delete) >= 500:
-                await flush_delete()
-        await asyncio.sleep(0)
-    await flush_active()
-    await flush_delete()
+                if len(pending_delete) >= 500:
+                    await flush_delete()
+            await asyncio.sleep(0)
+        await flush_active()
+        await flush_delete()
 
-    async with db.transaction() as s:
-        active_job_subq = select(scheduled_job_t.c.id).where(
-            scheduled_job_t.c.state.in_(("pending", "claimed"))
-        )
-        for table in CLEAN_TABLES:
-            if table.name == "sent":
-                result = cast(
-                    "CursorResult[Any]",
-                    await s.execute(
-                        delete(sent_t)
-                        .where(sent_t.c.created_at < cutoff)
-                        .where(sent_t.c.job_id.is_not(None))
-                        .where(~sent_t.c.job_id.in_(active_job_subq))
-                    ),
-                )
-                removed += result.rowcount or 0
-                continue
-            stmt = delete(table).where(table.c.created_at < cutoff)
-            if table.name in {"job_completion", "job_recovery"}:
-                stmt = stmt.where(
-                    ~and_(
-                        table.c.job_id.is_not(None),
-                        table.c.job_id.in_(active_job_subq),
+        async with db.transaction() as s:
+            active_job_subq = select(scheduled_job_t.c.id).where(
+                scheduled_job_t.c.state.in_(("pending", "claimed"))
+            )
+            for table in CLEAN_TABLES:
+                if table.name == "sent":
+                    result = cast(
+                        "CursorResult[Any]",
+                        await s.execute(
+                            delete(sent_t)
+                            .where(sent_t.c.created_at < cutoff)
+                            .where(sent_t.c.job_id.is_not(None))
+                            .where(~sent_t.c.job_id.in_(active_job_subq))
+                        ),
                     )
-                )
-            result = cast("CursorResult[Any]", await s.execute(stmt))
+                    removed += result.rowcount or 0
+                    continue
+                stmt = delete(table).where(table.c.created_at < cutoff)
+                if table.name in {"job_completion", "job_recovery"}:
+                    stmt = stmt.where(
+                        ~and_(
+                            table.c.job_id.is_not(None),
+                            table.c.job_id.in_(active_job_subq),
+                        )
+                    )
+                result = cast("CursorResult[Any]", await s.execute(stmt))
+                removed += result.rowcount or 0
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(scheduled_job_t)
+                    .where(scheduled_job_t.c.created_at < cutoff)
+                    .where(scheduled_job_t.c.state.in_(("done", "cancelled")))
+                ),
+            )
             removed += result.rowcount or 0
-        result = cast(
-            "CursorResult[Any]",
-            await s.execute(
-                delete(scheduled_job_t)
-                .where(scheduled_job_t.c.created_at < cutoff)
-                .where(scheduled_job_t.c.state.in_(("done", "cancelled")))
-            ),
-        )
-        removed += result.rowcount or 0
-        preserve_recovery = and_(
-            audit_t.c.kind.in_((JOURNAL_KIND, JOB_STARTED_KIND)),
-            audit_t.c.payload["job_id"].as_string().in_(active_job_subq),
-        )
-        result = cast(
-            "CursorResult[Any]",
-            await s.execute(
-                delete(audit_t).where(audit_t.c.ts < cutoff).where(~preserve_recovery)
-            ),
-        )
-        removed += result.rowcount or 0
-        result = cast(
-            "CursorResult[Any]",
-            await s.execute(delete(archive_t).where(dead)),
-        )
-        removed += result.rowcount or 0
-    for point in archive_ids:
-        await vectors.delete("checkpoint", point)
-    return removed
+            preserve_recovery = and_(
+                audit_t.c.kind.in_((JOURNAL_KIND, JOB_STARTED_KIND)),
+                audit_t.c.payload["job_id"].as_string().in_(active_job_subq),
+            )
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(audit_t)
+                    .where(audit_t.c.ts < cutoff)
+                    .where(~preserve_recovery)
+                ),
+            )
+            removed += result.rowcount or 0
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(delete(archive_t).where(dead)),
+            )
+            removed += result.rowcount or 0
+        for point in archive_ids:
+            await vectors.delete("checkpoint", point)
+        return removed
