@@ -175,8 +175,13 @@ class SqlJobOutcomes:
                 .mappings()
                 .first()
             )
-        if row is None:
-            return None
+            if row is None:
+                return None
+            stored_version = row.get("forget_version")
+            if stored_version is None:
+                # 0041 之前的历史完成事实没有版本；读取时捕获当前版本作为快照，
+                # 最终写事务仍按该快照复核遗忘。
+                stored_version = await read_forget_version_in(s, row["chat_id"])
         return JobCompletion(
             job_id=row["job_id"],
             chat_id=row["chat_id"],
@@ -186,7 +191,7 @@ class SqlJobOutcomes:
             senders=row.get("senders"),
             profiles=row.get("profiles"),
             pending_outcome=row.get("pending_outcome"),
-            forget_version=row.get("forget_version"),
+            forget_version=stored_version,
         )
 
     async def record(
@@ -404,8 +409,11 @@ class SqlJobOutcomes:
             )
             if row is None or row["started_at"] is None:
                 return None
-            if not await self._forget_version_current(
-                s, row["chat_id"], row["started_forget_version"]
+            stored_version = row["started_forget_version"]
+            if stored_version is None:
+                stored_version = await read_forget_version_in(s, row["chat_id"])
+            elif not await self._forget_version_current(
+                s, row["chat_id"], stored_version
             ):
                 return None
         return JobCompletion(
@@ -413,7 +421,7 @@ class SqlJobOutcomes:
             chat_id=row["chat_id"],
             outcome="uncertain",
             round_id=row["started_round_id"],
-            forget_version=row["started_forget_version"],
+            forget_version=stored_version,
         )
 
     async def journal_pending(
@@ -527,8 +535,11 @@ class SqlJobOutcomes:
             )
             if row is None or row["journal_at"] is None:
                 return None
-            if not await self._forget_version_current(
-                s, row["chat_id"], row["journal_forget_version"]
+            stored_version = row["journal_forget_version"]
+            if stored_version is None:
+                stored_version = await read_forget_version_in(s, row["chat_id"])
+            elif not await self._forget_version_current(
+                s, row["chat_id"], stored_version
             ):
                 return None
         return JobCompletion(
@@ -540,7 +551,7 @@ class SqlJobOutcomes:
             senders=row["journal_senders"],
             profiles=row["journal_profiles"],
             pending_outcome=row["journal_pending_outcome"],
-            forget_version=row["journal_forget_version"],
+            forget_version=stored_version,
         )
 
     @staticmethod

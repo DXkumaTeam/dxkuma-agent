@@ -6132,3 +6132,88 @@ async def test_cleanup_streams_many_active_chats_and_preserves_evidence(
         await db.dispose()
     assert keys == set(expected_keep)
     assert sorted(uncertain_jobs) == sorted(expected_uncertain)
+
+
+async def test_recover_legacy_null_forget_version_completion_skips_after_forget(
+    tmp_path,
+) -> None:
+    import json
+    from datetime import UTC
+
+    from sqlalchemy import text
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    path = tmp_path / "legacy-completion.db"
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "legacy-null-version"
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="legacy", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": "food",
+        "value": "apple",
+        "chat_id": chat_id,
+        "round_id": "old-round",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    async with db.session() as s:
+        # 模拟父版本表结构：升级前没有 forget_version 列，旧完成事实为 NULL。
+        await s.execute(text("ALTER TABLE job_completion DROP COLUMN forget_version"))
+        await s.execute(
+            text(
+                "INSERT INTO job_completion "
+                "(job_id, chat_id, outcome, round_id, payload, senders, profiles, "
+                "pending_outcome) VALUES "
+                "(:job_id, :chat_id, 'pending', 'old-round', :payload, :senders, "
+                ":profiles, 'silent')"
+            ),
+            {
+                "job_id": job_id,
+                "chat_id": chat_id,
+                "payload": json.dumps(payload_to_json(payload), ensure_ascii=False),
+                "senders": json.dumps([["u1", "u"]], ensure_ascii=False),
+                "profiles": json.dumps([profile], ensure_ascii=False),
+            },
+        )
+    await db.dispose()
+
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    await db.create_all()
+    outcomes = SqlJobOutcomes(db)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        async with db.session() as s:
+            stored = (
+                await s.execute(
+                    text("SELECT forget_version FROM job_completion WHERE job_id = :j"),
+                    {"j": job_id},
+                )
+            ).scalar_one()
+        completion = await svc._load_completion(job_id)
+        assert stored is None
+        assert completion is not None and completion.forget_version == 0
+        await forget_chat(db, FakeVectors(), chat_id)
+        recovered = await svc._recover_job_memory(completion)
+        async with db.session() as s:
+            events = len((await s.execute(select(event_t))).all())
+            facts = len((await s.execute(select(fact_t))).all())
+        completion_after = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert recovered is None
+    assert events == 0
+    assert facts == 0
+    assert completion_after is None

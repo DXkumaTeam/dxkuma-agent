@@ -737,3 +737,123 @@ async def test_postgres_concurrent_callback_registration_respects_limit() -> Non
             await s.execute(delete(cf_t).where(cf_t.c.chat_id.in_(chats)))
         await db_a.dispose()
         await db_b.dispose()
+
+
+async def test_postgres_legacy_null_forget_version_recovery_skips_after_forget() -> (
+    None
+):
+    from sqlalchemy import delete, func, select, text, update
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.memory.sent_log import InMemorySentLog
+    from dxkuma_agent.ops.audit import MemoryAudit
+    from dxkuma_agent.runner.service import RoundService
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import fact as fact_t
+    from dxkuma_agent.storage.tables import job_completion as jc_t
+
+    class DummyExecutor:
+        async def execute(self, *args, **kwargs) -> None:
+            return None
+
+    class Vectors:
+        async def delete(self, *args, **kwargs) -> None:
+            return None
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    chat_id = f"pg-legacy-forget-{uuid.uuid4().hex[:8]}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(UTC)
+    payload = CommitPayload(
+        events=[EventEntry(participants=["u1"], description="legacy", occurred_at=now)]
+    )
+    profile = {
+        "user_id": "u1",
+        "key": "food",
+        "value": "apple",
+        "chat_id": chat_id,
+        "round_id": "old-round",
+        "sensitivity": "normal",
+        "category": None,
+    }
+    outcomes = SqlJobOutcomes(db)
+    svc = None
+    try:
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            round_id="old-round",
+            payload=payload_to_json(payload),
+            senders=[["u1", "u"]],
+            profiles=[profile],
+            pending_outcome="silent",
+            forget_version=0,
+        )
+        async with db.session() as s:
+            await s.execute(
+                update(jc_t).where(jc_t.c.job_id == job_id).values(forget_version=None)
+            )
+        svc = RoundService(
+            DummyExecutor(),
+            InMemorySentLog(),
+            MemoryAudit(),
+            max_sends=4,
+            wall_seconds=1,
+            concurrency=1,
+            queue_limit=1,
+            debounce_seconds=0,
+            db=db,
+        )
+        completion = await svc._load_completion(job_id)
+        assert completion is not None
+        assert completion.forget_version == 0
+        await forget_chat(db, Vectors(), chat_id)
+        recovered = await svc._recover_job_memory(completion)
+        async with db.session() as s:
+            events = (
+                await s.execute(
+                    select(func.count())
+                    .select_from(event_t)
+                    .where(event_t.c.chat_id == chat_id)
+                )
+            ).scalar_one()
+            facts = (
+                await s.execute(
+                    select(func.count())
+                    .select_from(fact_t)
+                    .where(fact_t.c.user_id == "u1")
+                    .where(fact_t.c.key == "food")
+                )
+            ).scalar_one()
+            completion_count = (
+                await s.execute(
+                    select(func.count())
+                    .select_from(jc_t)
+                    .where(jc_t.c.job_id == job_id)
+                )
+            ).scalar_one()
+        assert recovered is None
+        assert events == 0
+        assert facts == 0
+        assert completion_count == 0
+    finally:
+        if svc is not None:
+            await svc.close()
+        async with db.session() as s:
+            await s.execute(delete(event_t).where(event_t.c.chat_id == chat_id))
+            await s.execute(
+                delete(fact_t)
+                .where(fact_t.c.user_id == "u1")
+                .where(fact_t.c.key == "food")
+            )
+            await s.execute(delete(jc_t).where(jc_t.c.chat_id == chat_id))
+            await s.execute(
+                text("DELETE FROM chat_forget WHERE chat_id = :chat_id"),
+                {"chat_id": chat_id},
+            )
+        await db.dispose()
