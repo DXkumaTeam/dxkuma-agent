@@ -1192,7 +1192,7 @@ async def test_blocked_heartbeat_read_does_not_reclaim_local_runner(
     import dxkuma_agent.runner.delegator as delegator_mod
     from dxkuma_agent.storage import delegate as delegate_mod
 
-    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.45)
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 1.2)
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
     db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
@@ -1240,8 +1240,27 @@ async def test_blocked_heartbeat_read_does_not_reclaim_local_runner(
         task_a = await first.start("c", "a")
         assert task_a is not None
         await started_a.wait()
+        initial = await store_b.by_id(task_a)
+        assert initial is not None and initial["lease_until"] is not None
+        initial_until = initial["lease_until"]
+        if initial_until.tzinfo is None:
+            initial_until = initial_until.replace(tzinfo=UTC)
         block_reads[0] = True
-        await asyncio.sleep(0.55)
+        renewed_until: datetime | None = None
+        for _ in range(500):
+            current = await store_b.by_id(task_a)
+            assert current is not None and current["lease_until"] is not None
+            candidate = current["lease_until"]
+            if candidate.tzinfo is None:
+                candidate = candidate.replace(tzinfo=UTC)
+            if candidate > initial_until:
+                renewed_until = candidate
+                break
+            await asyncio.sleep(0.01)
+        assert renewed_until is not None
+        remaining = (initial_until - datetime.now(UTC)).total_seconds()
+        if remaining > 0:
+            await asyncio.sleep(remaining + 0.02)
         assert await second.start("c", "b") is None
         assert active == 1
         release_a.set()

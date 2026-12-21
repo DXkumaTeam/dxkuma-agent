@@ -623,8 +623,9 @@ class Delegator:
                 return
             row: dict | None = None
             row_known = False
+            read_timeout = max(0.01, min(call_timeout, next_renew - loop.time()))
             try:
-                async with asyncio.timeout(call_timeout):
+                async with asyncio.timeout(read_timeout):
                     row = await self._db.by_id(task_id)
                 row_known = True
             except Exception:
