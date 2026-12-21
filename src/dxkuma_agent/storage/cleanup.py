@@ -5,10 +5,14 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, delete, exists, or_, select, update
+from sqlalchemy import CursorResult, and_, delete, exists, or_, select
 
 from dxkuma_agent.memory.sent_log import is_ordinary_legacy_key
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import (
+    bump_forget_version,
+    read_forget_version,
+)
 from dxkuma_agent.storage.job_outcomes import JOB_STARTED_KIND, JOURNAL_KIND
 from dxkuma_agent.storage.tables import (
     action as action_t,
@@ -24,9 +28,6 @@ from dxkuma_agent.storage.tables import (
 )
 from dxkuma_agent.storage.tables import (
     callback as callback_t,
-)
-from dxkuma_agent.storage.tables import (
-    chat_forget as chat_forget_t,
 )
 from dxkuma_agent.storage.tables import (
     cost as cost_t,
@@ -101,38 +102,12 @@ FORGET_STATE_TABLES = (offset_t, learning_t, hold_t)
 
 
 async def forget_version(db: Database, chat_id: str) -> int:
-    async with db.session() as s:
-        version = (
-            await s.execute(
-                select(chat_forget_t.c.version).where(
-                    chat_forget_t.c.chat_id == chat_id
-                )
-            )
-        ).scalar_one_or_none()
-    return int(version or 0)
+    return await read_forget_version(db, chat_id)
 
 
 async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
     async with db.session() as s:
-        version = (
-            await s.execute(
-                select(chat_forget_t.c.version)
-                .where(chat_forget_t.c.chat_id == chat_id)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if version is None:
-            await s.execute(
-                chat_forget_t.insert().values(
-                    chat_id=chat_id, version=1, updated_at=datetime.now(UTC)
-                )
-            )
-        else:
-            await s.execute(
-                update(chat_forget_t)
-                .where(chat_forget_t.c.chat_id == chat_id)
-                .values(version=int(version) + 1, updated_at=datetime.now(UTC))
-            )
+        await bump_forget_version(db, s, chat_id)
         ids = [
             r[0]
             for r in (
