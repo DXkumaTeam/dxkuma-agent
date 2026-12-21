@@ -6023,3 +6023,112 @@ async def test_recover_job_memory_rechecks_forget_version_before_writing() -> No
     assert events == 0
     assert facts == 0
     assert completion_after is None
+
+
+async def test_cleanup_streams_many_active_chats_and_preserves_evidence(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.storage.cleanup as cleanup_mod
+    from dxkuma_agent.memory.sent_log import idempotency_key
+    from dxkuma_agent.storage.cleanup import cleanup
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 32)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    now = datetime.now(UTC)
+    old = now - timedelta(days=40)
+    job_rows = []
+    job_ids: list[str] = []
+    sent_rows = []
+    expected_keep: list[str] = []
+    expected_uncertain: list[str] = []
+    for i in range(30):
+        chat_id = f"stream-chat-{i}"
+        job_id = f"stream-job-{i}"
+        job_ids.append(job_id)
+        job_rows.append(
+            {
+                "id": job_id,
+                "kind": "linger",
+                "chat_id": chat_id,
+                "fire_at": now + timedelta(hours=1),
+                "payload": {},
+                "state": "pending",
+                "attempts": 0,
+            }
+        )
+        evidence = idempotency_key(chat_id, job_id, 0)
+        expected_keep.append(evidence)
+        sent_rows.append(
+            {
+                "key": evidence,
+                "round_id": f"round-{i}",
+                "chat_id": chat_id,
+                "job_id": None,
+                "message_id": f"out-{i}",
+                "delivered": True,
+                "content": "证据",
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+        if i % 2 == 0:
+            over = idempotency_key(chat_id, job_id, 33)
+            sent_rows.append(
+                {
+                    "key": over,
+                    "round_id": f"over-{i}",
+                    "chat_id": chat_id,
+                    "job_id": None,
+                    "message_id": None,
+                    "delivered": False,
+                    "content": "超界未确认",
+                    "expects_reply": False,
+                    "recalled": False,
+                    "edit_count": 0,
+                    "created_at": old,
+                }
+            )
+            expected_uncertain.append(job_id)
+    # 大量非活跃 chat 的旧发送与无关旧行交错，验证按 chat 流式清理。
+    for i in range(600):
+        sent_rows.append(
+            {
+                "key": idempotency_key(f"idle-chat-{i}", f"round-{i}", 0),
+                "round_id": f"round-{i}",
+                "chat_id": f"idle-chat-{i}",
+                "job_id": None,
+                "message_id": f"idle-out-{i}",
+                "delivered": True,
+                "content": "旧行",
+                "expects_reply": False,
+                "recalled": False,
+                "edit_count": 0,
+                "created_at": old,
+            }
+        )
+    async with db.session() as s:
+        await s.execute(job_t.insert(), job_rows)
+        await s.execute(sent_t.insert(), sent_rows)
+    try:
+        await cleanup(db, FakeVectors(), days=30)
+        async with db.session() as s:
+            keys = {row[0] for row in (await s.execute(select(sent_t.c.key))).all()}
+        from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+        uncertain_jobs = []
+        outcomes = SqlJobOutcomes(db)
+        for job_id in job_ids:
+            completion = await outcomes.get(job_id)
+            if completion is not None and completion.outcome == "uncertain":
+                uncertain_jobs.append(job_id)
+    finally:
+        await db.dispose()
+    assert keys == set(expected_keep)
+    assert sorted(uncertain_jobs) == sorted(expected_uncertain)
