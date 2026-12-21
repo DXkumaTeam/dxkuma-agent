@@ -29,6 +29,8 @@ Runner = Callable[[str, str], Awaitable[str]]
 
 DELEGATE_POLL_SECONDS = 0.05
 DELEGATE_CANCEL_WAIT_SECONDS = 5.0
+SDK_INTERRUPT_TIMEOUT = 2.0
+SDK_RESULT_DRAIN_TIMEOUT = 2.0
 
 # 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
 # 工作目录与 Callback 元数据据此区分不同代次。
@@ -72,6 +74,48 @@ def _attach_usage(exc: BaseException, usage: Usage) -> None:
     target.cache_creation = usage.cache_creation
 
 
+async def _cancel_sdk_call(
+    client: Any,
+    reader: asyncio.Task[Any] | None,
+    exc: asyncio.CancelledError,
+) -> None:
+    target = cast("Any", exc)
+    interrupt_ok = True
+    interrupt_error: str | None = None
+    try:
+        async with asyncio.timeout(SDK_INTERRUPT_TIMEOUT):
+            await client.interrupt()
+    except BaseException as err:
+        interrupt_ok = False
+        interrupt_error = f"{type(err).__name__}: {err}"[:300]
+    result_drained = reader is None
+    result_error: str | None = None
+    if reader is not None:
+        if reader.done():
+            result_drained = not reader.cancelled() and reader.exception() is None
+            if reader.exception() is not None:
+                error = reader.exception()
+                result_error = f"{type(error).__name__}: {error}"[:300]
+        else:
+            try:
+                async with asyncio.timeout(SDK_RESULT_DRAIN_TIMEOUT):
+                    await asyncio.shield(reader)
+                result_drained = True
+            except TimeoutError:
+                result_error = "TimeoutError: interrupt result drain timed out"
+                reader.cancel()
+                with suppress(BaseException):
+                    await reader
+            except BaseException as err:
+                result_error = f"{type(err).__name__}: {err}"[:300]
+                if reader.done() and not reader.cancelled():
+                    result_drained = reader.exception() is None
+    target.interrupt_ok = interrupt_ok
+    target.interrupt_error = interrupt_error
+    target.result_drained = result_drained
+    target.result_error = result_error
+
+
 def sdk_runner(
     *,
     cc_bin: str,
@@ -106,17 +150,24 @@ def sdk_runner(
         )
         usage = Usage()
         async with ClaudeSDKClient(options=options) as client:
+            reader: asyncio.Task[Any] | None = None
             try:
                 await client.query(prompt)
-                return await collect_text(client.receive_response(), usage=usage)
+                reader = asyncio.create_task(
+                    collect_text(client.receive_response(), usage=usage)
+                )
+                # 外层取消不直接取消后台读取器：先显式 interrupt，再等待它
+                # 消费 interrupt 收束的最终 result，补齐其中携带的用量。
+                return await asyncio.shield(reader)
             except asyncio.CancelledError as exc:
-                # 取消时显式通知 CLI 中断在途模型调用，不只丢弃接收结果。
-                with suppress(Exception):
-                    async with asyncio.timeout(2.0):
-                        await client.interrupt()
+                await _cancel_sdk_call(client, reader, exc)
                 _attach_usage(exc, usage)
                 raise
             except Exception as exc:
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                    with suppress(BaseException):
+                        await reader
                 _attach_usage(exc, usage)
                 raise
         raise AssertionError("unreachable")

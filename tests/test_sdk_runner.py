@@ -132,3 +132,143 @@ async def test_sdk_runner_attaches_received_usage_to_cancel(
     assert getattr(caught.value, "tokens", 0) == 8
     assert getattr(caught.value, "cache_read", 0) == 1
     assert getattr(caught.value, "cache_creation", 0) == 0
+
+
+async def test_sdk_runner_cancel_drains_result_usage_after_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self, usage: dict[str, int]) -> None:
+            self.usage = usage
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.started = asyncio.Event()
+            self.after_message = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.interrupt_called = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            self.interrupt_called = True
+            self.interrupted.set()
+
+        def receive_response(self):
+            async def stream():
+                self.started.set()
+                yield FakeMessage({})
+                self.after_message.set()
+                await self.interrupted.wait()
+                yield FakeMessage(
+                    {
+                        "input_tokens": 5,
+                        "output_tokens": 7,
+                        "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 1,
+                    }
+                )
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.after_message.wait(), timeout=5)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    exc = caught.value
+    assert client.interrupt_called is True
+    assert getattr(exc, "tokens", 0) == 15
+    assert getattr(exc, "cache_read", 0) == 2
+    assert getattr(exc, "cache_creation", 0) == 1
+    assert getattr(exc, "interrupt_ok", None) is True
+    assert getattr(exc, "interrupt_error", None) is None
+    assert getattr(exc, "result_drained", None) is True
+    assert getattr(exc, "result_error", None) is None
+
+
+@pytest.mark.parametrize("mode", ["error", "timeout"])
+async def test_sdk_runner_cancel_reports_interrupt_failure(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {"input_tokens": 6}
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.after_message = asyncio.Event()
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            if mode == "error":
+                raise RuntimeError("interrupt down")
+            await asyncio.Event().wait()
+
+        def receive_response(self):
+            async def stream():
+                yield FakeMessage()
+                self.after_message.set()
+                await asyncio.Event().wait()
+                if False:
+                    yield None
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.05)
+    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.05)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.after_message.wait(), timeout=5)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    exc = caught.value
+    assert getattr(exc, "tokens", 0) == 6
+    assert getattr(exc, "interrupt_ok", None) is False
+    assert getattr(exc, "interrupt_error", None) is not None
+    assert getattr(exc, "result_drained", None) is False
+    assert getattr(exc, "result_error", None) is not None
+    if mode == "error":
+        assert "RuntimeError: interrupt down" in exc.interrupt_error
+    else:
+        assert "Timeout" in exc.interrupt_error
+    assert "Timeout" in exc.result_error
