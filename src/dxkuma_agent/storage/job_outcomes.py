@@ -63,6 +63,55 @@ class RecoveryState:
     round_id: str | None = None
 
 
+@dataclass(slots=True, frozen=True)
+class RecoverySelection:
+    """最新有效恢复来源，供服务重建或最终恢复身份校验共用。"""
+
+    source: str | None
+    completion: JobCompletion | None
+    has_completion: bool
+
+
+_RECOVERY_SOURCE_PRIORITY = {"completion": 2, "journal": 1, "started": 0}
+
+
+def _source_timestamp(value: Any) -> float:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return float("-inf")
+    if not isinstance(value, datetime):
+        return float("-inf")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).timestamp()
+
+
+def _source_version(stored: Any, current: int) -> int | None:
+    if stored is None:
+        return current
+    try:
+        parsed = int(stored)
+    except TypeError, ValueError:
+        return None
+    return parsed if parsed == current else None
+
+
+def _latest_recovery_source(
+    candidates: list[tuple[str, Any]],
+) -> str | None:
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda item: (
+            _source_timestamp(item[1]),
+            _RECOVERY_SOURCE_PRIORITY[item[0]],
+        ),
+    )[0]
+
+
 class SqlJobOutcomes:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -295,7 +344,15 @@ class SqlJobOutcomes:
             )
             values = self._completion_values(rec)
             if existing is None:
-                await s.execute(jc_t.insert().values(job_id=rec.job_id, **values))
+                now = datetime.now(UTC)
+                await s.execute(
+                    jc_t.insert().values(
+                        job_id=rec.job_id,
+                        created_at=now,
+                        updated_at=now,
+                        **values,
+                    )
+                )
                 return True
             old_outcome = existing["outcome"]
             if old_outcome not in RECOVERABLE_OUTCOMES:
@@ -579,12 +636,112 @@ class SqlJobOutcomes:
             forget_version=stored_version,
         )
 
+    async def current_recovery(self, job_id: str) -> RecoverySelection:
+        """返回有效恢复来源及其完整对象；时间较新的来源覆盖旧来源。"""
+        current_version = func.coalesce(cf_t.c.version, 0)
+        async with self._db.session() as s:
+            completion_row = (
+                (
+                    await s.execute(
+                        select(
+                            jc_t,
+                            current_version.label("current_forget_version"),
+                        )
+                        .select_from(
+                            jc_t.outerjoin(cf_t, jc_t.c.chat_id == cf_t.c.chat_id)
+                        )
+                        .where(jc_t.c.job_id == job_id)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            recovery_row = (
+                (
+                    await s.execute(
+                        select(
+                            jr_t,
+                            current_version.label("current_forget_version"),
+                        )
+                        .select_from(
+                            jr_t.outerjoin(cf_t, jr_t.c.chat_id == cf_t.c.chat_id)
+                        )
+                        .where(jr_t.c.job_id == job_id)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        candidates: list[tuple[str, Any]] = []
+        completions: dict[str, JobCompletion] = {}
+        if completion_row is not None:
+            current = int(completion_row["current_forget_version"])
+            version = _source_version(completion_row.get("forget_version"), current)
+            if version is not None:
+                candidates.append(("completion", completion_row.get("updated_at")))
+                completions["completion"] = JobCompletion(
+                    job_id=completion_row["job_id"],
+                    chat_id=completion_row["chat_id"],
+                    outcome=completion_row["outcome"],
+                    round_id=completion_row.get("round_id"),
+                    payload=completion_row.get("payload"),
+                    senders=completion_row.get("senders"),
+                    profiles=completion_row.get("profiles"),
+                    pending_outcome=completion_row.get("pending_outcome"),
+                    forget_version=version,
+                )
+        if recovery_row is not None:
+            current = int(recovery_row["current_forget_version"])
+            if recovery_row.get("journal_at") is not None:
+                version = _source_version(
+                    recovery_row.get("journal_forget_version"), current
+                )
+                if version is not None:
+                    candidates.append(("journal", recovery_row.get("journal_at")))
+                    completions["journal"] = JobCompletion(
+                        job_id=job_id,
+                        chat_id=recovery_row["chat_id"],
+                        outcome="pending",
+                        round_id=recovery_row.get("journal_round_id"),
+                        payload=recovery_row.get("journal_payload"),
+                        senders=recovery_row.get("journal_senders"),
+                        profiles=recovery_row.get("journal_profiles"),
+                        pending_outcome=recovery_row.get("journal_pending_outcome"),
+                        forget_version=version,
+                    )
+            if recovery_row.get("started_at") is not None:
+                version = _source_version(
+                    recovery_row.get("started_forget_version"), current
+                )
+                if version is not None:
+                    candidates.append(("started", recovery_row.get("started_at")))
+                    completions["started"] = JobCompletion(
+                        job_id=job_id,
+                        chat_id=recovery_row["chat_id"],
+                        outcome="uncertain",
+                        round_id=recovery_row.get("started_round_id"),
+                        forget_version=version,
+                    )
+        source = _latest_recovery_source(candidates)
+        return RecoverySelection(
+            source=source,
+            completion=completions.get(source) if source is not None else None,
+            has_completion="completion" in completions,
+        )
+
     async def recovery_state(self, job_id: str, session: AsyncSession) -> RecoveryState:
         """锁定并读取当前有效恢复身份及 uncertain 标记。"""
         completion = (
             (
                 await session.execute(
-                    select(jc_t.c.outcome, jc_t.c.pending_outcome, jc_t.c.round_id)
+                    select(
+                        jc_t.c.chat_id,
+                        jc_t.c.outcome,
+                        jc_t.c.pending_outcome,
+                        jc_t.c.round_id,
+                        jc_t.c.forget_version,
+                        jc_t.c.updated_at,
+                    )
                     .where(jc_t.c.job_id == job_id)
                     .with_for_update()
                 )
@@ -596,9 +753,14 @@ class SqlJobOutcomes:
             (
                 await session.execute(
                     select(
+                        jr_t.c.chat_id,
                         jr_t.c.journal_pending_outcome,
                         jr_t.c.journal_round_id,
+                        jr_t.c.journal_forget_version,
                         jr_t.c.journal_at,
+                        jr_t.c.started_round_id,
+                        jr_t.c.started_forget_version,
+                        jr_t.c.started_at,
                     )
                     .where(jr_t.c.job_id == job_id)
                     .with_for_update()
@@ -607,24 +769,63 @@ class SqlJobOutcomes:
             .mappings()
             .first()
         )
+        chat_id = (
+            completion["chat_id"]
+            if completion is not None
+            else (journal["chat_id"] if journal is not None else None)
+        )
+        current = 0
+        if chat_id is not None:
+            stored_current = (
+                await session.execute(
+                    select(cf_t.c.version).where(cf_t.c.chat_id == chat_id)
+                )
+            ).scalar_one_or_none()
+            current = int(stored_current or 0)
+        candidates: list[tuple[str, Any]] = []
+        if completion is not None:
+            version = _source_version(completion.get("forget_version"), current)
+            if version is not None:
+                candidates.append(("completion", completion.get("updated_at")))
+        if journal is not None:
+            if journal.get("journal_at") is not None:
+                version = _source_version(
+                    journal.get("journal_forget_version"), current
+                )
+                if version is not None:
+                    candidates.append(("journal", journal.get("journal_at")))
+            if journal.get("started_at") is not None:
+                version = _source_version(
+                    journal.get("started_forget_version"), current
+                )
+                if version is not None:
+                    candidates.append(("started", journal.get("started_at")))
+        source = _latest_recovery_source(candidates)
         journal_uncertain = bool(
             journal is not None and journal["journal_pending_outcome"] == "uncertain"
         )
-        if completion is not None:
-            return RecoveryState(
-                uncertain=completion["outcome"] == "uncertain"
-                or completion["pending_outcome"] == "uncertain"
-                or journal_uncertain,
-                present=True,
-                round_id=completion["round_id"],
+        uncertain = (
+            bool(
+                completion is not None
+                and (
+                    completion["outcome"] == "uncertain"
+                    or completion["pending_outcome"] == "uncertain"
+                )
             )
-        if journal is not None and journal["journal_at"] is not None:
-            return RecoveryState(
-                uncertain=journal_uncertain,
-                present=True,
-                round_id=journal["journal_round_id"],
-            )
-        return RecoveryState(uncertain=journal_uncertain, present=False)
+            or journal_uncertain
+        )
+        if source is None:
+            return RecoveryState(uncertain=uncertain, present=False)
+        if source == "completion":
+            assert completion is not None
+            round_id = completion["round_id"]
+        else:
+            assert journal is not None
+            if source == "journal":
+                round_id = journal["journal_round_id"]
+            else:
+                round_id = journal["started_round_id"]
+        return RecoveryState(uncertain=uncertain, present=True, round_id=round_id)
 
     async def uncertain_marked(self, job_id: str, session: AsyncSession) -> bool:
         """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
@@ -669,7 +870,15 @@ class SqlJobOutcomes:
         )
         values = self._completion_values(recovery)
         if existing is None:
-            await s.execute(jc_t.insert().values(job_id=recovery.job_id, **values))
+            now = datetime.now(UTC)
+            await s.execute(
+                jc_t.insert().values(
+                    job_id=recovery.job_id,
+                    created_at=now,
+                    updated_at=now,
+                    **values,
+                )
+            )
             return True
         old_outcome = existing["outcome"]
         old_round = existing["round_id"]

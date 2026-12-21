@@ -247,6 +247,8 @@ async def _mark_job_uncertain(
         "job_id": job_id,
         "chat_id": chat_id,
         "outcome": "uncertain",
+        "created_at": now,
+        "updated_at": now,
     }
     if recovery is not None and recovery.get("started_at") is not None:
         values["round_id"] = recovery.get("started_round_id")

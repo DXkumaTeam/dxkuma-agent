@@ -6192,6 +6192,189 @@ async def test_old_journal_recovery_does_not_overwrite_newer_pending_completion(
         await db.dispose()
 
 
+async def test_old_completion_recovery_does_not_overwrite_newer_journal() -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-old-completion-vs-new-journal"
+    now = datetime.now(UTC)
+    old_payload = payload_to_json(
+        CommitPayload(
+            events=[
+                EventEntry(participants=["u1"], description="旧事件", occurred_at=now)
+            ]
+        )
+    )
+    new_payload = payload_to_json(
+        CommitPayload(
+            events=[
+                EventEntry(participants=["u1"], description="新事件", occurred_at=now)
+            ]
+        )
+    )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="pending",
+        round_id="round-old",
+        payload=old_payload,
+        senders=[["u1", "u"]],
+        profiles=[],
+        pending_outcome="silent",
+        forget_version=0,
+    )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        old_completion = await svc._load_completion(job_id)
+        assert old_completion is not None
+        assert old_completion.round_id == "round-old"
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-new",
+            pending_outcome="silent",
+            payload=new_payload,
+            senders=[["u1", "u"]],
+            profiles=[],
+            forget_version=0,
+        )
+        recovered = await svc._recover_job_memory(old_completion)
+        async with db.session() as s:
+            events = (
+                await s.execute(select(event_t).where(event_t.c.chat_id == chat_id))
+            ).all()
+        stored = await outcomes.get(job_id)
+        assert recovered is None
+        assert events == []
+        assert stored is not None
+        assert stored.round_id == "round-old"
+        assert stored.outcome == "pending"
+        assert stored.payload == old_payload
+
+        new_completion = await svc._load_completion(job_id)
+        assert new_completion is not None
+        assert new_completion.round_id == "round-new"
+        assert new_completion.outcome == "pending"
+        assert new_completion.pending_outcome == "silent"
+        assert new_completion.payload == new_payload
+        final = await svc._recover_job_memory(new_completion)
+        async with db.session() as s:
+            descriptions = [
+                row.description
+                for row in (
+                    await s.execute(select(event_t).where(event_t.c.chat_id == chat_id))
+                ).all()
+            ]
+        final_stored = await outcomes.get(job_id)
+        assert final == "silent"
+        assert descriptions == ["新事件"]
+        assert final_stored is not None
+        assert final_stored.round_id == "round-new"
+        assert final_stored.outcome == "silent"
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_newer_started_identity_overrides_unidentified_recovery_sources() -> None:
+    from datetime import UTC, timedelta
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import job_completion as jc_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-unidentified-vs-newer-started"
+    now = datetime.now(UTC)
+    payload = payload_to_json(
+        CommitPayload(
+            events=[
+                EventEntry(participants=["u1"], description="旧事件", occurred_at=now)
+            ]
+        )
+    )
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="pending",
+        round_id=None,
+        payload=payload,
+        senders=[["u1", "u"]],
+        profiles=[],
+        pending_outcome="silent",
+        forget_version=0,
+    )
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=chat_id,
+        round_id="placeholder",
+        pending_outcome="silent",
+        payload=payload,
+        senders=[["u1", "u"]],
+        profiles=[],
+        forget_version=0,
+    )
+    async with db.session() as s:
+        await s.execute(
+            jc_t.update()
+            .where(jc_t.c.job_id == job_id)
+            .values(updated_at=now - timedelta(seconds=2))
+        )
+        await s.execute(
+            jr_t.update()
+            .where(jr_t.c.job_id == job_id)
+            .values(
+                journal_round_id=None,
+                journal_at=now - timedelta(seconds=3),
+            )
+        )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        old_completion = await svc._load_completion(job_id)
+        assert old_completion is not None
+        assert old_completion.round_id is None
+        assert old_completion.outcome == "pending"
+        assert old_completion.payload == payload
+        assert await outcomes.mark_started(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-newer",
+            owner_token="tok",
+            forget_version=0,
+        )
+        recovered = await svc._recover_job_memory(old_completion)
+        async with db.session() as s:
+            events = (
+                await s.execute(select(event_t).where(event_t.c.chat_id == chat_id))
+            ).all()
+        loaded = await svc._load_completion(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert recovered is None
+    assert events == []
+    assert loaded is not None
+    assert loaded.round_id == "round-newer"
+    assert loaded.outcome == "uncertain"
+    assert loaded.forget_version == 0
+
+
 async def test_cleanup_streams_many_active_chats_and_preserves_evidence(
     monkeypatch,
 ) -> None:

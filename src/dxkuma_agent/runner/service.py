@@ -603,15 +603,20 @@ class RoundService:
         if self._job_outcomes is None:
             return None
         self._prune_pending()
-        completion = await self._job_outcomes.get(job_id)
-        if completion is None:
-            callback_state = (
-                await self._callbacks.state(job_id)
-                if self._callbacks is not None
-                else None
-            )
-            if callback_state not in _TERMINAL_CALLBACK_STATES:
-                completion = await self._job_outcomes.journaled_pending(job_id)
+        selection = await self._job_outcomes.current_recovery(job_id)
+        completion = selection.completion
+        if selection.source == "started":
+            # 开始标记仍排在待恢复缓存之后处理，保持既有回调缓存优先级。
+            completion = None
+        if (
+            completion is not None
+            and selection.source == "journal"
+            and not selection.has_completion
+            and self._callbacks is not None
+        ):
+            callback_state = await self._callbacks.state(job_id)
+            if callback_state in _TERMINAL_CALLBACK_STATES:
+                completion = None
         if completion is not None:
             self._pop_pending(job_id)
             return completion
