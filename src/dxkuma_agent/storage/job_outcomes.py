@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -34,6 +34,22 @@ class JobCompletion:
     senders: list[list[str]] | None = None
     profiles: list[dict[str, Any]] | None = None
     pending_outcome: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class JobRecovery:
+    """恢复身份、负载与遗忘版本快照，供各恢复写入入口共用。"""
+
+    job_id: str
+    chat_id: str
+    round_id: str | None = None
+    outcome: str = "pending"
+    pending_outcome: str | None = None
+    payload: dict[str, Any] | None = None
+    senders: list[list[str]] | None = None
+    profiles: list[dict[str, Any]] | None = None
+    owner_token: str | None = None
+    forget_version: int | None = None
 
 
 class SqlJobOutcomes:
@@ -75,6 +91,79 @@ class SqlJobOutcomes:
             return sqlite_insert(jr_t)
         return pg_insert(jr_t)
 
+    @staticmethod
+    def _completion_values(recovery: JobRecovery) -> dict[str, Any]:
+        return {
+            "chat_id": recovery.chat_id,
+            "outcome": recovery.outcome,
+            "round_id": recovery.round_id,
+            "payload": recovery.payload,
+            "senders": recovery.senders,
+            "profiles": recovery.profiles,
+            "pending_outcome": recovery.pending_outcome,
+        }
+
+    async def _forget_version_current(
+        self, s: AsyncSession, chat_id: str, stored_version: int | None
+    ) -> bool:
+        if stored_version is None:
+            return True
+        return await read_forget_version_in(s, chat_id) == stored_version
+
+    @staticmethod
+    def _coerce(
+        recovery: JobRecovery | str | None,
+        *,
+        job_id: str | None = None,
+        chat_id: str | None = None,
+        round_id: str | None = None,
+        outcome: str | None = None,
+        pending_outcome: str | None = None,
+        payload: dict[str, Any] | None = None,
+        senders: list[list[str]] | None = None,
+        profiles: list[dict[str, Any]] | None = None,
+        owner_token: str | None = None,
+        forget_version: int | None = None,
+    ) -> JobRecovery:
+        if isinstance(recovery, JobRecovery):
+            updates: dict[str, Any] = {}
+            if job_id is not None:
+                updates["job_id"] = job_id
+            if chat_id is not None:
+                updates["chat_id"] = chat_id
+            if round_id is not None:
+                updates["round_id"] = round_id
+            if outcome is not None:
+                updates["outcome"] = outcome
+            if pending_outcome is not None:
+                updates["pending_outcome"] = pending_outcome
+            if payload is not None:
+                updates["payload"] = payload
+            if senders is not None:
+                updates["senders"] = senders
+            if profiles is not None:
+                updates["profiles"] = profiles
+            if owner_token is not None:
+                updates["owner_token"] = owner_token
+            if forget_version is not None:
+                updates["forget_version"] = forget_version
+            return replace(recovery, **updates) if updates else recovery
+        resolved_job = recovery if isinstance(recovery, str) else job_id
+        if resolved_job is None or chat_id is None:
+            raise TypeError("job recovery requires job_id and chat_id")
+        return JobRecovery(
+            job_id=resolved_job,
+            chat_id=chat_id,
+            round_id=round_id,
+            outcome=outcome or "pending",
+            pending_outcome=pending_outcome,
+            payload=payload,
+            senders=senders,
+            profiles=profiles,
+            owner_token=owner_token,
+            forget_version=forget_version,
+        )
+
     async def get(self, job_id: str) -> JobCompletion | None:
         async with self._db.session() as s:
             row = (
@@ -97,10 +186,11 @@ class SqlJobOutcomes:
 
     async def record(
         self,
-        job_id: str,
+        recovery: JobRecovery | str | None = None,
         *,
-        chat_id: str,
-        outcome: str,
+        job_id: str | None = None,
+        chat_id: str | None = None,
+        outcome: str | None = None,
         round_id: str | None = None,
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
@@ -117,50 +207,53 @@ class SqlJobOutcomes:
         持有者已经落库的结果。传入 guard 时，在同一事务内先确认持有权；
         传入 forget_version 时在同一事务内锁定并核对会话遗忘版本。
         """
+        rec = self._coerce(
+            recovery,
+            job_id=job_id,
+            chat_id=chat_id,
+            round_id=round_id,
+            outcome=outcome,
+            pending_outcome=pending_outcome,
+            payload=payload,
+            senders=senders,
+            profiles=profiles,
+            forget_version=forget_version,
+        )
         if session is not None:
             return await self._record(
-                session,
-                job_id,
-                chat_id=chat_id,
-                outcome=outcome,
-                round_id=round_id,
-                payload=payload,
-                senders=senders,
-                profiles=profiles,
-                pending_outcome=pending_outcome,
-                guard=guard,
-                forget_version=forget_version,
-                terminal_check=terminal_check,
+                session, rec, guard=guard, terminal_check=terminal_check
             )
         async with self._db.transaction() as s:
             return await self._record(
-                s,
-                job_id,
-                chat_id=chat_id,
-                outcome=outcome,
-                round_id=round_id,
-                payload=payload,
-                senders=senders,
-                profiles=profiles,
-                pending_outcome=pending_outcome,
-                guard=guard,
-                forget_version=forget_version,
-                terminal_check=terminal_check,
+                s, rec, guard=guard, terminal_check=terminal_check
             )
 
     async def stage(
         self,
-        job_id: str,
+        recovery: JobRecovery | str | None = None,
         *,
-        chat_id: str,
-        round_id: str,
-        pending_outcome: str,
+        job_id: str | None = None,
+        chat_id: str | None = None,
+        round_id: str | None = None,
+        pending_outcome: str | None = None,
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
         guard: OwnerCheck | None = None,
     ) -> bool:
         """在主事务之前持久化待恢复来源，供跨实例恢复载荷与最终结果。"""
+        rec = self._coerce(
+            recovery,
+            job_id=job_id,
+            chat_id=chat_id,
+            round_id=round_id,
+            pending_outcome=pending_outcome,
+            payload=payload,
+            senders=senders,
+            profiles=profiles,
+        )
+        if rec.round_id is None or rec.pending_outcome is None:
+            raise TypeError("stage requires round_id and pending_outcome")
         async with self._db.transaction() as s:
             if not await self._guard_write(s, guard):
                 return False
@@ -168,24 +261,16 @@ class SqlJobOutcomes:
                 (
                     await s.execute(
                         select(jc_t.c.outcome, jc_t.c.round_id).where(
-                            jc_t.c.job_id == job_id
+                            jc_t.c.job_id == rec.job_id
                         )
                     )
                 )
                 .mappings()
                 .first()
             )
-            values = {
-                "chat_id": chat_id,
-                "outcome": "pending",
-                "round_id": round_id,
-                "payload": payload,
-                "senders": senders,
-                "profiles": profiles,
-                "pending_outcome": pending_outcome,
-            }
+            values = self._completion_values(rec)
             if existing is None:
-                await s.execute(jc_t.insert().values(job_id=job_id, **values))
+                await s.execute(jc_t.insert().values(job_id=rec.job_id, **values))
                 return True
             old_outcome = existing["outcome"]
             if old_outcome not in RECOVERABLE_OUTCOMES:
@@ -194,7 +279,7 @@ class SqlJobOutcomes:
                 "CursorResult[Any]",
                 await s.execute(
                     update(jc_t)
-                    .where(jc_t.c.job_id == job_id)
+                    .where(jc_t.c.job_id == rec.job_id)
                     .where(jc_t.c.outcome == old_outcome)
                     .where(self._round_matches(existing["round_id"]))
                     .values(**values, updated_at=datetime.now(UTC))
@@ -225,24 +310,38 @@ class SqlJobOutcomes:
 
     async def mark_started(
         self,
-        job_id: str,
+        recovery: JobRecovery | str | None = None,
         *,
-        chat_id: str,
-        round_id: str,
+        job_id: str | None = None,
+        chat_id: str | None = None,
+        round_id: str | None = None,
         owner_token: str | None = None,
         guard: OwnerCheck | None = None,
         forget_version: int | None = None,
     ) -> bool:
         """执行器开始前的耐久标记，用于所有后续写入失败时仍证明已执行过。"""
+        rec = self._coerce(
+            recovery,
+            job_id=job_id,
+            chat_id=chat_id,
+            round_id=round_id,
+            owner_token=owner_token,
+            forget_version=forget_version,
+        )
+        if rec.round_id is None:
+            raise TypeError("mark_started requires round_id")
         body = {
-            "job_id": job_id,
-            "round_id": round_id,
-            "forget_version": forget_version,
+            "job_id": rec.job_id,
+            "round_id": rec.round_id,
+            "forget_version": rec.forget_version,
         }
         async with self._db.transaction() as s:
             if (
                 await self._prepare_write(
-                    s, guard, chat_id=chat_id, forget_version=forget_version
+                    s,
+                    guard,
+                    chat_id=rec.chat_id,
+                    forget_version=rec.forget_version,
                 )
                 != "ok"
             ):
@@ -251,17 +350,17 @@ class SqlJobOutcomes:
             await s.execute(
                 audit_t.insert().values(
                     kind=JOB_STARTED_KIND,
-                    chat_id=chat_id,
+                    chat_id=rec.chat_id,
                     ts=now,
                     payload=body,
                 )
             )
             stmt = self._insert_recovery().values(
-                job_id=job_id,
-                chat_id=chat_id,
-                started_round_id=round_id,
-                started_owner_token=owner_token,
-                started_forget_version=forget_version,
+                job_id=rec.job_id,
+                chat_id=rec.chat_id,
+                started_round_id=rec.round_id,
+                started_owner_token=rec.owner_token,
+                started_forget_version=rec.forget_version,
                 started_at=now,
                 updated_at=now,
             )
@@ -300,11 +399,10 @@ class SqlJobOutcomes:
             )
             if row is None or row["started_at"] is None:
                 return None
-            stored_version = row["started_forget_version"]
-            if stored_version is not None:
-                current = await read_forget_version_in(s, row["chat_id"])
-                if current != stored_version:
-                    return None
+            if not await self._forget_version_current(
+                s, row["chat_id"], row["started_forget_version"]
+            ):
+                return None
         return JobCompletion(
             job_id=job_id,
             chat_id=row["chat_id"],
@@ -314,11 +412,12 @@ class SqlJobOutcomes:
 
     async def journal_pending(
         self,
-        job_id: str,
+        recovery: JobRecovery | str | None = None,
         *,
-        chat_id: str,
-        round_id: str,
-        pending_outcome: str,
+        job_id: str | None = None,
+        chat_id: str | None = None,
+        round_id: str | None = None,
+        pending_outcome: str | None = None,
         payload: dict[str, Any] | None = None,
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
@@ -327,16 +426,33 @@ class SqlJobOutcomes:
         forget_version: int | None = None,
     ) -> bool:
         """job_completion 预写失败时的持久化恢复记录。"""
+        rec = self._coerce(
+            recovery,
+            job_id=job_id,
+            chat_id=chat_id,
+            round_id=round_id,
+            pending_outcome=pending_outcome,
+            payload=payload,
+            senders=senders,
+            profiles=profiles,
+            owner_token=owner_token,
+            forget_version=forget_version,
+        )
+        if rec.round_id is None or rec.pending_outcome is None:
+            raise TypeError("journal_pending requires round_id and pending_outcome")
         body = {
-            "job_id": job_id,
-            "round_id": round_id,
-            "pending_outcome": pending_outcome,
-            "forget_version": forget_version,
+            "job_id": rec.job_id,
+            "round_id": rec.round_id,
+            "pending_outcome": rec.pending_outcome,
+            "forget_version": rec.forget_version,
         }
         async with self._db.transaction() as s:
             if (
                 await self._prepare_write(
-                    s, guard, chat_id=chat_id, forget_version=forget_version
+                    s,
+                    guard,
+                    chat_id=rec.chat_id,
+                    forget_version=rec.forget_version,
                 )
                 != "ok"
             ):
@@ -345,21 +461,21 @@ class SqlJobOutcomes:
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,
-                    chat_id=chat_id,
+                    chat_id=rec.chat_id,
                     ts=now,
                     payload=body,
                 )
             )
             stmt = self._insert_recovery().values(
-                job_id=job_id,
-                chat_id=chat_id,
-                journal_round_id=round_id,
-                journal_pending_outcome=pending_outcome,
-                journal_payload=payload,
-                journal_senders=senders,
-                journal_profiles=profiles,
-                journal_owner_token=owner_token,
-                journal_forget_version=forget_version,
+                job_id=rec.job_id,
+                chat_id=rec.chat_id,
+                journal_round_id=rec.round_id,
+                journal_pending_outcome=rec.pending_outcome,
+                journal_payload=rec.payload,
+                journal_senders=rec.senders,
+                journal_profiles=rec.profiles,
+                journal_owner_token=rec.owner_token,
+                journal_forget_version=rec.forget_version,
                 journal_at=now,
                 updated_at=now,
             )
@@ -405,11 +521,10 @@ class SqlJobOutcomes:
             )
             if row is None or row["journal_at"] is None:
                 return None
-            stored_version = row["journal_forget_version"]
-            if stored_version is not None:
-                current = await read_forget_version_in(s, row["chat_id"])
-                if current != stored_version:
-                    return None
+            if not await self._forget_version_current(
+                s, row["chat_id"], row["journal_forget_version"]
+            ):
+                return None
         return JobCompletion(
             job_id=job_id,
             chat_id=row["chat_id"],
@@ -430,22 +545,17 @@ class SqlJobOutcomes:
     async def _record(
         self,
         s: AsyncSession,
-        job_id: str,
+        recovery: JobRecovery,
         *,
-        chat_id: str,
-        outcome: str,
-        round_id: str | None = None,
-        payload: dict[str, Any] | None = None,
-        senders: list[list[str]] | None = None,
-        profiles: list[dict[str, Any]] | None = None,
-        pending_outcome: str | None = None,
         guard: OwnerCheck | None = None,
-        forget_version: int | None = None,
         terminal_check: OwnerCheck | None = None,
     ) -> bool:
         if (
             await self._prepare_write(
-                s, guard, chat_id=chat_id, forget_version=forget_version
+                s,
+                guard,
+                chat_id=recovery.chat_id,
+                forget_version=recovery.forget_version,
             )
             != "ok"
         ):
@@ -456,39 +566,31 @@ class SqlJobOutcomes:
             (
                 await s.execute(
                     select(jc_t.c.outcome, jc_t.c.round_id).where(
-                        jc_t.c.job_id == job_id
+                        jc_t.c.job_id == recovery.job_id
                     )
                 )
             )
             .mappings()
             .first()
         )
-        values = {
-            "chat_id": chat_id,
-            "outcome": outcome,
-            "round_id": round_id,
-            "payload": payload,
-            "senders": senders,
-            "profiles": profiles,
-            "pending_outcome": pending_outcome,
-        }
+        values = self._completion_values(recovery)
         if existing is None:
-            await s.execute(jc_t.insert().values(job_id=job_id, **values))
+            await s.execute(jc_t.insert().values(job_id=recovery.job_id, **values))
             return True
         old_outcome = existing["outcome"]
         old_round = existing["round_id"]
         recoverable_old = old_outcome in RECOVERABLE_OUTCOMES
-        same_round = old_round == round_id
+        same_round = old_round == recovery.round_id
         if recoverable_old:
-            if not same_round and outcome in RECOVERABLE_OUTCOMES:
+            if not same_round and recovery.outcome in RECOVERABLE_OUTCOMES:
                 return False
-        elif outcome != old_outcome or not same_round:
+        elif recovery.outcome != old_outcome or not same_round:
             return False
         result = cast(
             "CursorResult[Any]",
             await s.execute(
                 update(jc_t)
-                .where(jc_t.c.job_id == job_id)
+                .where(jc_t.c.job_id == recovery.job_id)
                 .where(jc_t.c.outcome == old_outcome)
                 .where(self._round_matches(old_round))
                 .values(**values, updated_at=datetime.now(UTC))

@@ -77,6 +77,7 @@ from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.job_outcomes import (
     RECOVERABLE_OUTCOMES,
     JobCompletion,
+    JobRecovery,
     SqlJobOutcomes,
 )
 from dxkuma_agent.storage.memory_read import SqlMemory
@@ -610,16 +611,18 @@ class RoundService:
                 return pending
             try:
                 applied = await self._job_outcomes.record(
-                    pending.job_id,
-                    chat_id=pending.chat_id,
-                    outcome=pending.outcome,
-                    round_id=pending.round_id,
-                    payload=pending.payload,
-                    senders=pending.senders,
-                    profiles=pending.profiles,
-                    pending_outcome=pending.pending_outcome,
+                    JobRecovery(
+                        job_id=pending.job_id,
+                        chat_id=pending.chat_id,
+                        round_id=pending.round_id,
+                        outcome=pending.outcome,
+                        pending_outcome=pending.pending_outcome,
+                        payload=pending.payload,
+                        senders=pending.senders,
+                        profiles=pending.profiles,
+                        forget_version=cached_version,
+                    ),
                     guard=owner_guard.check_in if owner_guard is not None else None,
-                    forget_version=cached_version,
                     terminal_check=(
                         terminal_callback if self._callbacks is not None else None
                     ),
@@ -661,63 +664,54 @@ class RoundService:
 
     async def _record_memory_failure(
         self,
-        job_id: str,
+        recovery: JobRecovery,
         *,
-        chat_id: str,
-        round_id: str,
-        pending_outcome: str,
-        payload,
-        senders: list[list[str]],
-        profiles: list[dict],
         owner_guard: _OwnerGuard | None = None,
-        forget_version_at: int | None = None,
     ) -> bool:
         if self._job_outcomes is None or self._db is None:
             return False
         if owner_guard is not None and not await owner_guard.check():
             return False
-        completion = JobCompletion(
-            job_id=job_id,
-            chat_id=chat_id,
-            outcome="memory_failed",
-            round_id=round_id,
-            payload=payload_to_json(payload),
-            senders=senders,
-            profiles=profiles_to_json(profiles),
-            pending_outcome=pending_outcome,
-        )
+        forget_version_at = recovery.forget_version
         if forget_version_at is None:
-            forget_version_at = await forget_version(self._db, chat_id)
+            forget_version_at = await forget_version(self._db, recovery.chat_id)
+        completion = JobCompletion(
+            job_id=recovery.job_id,
+            chat_id=recovery.chat_id,
+            outcome="memory_failed",
+            round_id=recovery.round_id,
+            payload=recovery.payload,
+            senders=recovery.senders,
+            profiles=recovery.profiles,
+            pending_outcome=recovery.pending_outcome,
+        )
         self._remember_pending(completion, forget_version=forget_version_at)
+        failed = replace(
+            recovery,
+            outcome="memory_failed",
+            forget_version=forget_version_at,
+        )
 
         try:
             async with self._db.transaction() as s:
                 applied = await self._job_outcomes.record(
-                    job_id,
-                    chat_id=chat_id,
-                    outcome="memory_failed",
-                    round_id=round_id,
-                    payload=completion.payload,
-                    senders=senders,
-                    profiles=completion.profiles,
-                    pending_outcome=pending_outcome,
+                    failed,
                     session=s,
                     guard=owner_guard.check_in if owner_guard is not None else None,
-                    forget_version=forget_version_at,
                 )
                 if applied is False:
-                    self._pop_pending(job_id)
+                    self._pop_pending(recovery.job_id)
                     return False
         except Exception as exc:
             with suppress(Exception):
                 await self._audit.write(
                     "job_recovery_failed",
-                    chat_id=chat_id,
-                    job_id=job_id,
+                    chat_id=recovery.chat_id,
+                    job_id=recovery.job_id,
                     reason=f"{type(exc).__name__}: {exc}"[:300],
                 )
             return False
-        self._pop_pending(job_id)
+        self._pop_pending(recovery.job_id)
         return applied is not False
 
     async def _recover_job_memory(self, completion, owner_guard=None) -> str | None:
@@ -1434,12 +1428,14 @@ class RoundService:
         if idempotency_scope is not None and self._job_outcomes is not None:
             try:
                 started_ok = await self._job_outcomes.mark_started(
-                    idempotency_scope,
-                    chat_id=rnd.chat_id,
-                    round_id=rnd.id,
-                    owner_token=owner_token,
+                    JobRecovery(
+                        job_id=idempotency_scope,
+                        chat_id=rnd.chat_id,
+                        round_id=rnd.id,
+                        owner_token=owner_token,
+                        forget_version=forget_version_start,
+                    ),
                     guard=owner_guard.check_in if owner_guard is not None else None,
-                    forget_version=forget_version_start,
                 )
             except Exception as exc:
                 started_ok = False
@@ -1546,23 +1542,32 @@ class RoundService:
         )
         recorded_completion = False
         ownership_lost = False
+        pending_recovery = (
+            JobRecovery(
+                job_id=idempotency_scope,
+                chat_id=rnd.chat_id,
+                round_id=rnd.id,
+                outcome="pending",
+                pending_outcome=pre_outcome.kind,
+                payload=payload_to_json(tx.payload),
+                senders=[[e.sender_id, e.sender_name] for e in batch.events],
+                profiles=profiles_to_json(tx.profiles),
+                owner_token=owner_token,
+                forget_version=forget_version_start,
+            )
+            if completion_needed and idempotency_scope is not None and tx.payload
+            else None
+        )
         if persist_required and tx.payload:
             staged_pending = False
             if (
-                completion_needed
-                and idempotency_scope is not None
+                pending_recovery is not None
                 and self._job_outcomes is not None
                 and (owner_guard is None or await owner_guard.check())
             ):
                 try:
                     staged_pending = await self._job_outcomes.stage(
-                        idempotency_scope,
-                        chat_id=rnd.chat_id,
-                        round_id=rnd.id,
-                        pending_outcome=pre_outcome.kind,
-                        payload=payload_to_json(tx.payload),
-                        senders=[[e.sender_id, e.sender_name] for e in batch.events],
-                        profiles=profiles_to_json(tx.profiles),
+                        pending_recovery,
                         guard=owner_guard.check_in if owner_guard is not None else None,
                     )
                 except Exception as exc:
@@ -1575,22 +1580,12 @@ class RoundService:
                         )
                     try:
                         await self._job_outcomes.journal_pending(
-                            idempotency_scope,
-                            chat_id=rnd.chat_id,
-                            round_id=rnd.id,
-                            pending_outcome=pre_outcome.kind,
-                            payload=payload_to_json(tx.payload),
-                            senders=[
-                                [e.sender_id, e.sender_name] for e in batch.events
-                            ],
-                            profiles=profiles_to_json(tx.profiles),
-                            owner_token=owner_token,
+                            pending_recovery,
                             guard=(
                                 owner_guard.check_in
                                 if owner_guard is not None
                                 else None
                             ),
-                            forget_version=forget_version_start,
                         )
                     except Exception as journal_exc:
                         with suppress(Exception):
@@ -1623,10 +1618,12 @@ class RoundService:
                         and self._job_outcomes is not None
                     ):
                         applied = await self._job_outcomes.record(
-                            idempotency_scope,
-                            chat_id=rnd.chat_id,
-                            outcome=pre_outcome.kind,
-                            round_id=rnd.id,
+                            JobRecovery(
+                                job_id=idempotency_scope,
+                                chat_id=rnd.chat_id,
+                                round_id=rnd.id,
+                                outcome=pre_outcome.kind,
+                            ),
                             session=s,
                             guard=(
                                 owner_guard.check_in
@@ -1660,21 +1657,9 @@ class RoundService:
                     await tx.degrade("owner_lost")
             except Exception as exc:
                 await tx.degrade(f"write:{type(exc).__name__}: {exc}"[:300])
-                if (
-                    completion_needed
-                    and idempotency_scope is not None
-                    and tx.payload is not None
-                ):
+                if pending_recovery is not None:
                     await self._record_memory_failure(
-                        idempotency_scope,
-                        chat_id=rnd.chat_id,
-                        round_id=rnd.id,
-                        pending_outcome=pre_outcome.kind,
-                        payload=tx.payload,
-                        senders=[[e.sender_id, e.sender_name] for e in batch.events],
-                        profiles=tx.profiles,
-                        owner_guard=owner_guard,
-                        forget_version_at=forget_version_start,
+                        pending_recovery, owner_guard=owner_guard
                     )
         if written and self._presence and tx.payload is not None:
             try:
@@ -1865,10 +1850,12 @@ class RoundService:
             and not recorded_completion
         ):
             await self._job_outcomes.record(
-                idempotency_scope,
-                chat_id=rnd.chat_id,
-                outcome=outcome.kind,
-                round_id=rnd.id,
+                JobRecovery(
+                    job_id=idempotency_scope,
+                    chat_id=rnd.chat_id,
+                    round_id=rnd.id,
+                    outcome=outcome.kind,
+                ),
                 guard=owner_guard.check_in if owner_guard is not None else None,
             )
         await tx.close(braked=rnd.braked)
