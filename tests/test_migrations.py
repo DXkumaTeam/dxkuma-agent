@@ -535,3 +535,63 @@ def test_backfill_job_recovery_keeps_one_execution_identity_across_batches() -> 
         }, batches
         for (body,) in traces:
             assert "payload" not in json.loads(body)
+
+
+def test_restore_job_recovery_batches_bounded_memory() -> None:
+    import json
+    import tracemalloc
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.recovery_backfill import (
+        restore_job_recovery_to_audit,
+    )
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    engine = sa.create_engine("sqlite://")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    with engine.begin() as conn:
+        audit_t.create(conn)
+        jr_t.create(conn)
+        rows = []
+        for i in range(2000):
+            rows.append(
+                {
+                    "job_id": f"job-{i:05d}",
+                    "chat_id": f"chat-{i % 10}",
+                    "started_round_id": "r-start",
+                    "started_owner_token": "tok-start",
+                    "started_forget_version": 0,
+                    "started_at": now,
+                    "journal_round_id": "r-journal",
+                    "journal_pending_outcome": "silent",
+                    "journal_payload": {"events": [{"description": "x" * 200}]},
+                    "journal_senders": [["u1", "甲"]],
+                    "journal_profiles": [{"key": "k", "value": "v"}],
+                    "journal_owner_token": "tok-journal",
+                    "journal_forget_version": 0,
+                    "journal_at": now,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+        conn.execute(jr_t.insert(), rows)
+        tracemalloc.start()
+        inserted = restore_job_recovery_to_audit(conn, batch_size=100)
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        count = conn.execute(sa.text("SELECT COUNT(*) FROM audit")).scalar_one()
+        journal = conn.execute(
+            sa.text(
+                "SELECT payload FROM audit WHERE kind = 'job_pending_recovery' "
+                "AND payload LIKE '%job-01999%'"
+            )
+        ).scalar_one()
+    assert inserted == 4000
+    assert count == 4000
+    assert peak < 1_000_000
+    if isinstance(journal, str):
+        journal = json.loads(journal)
+    assert journal["payload"] == {"events": [{"description": "x" * 200}]}
+    assert journal["senders"] == [["u1", "甲"]]
+    assert journal["profiles"] == [{"key": "k", "value": "v"}]

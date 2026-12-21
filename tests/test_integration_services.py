@@ -1011,3 +1011,89 @@ async def test_postgres_0039_to_0041_downgrade_restores_job_recovery() -> None:
             ("upgrade", "head"),
         ],
     )
+
+
+async def test_postgres_large_job_recovery_downgrade_roundtrip() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r10_bulk_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            now = datetime(2026, 1, 1, tzinfo=UTC)
+            rows = [
+                (
+                    f"bulk-job-{i:04d}",
+                    "bulk-chat",
+                    "r-start",
+                    "tok-start",
+                    0,
+                    now,
+                    "r-journal",
+                    "silent",
+                    json.dumps({"events": [{"description": "x" * 200}]}),
+                    json.dumps([["u1", "甲"]]),
+                    json.dumps([{"key": "k", "value": "v"}]),
+                    "tok-journal",
+                    0,
+                    now,
+                )
+                for i in range(600)
+            ]
+            await conn.executemany(
+                """
+                INSERT INTO job_recovery
+                    (job_id, chat_id, started_round_id, started_owner_token,
+                     started_forget_version, started_at, journal_round_id,
+                     journal_pending_outcome, journal_payload, journal_senders,
+                     journal_profiles, journal_owner_token,
+                     journal_forget_version, journal_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb,
+                        $11::jsonb, $12, $13, $14)
+                """,
+                rows,
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("downgrade", "0038", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            audit_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM audit WHERE chat_id = 'bulk-chat'"
+            )
+        finally:
+            await conn.close()
+        assert audit_count == 1200
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            count = await conn.fetchval(
+                "SELECT COUNT(*) FROM job_recovery WHERE chat_id = 'bulk-chat'"
+            )
+            payload = await conn.fetchval(
+                "SELECT journal_payload FROM job_recovery "
+                "WHERE job_id = 'bulk-job-0599'"
+            )
+        finally:
+            await conn.close()
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        assert count == 600
+        assert payload == {"events": [{"description": "x" * 200}]}
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
