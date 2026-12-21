@@ -1,0 +1,72 @@
+import asyncio
+
+import pytest
+
+from dxkuma_agent.domain import ChatKey, Scope
+from dxkuma_agent.runner import delegator as delegator_mod
+from dxkuma_agent.runner.workspace import path_for
+
+
+async def test_sdk_runner_interrupts_inflight_call_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.options = options
+            self.started = asyncio.Event()
+            self.interrupted = False
+            self.closed = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            self.closed = True
+            return False
+
+        async def query(self, prompt: str) -> None:
+            self.prompt = prompt
+
+        async def interrupt(self) -> None:
+            self.interrupted = True
+            await asyncio.sleep(0)
+
+        def receive_response(self):
+            async def stream():
+                self.started.set()
+                await asyncio.Event().wait()
+                if False:
+                    yield None
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    workspace = tmp_path / "workspace"
+    runner = delegator_mod.sdk_runner(
+        cc_bin="claude",
+        model=None,
+        sandbox=None,
+        workspace_root=str(workspace),
+    )
+    chat = ChatKey("onebot12", Scope.GROUP, "g1")
+    token = delegator_mod._current_generation.set("generation-one")
+    try:
+        task = asyncio.ensure_future(runner("任务", str(chat)))
+        await asyncio.wait_for(created.wait(), timeout=5)
+        client = clients[0]
+        await asyncio.wait_for(client.started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        delegator_mod._current_generation.reset(token)
+    assert client.interrupted is True
+    assert client.closed is True
+    assert (
+        client.options.cwd == path_for(workspace, chat) / "delegates" / "generation-one"
+    )

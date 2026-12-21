@@ -2093,3 +2093,69 @@ async def test_stop_during_cost_accounting_does_not_complete_callback(
     assert row["result"] is None
     assert due == []
     assert any(call[1].get("tokens") == 42 for call in cost.calls)
+
+
+async def test_lost_lease_cancels_local_runner_before_stop_request_finishes(
+    monkeypatch, tmp_path
+) -> None:
+    from sqlalchemy import update
+
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 2.0)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.01)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'lost-cancel.db'}")
+    await db.create_all()
+
+    class BlockingStop(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.stop_entered = asyncio.Event()
+            self.stop_release = asyncio.Event()
+
+        async def request_cancel(self, *args, **kwargs) -> bool:
+            self.stop_entered.set()
+            await self.stop_release.wait()
+            return False
+
+    runner_started = asyncio.Event()
+    runner_cancelled = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        runner_started.set()
+        try:
+            await asyncio.Event().wait()
+            return "unexpected"
+        except asyncio.CancelledError:
+            runner_cancelled.set()
+            raise
+
+    store = BlockingStop(db)
+    delegator = Delegator(store, SqlCallbacks(db), run)
+    task = None
+    try:
+        task_id = await delegator.start("c", "lost")
+        assert task_id is not None
+        task = delegator._tasks["c"]
+        await asyncio.wait_for(runner_started.wait(), timeout=5)
+        async with db.transaction() as s:
+            await s.execute(
+                update(dt_t)
+                .where(dt_t.c.id == task_id)
+                .values(owner_id="other-instance")
+            )
+        await asyncio.wait_for(store.stop_entered.wait(), timeout=5)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert runner_cancelled.is_set()
+        store.stop_release.set()
+        await asyncio.wait_for(task, timeout=5)
+    finally:
+        store.stop_release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()

@@ -98,8 +98,15 @@ def sdk_runner(
             cwd=cwd,
         )
         async with ClaudeSDKClient(options=options) as client:
-            await client.query(prompt)
-            return await collect_text(client.receive_response())
+            try:
+                await client.query(prompt)
+                return await collect_text(client.receive_response())
+            except asyncio.CancelledError:
+                # 取消时显式通知 CLI 中断在途模型调用，不只丢弃接收结果。
+                with suppress(Exception):
+                    async with asyncio.timeout(2.0):
+                        await client.interrupt()
+                raise
         raise AssertionError("unreachable")
 
     return run
@@ -484,8 +491,8 @@ class Delegator:
             if lost.is_set():
                 if not inner.done():
                     stop_decided.set()
-                    await self._request_stop(task_id)
                     inner.cancel()
+                    await self._request_stop(task_id)
                 with suppress(BaseException):
                     await inner
             else:
@@ -496,8 +503,8 @@ class Delegator:
                 await lost_wait
             if not inner.done():
                 stop_decided.set()
-                await self._request_stop(task_id)
                 inner.cancel()
+                await self._request_stop(task_id)
                 with suppress(BaseException):
                     await inner
             heartbeat.cancel()
