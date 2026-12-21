@@ -6036,7 +6036,7 @@ async def test_cleanup_streams_many_active_chats_and_preserves_evidence(
     from dxkuma_agent.storage.tables import scheduled_job as job_t
     from dxkuma_agent.storage.tables import sent as sent_t
 
-    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 32)
+    monkeypatch.setattr(cleanup_mod, "LEGACY_INDEX_SEARCH_CAP", 32, raising=False)
     db = Database("sqlite+aiosqlite://")
     await db.create_all()
     now = datetime.now(UTC)
