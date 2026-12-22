@@ -1387,11 +1387,15 @@ class SdkRoundExecutor:
                     chat_id,
                     prompt,
                     preemptible=preemptible,
+                    forget_version=tx.forget_version,
                     owner_guard=tx.check_owner_in,
                 )
             else:
                 task_id = await self._delegator.start(
-                    chat_id, prompt, preemptible=preemptible
+                    chat_id,
+                    prompt,
+                    preemptible=preemptible,
+                    forget_version=tx.forget_version,
                 )
             if task_id is None:
                 return fail("之前那个还在弄，先等它跑完")

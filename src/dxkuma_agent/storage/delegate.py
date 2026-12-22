@@ -12,7 +12,7 @@ from sqlalchemy import CursorResult, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.forget import lock_forget_version
+from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version
 from dxkuma_agent.storage.tables import delegate_task as t
 
 DELEGATE_LEASE_SECONDS = 120.0
@@ -55,6 +55,9 @@ class SqlDelegate:
         async with self._db.transaction() as s:
             return await lock_forget_version(self._db, s, chat_id)
 
+    async def forget_version(self, chat_id: str) -> int:
+        return await read_forget_version(self._db, chat_id)
+
     async def create(
         self,
         chat_id: str,
@@ -63,6 +66,7 @@ class SqlDelegate:
         preemptible: bool = False,
         owner_id: str | None = None,
         lease_until: datetime | None = None,
+        forget_version: int | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         task_id = uuid.uuid4().hex
@@ -73,6 +77,7 @@ class SqlDelegate:
                     id=task_id,
                     chat_id=chat_id,
                     prompt=prompt,
+                    forget_version=forget_version,
                     preemptible=preemptible,
                     cancel_requested=False,
                     owner_id=owner_id,
@@ -361,6 +366,28 @@ class SqlDelegate:
                 updated_at=datetime.now(UTC),
             )
         )
+        async with self._db.session() as s:
+            result = cast("CursorResult[Any]", await s.execute(stmt))
+        return bool(result.rowcount)
+
+    async def cancel_pending_callback(
+        self, task_id: str, *, session: AsyncSession | None = None
+    ) -> bool:
+        stmt = (
+            update(t)
+            .where(t.c.id == task_id)
+            .where(t.c.state == "callback_pending")
+            .values(
+                state="cancelled",
+                pending_state=None,
+                result=None,
+                cancel_requested=False,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        if session is not None:
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
         async with self._db.session() as s:
             result = cast("CursorResult[Any]", await s.execute(stmt))
         return bool(result.rowcount)

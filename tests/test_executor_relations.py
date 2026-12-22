@@ -328,6 +328,61 @@ async def test_registration_tools_require_owner(
             )
 
 
+async def test_delegate_started_by_stale_round_after_forget_has_no_callback(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    store = SqlDelegate(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "旧结果"
+
+    delegator = Delegator(store, calls, run)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+        delegator=delegator,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    async with db.transaction() as s:
+        await s.execute(cf_t.insert().values(chat_id=str(CHAT), version=1))
+    try:
+        result = await captured["tools"]["delegate_task"].handler({"prompt": "旧任务"})
+        assert not result.get("is_error")
+        await asyncio.wait_for(delegator._tasks[str(CHAT)], timeout=5)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        async with db.session() as s:
+            rows = (
+                await s.execute(select(dt_t.c.id, dt_t.c.state, dt_t.c.result))
+            ).all()
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+    assert due == []
+    assert len(rows) == 1
+    assert rows[0][1] == "cancelled"
+    assert rows[0][2] is None
+
+
 async def test_register_callback_rechecks_owner_at_insert(
     db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

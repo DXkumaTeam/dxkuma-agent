@@ -321,6 +321,7 @@ class Delegator:
         prompt: str,
         *,
         preemptible: bool = False,
+        forget_version: int | None = None,
         owner_guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str | None:
         async with self._lock(chat_id):
@@ -332,6 +333,8 @@ class Delegator:
                 if self._audit is not None:
                     await self._audit.write("delegate_over_budget", chat_id=chat_id)
                 return "over_budget"
+            if forget_version is None:
+                forget_version = await self._db.forget_version(chat_id)
             try:
                 task_id = await self._db.create(
                     chat_id,
@@ -340,6 +343,7 @@ class Delegator:
                     owner_id=self._instance_id,
                     lease_until=datetime.now(UTC)
                     + timedelta(seconds=delegate_store.DELEGATE_LEASE_SECONDS),
+                    forget_version=forget_version,
                     guard=owner_guard,
                 )
             except IntegrityError as exc:
@@ -488,13 +492,21 @@ class Delegator:
             content = row.get("result") or "（没有产出结果）"
             try:
                 async with self._db.transaction() as session:
-                    await self._db.lock_chat_forget(chat_id, session=session)
+                    current_forget = await self._db.lock_chat_forget(
+                        chat_id, session=session
+                    )
                     current = await self._db.lock_row(row["id"], session=session)
                     if current is None or current.get("state") != "callback_pending":
                         continue
                     if not await self._settle_pending_cost(
                         session, chat_id, row["id"], current
                     ):
+                        continue
+                    row_forget = current.get("forget_version")
+                    if row_forget is not None and row_forget != current_forget:
+                        await self._db.cancel_pending_callback(
+                            row["id"], session=session
+                        )
                         continue
                     changed = await self._db.complete_pending_callback(
                         row["id"], session=session
@@ -799,15 +811,30 @@ class Delegator:
     ) -> None:
         finalizing.set()
         cancel_now = force_cancel
+        forgotten = False
         cost_fields = _cost_columns(cost_pending)
         async with self._lock(chat_id):
             try:
                 async with self._db.transaction() as session:
-                    await self._db.lock_chat_forget(chat_id, session=session)
+                    current_forget = await self._db.lock_chat_forget(
+                        chat_id, session=session
+                    )
+                    locked = await self._db.lock_row(task_id, session=session)
+                    row_forget = (locked or {}).get("forget_version")
+                    forgotten = row_forget is not None and row_forget != current_forget
                     cancel_now = cancel_now or (
                         stop_decided is not None and stop_decided.is_set()
                     )
-                    if (
+                    if forgotten:
+                        await self._db.finish(
+                            task_id,
+                            state="cancelled",
+                            result=None,
+                            owner_id=self._instance_id,
+                            session=session,
+                            **cost_fields,
+                        )
+                    elif (
                         not cancel_now
                         and cost_pending is not None
                         and state != "cancelled"
@@ -880,7 +907,7 @@ class Delegator:
                         )
                 try:
                     compensated = False
-                    if not cancel_now:
+                    if not cancel_now and not forgotten:
                         compensated = await self._db.finish(
                             task_id,
                             state="callback_pending",

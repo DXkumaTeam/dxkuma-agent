@@ -2796,6 +2796,45 @@ async def test_cleanup_preserves_callback_pending_delegate_result(tmp_path) -> N
     assert done is None
 
 
+async def test_inflight_delegate_after_forget_has_no_callback(tmp_path) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-forget.db'}")
+    await db.create_all()
+    store = SqlDelegate(db)
+    calls = SqlCallbacks(db)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        await release.wait()
+        return "旧结果"
+
+    delegator = Delegator(store, calls, run)
+    try:
+        task_id = await delegator.start("c", "旧任务")
+        assert task_id is not None
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await forget_chat(db, NoopVectors(), "c")
+        release.set()
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
+        row = await store.by_id(task_id)
+    finally:
+        release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert due == []
+    assert row is None
+
+
 async def test_delegate_done_cost_records_task_id(tmp_path) -> None:
     from sqlalchemy import select
 

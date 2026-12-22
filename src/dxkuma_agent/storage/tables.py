@@ -548,6 +548,7 @@ delegate_task = Table(
     _pk(),
     _chat(),
     Column("prompt", Text, nullable=False),
+    Column("forget_version", Integer),
     Column("state", String(16), nullable=False, default="running"),
     Column("pending_state", String(16)),
     Column("preemptible", Boolean, nullable=False, server_default="false"),
