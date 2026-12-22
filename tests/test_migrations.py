@@ -1314,7 +1314,9 @@ def test_0045_validates_columns_and_backfills_pending_cost_ledger() -> None:
                 "cost_cache_read = 0, cost_cache_creation = 0"
             )
             migration.downgrade()
-        assert "pending_cost" not in sa.inspect(conn).get_table_names()
+        tables = sa.inspect(conn).get_table_names()
+        assert "pending_cost" not in tables
+        assert "pending_cost_event" not in tables
     engine.dispose()
 
 
@@ -1510,8 +1512,8 @@ def test_0045_existing_ledger_same_usage_skips_and_mismatch_fails() -> None:
             conn.execute(
                 sa.text(
                     "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
-                    "tokens, cache_read, cache_creation) VALUES "
-                    "('t1', 'base', 'c1', :tokens, 5, 3)"
+                    "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                    "('t1', 'base', 'c1', :tokens, 5, 3, '2026-12-20 12:00:00')"
                 ),
                 {"tokens": 41 if mismatch else 42},
             )
@@ -1528,6 +1530,13 @@ def test_0045_existing_ledger_same_usage_skips_and_mismatch_fails() -> None:
                         )
                     ).all()
                     assert rows == [(42, 5, 3)]
+                    events = conn.execute(
+                        sa.text(
+                            "SELECT event_key, tokens FROM pending_cost_event "
+                            "WHERE task_id = 't1'"
+                        )
+                    ).all()
+                    assert events == [("base", 42)]
         engine.dispose()
 
 
@@ -1560,8 +1569,15 @@ def test_0045_backfills_keyset_batches_and_roundtrips() -> None:
             ).one()
             assert count == 1205
             assert total == sum(index for index in range(1205))
+            event_count, event_total = conn.execute(
+                sa.text("SELECT count(*), sum(tokens) FROM pending_cost_event")
+            ).one()
+            assert event_count == 1205
+            assert event_total == sum(index for index in range(1205))
             migration.downgrade()
-            assert "pending_cost" not in sa.inspect(conn).get_table_names()
+            tables = sa.inspect(conn).get_table_names()
+            assert "pending_cost" not in tables
+            assert "pending_cost_event" not in tables
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
             rows = conn.execute(
@@ -1637,3 +1653,114 @@ def test_backfill_replaces_existing_wrong_version_started_for_all_batches() -> N
             assert row[1] == 0
             assert row[2].startswith("2026-12-20 13:00:00")
         engine.dispose()
+
+
+def test_0045_rejects_unique_chat_index_and_fixed_time_default() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX uq_pending_chat ON pending_cost (chat_id)"
+        )
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="唯一"),
+        ):
+            migration.upgrade()
+    engine.dispose()
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(
+            _0045_PENDING_DDL.replace(
+                "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "created_at DATETIME NOT NULL DEFAULT '2001-01-01 00:00:00'",
+            )
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="默认值"),
+        ):
+            migration.upgrade()
+    engine.dispose()
+
+
+def test_0045_existing_base_requires_full_payload_consistency() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    for field, value, match in (
+        ("chat_id", "'other'", "chat_id"),
+        ("incurred_at", "'2026-12-21 12:00:00'", "incurred_at"),
+    ):
+        engine = sa.create_engine("sqlite://")
+        with engine.connect() as conn:
+            conn.exec_driver_sql(_0045_delegate_ddl())
+            conn.exec_driver_sql(_0045_PENDING_DDL)
+            conn.exec_driver_sql(
+                "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                    "cost_cache_read, cost_cache_creation, forget_version, "
+                    "updated_at) VALUES ('t1', 'c1', 42, 5, 3, 0, "
+                    "'2026-12-20 12:00:00')"
+                )
+            )
+            row = {
+                "task_id": "t1",
+                "charge_key": "base",
+                "chat_id": "c1",
+                "incurred_at": "2026-12-20 12:00:00",
+            }
+            row[field] = value.strip("'")
+            conn.execute(
+                sa.text(
+                    "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                    "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                    "(:task_id, :charge_key, :chat_id, 42, 5, 3, :incurred_at)"
+                ),
+                row,
+            )
+            with (
+                Operations.context(MigrationContext.configure(conn)),
+                pytest.raises(RuntimeError, match=match),
+            ):
+                migration.upgrade()
+        engine.dispose()
+
+
+def test_0045_creates_events_for_orphan_ledger_rows() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                "('orphan', 'late', 'c1', 9, 2, 1, '2026-12-20 12:00:00')"
+            )
+        )
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            rows = conn.execute(
+                sa.text(
+                    "SELECT event_key, tokens, chat_id FROM pending_cost_event "
+                    "WHERE task_id = 'orphan'"
+                )
+            ).all()
+            assert len(rows) == 1
+            assert rows[0][0] != "base"
+            assert rows[0][1] == 9
+            assert rows[0][2] == "c1"
+    engine.dispose()

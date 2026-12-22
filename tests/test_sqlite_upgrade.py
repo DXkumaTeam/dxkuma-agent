@@ -767,3 +767,100 @@ async def test_sqlite_upgrade_rejects_broken_pending_cost_shape(
             await db.create_all()
     finally:
         await db.dispose()
+
+
+async def test_sqlite_upgrade_rejects_smallint_delegate_cost_column(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    path = tmp_path / "smallint-delegate.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    ddl = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'delegate_task'"
+    ).fetchone()[0]
+    conn.execute("ALTER TABLE delegate_task RENAME TO old_delegate")
+    conn.execute(ddl.replace("cost_tokens INTEGER", "cost_tokens SMALLINT"))
+    conn.execute("DROP TABLE old_delegate")
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="cost_tokens"):
+            await db.create_all()
+    finally:
+        await db.dispose()
+
+
+async def test_sqlite_upgrade_rejects_bad_pending_index_and_defaults(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    async def prepare(name: str, mutate) -> str:
+        path = tmp_path / name
+        dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+        db = Database(dsn)
+        await db.create_all()
+        await db.dispose()
+        conn = sqlite3.connect(path)
+        mutate(conn)
+        conn.commit()
+        conn.close()
+        return dsn
+
+    def unique_index(conn: sqlite3.Connection) -> None:
+        conn.execute("DROP INDEX ix_pending_cost_chat_id")
+        conn.execute(
+            "CREATE UNIQUE INDEX ix_pending_cost_chat_id ON pending_cost(chat_id)"
+        )
+
+    dsn = await prepare("unique-index.db", unique_index)
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="唯一"):
+            await db.create_all()
+    finally:
+        await db.dispose()
+
+    def fixed_default(conn: sqlite3.Connection) -> None:
+        conn.execute("DROP TABLE pending_cost")
+        conn.execute(
+            "CREATE TABLE pending_cost ("
+            "task_id VARCHAR(64) NOT NULL, charge_key VARCHAR(32) NOT NULL, "
+            "chat_id VARCHAR(128) NOT NULL, "
+            "tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_read INTEGER NOT NULL DEFAULT 0, "
+            "cache_creation INTEGER NOT NULL DEFAULT 0, "
+            "incurred_at DATETIME, "
+            "created_at DATETIME NOT NULL DEFAULT '2001-01-01 00:00:00', "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (task_id, charge_key))"
+        )
+        conn.execute("CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)")
+
+    dsn = await prepare("fixed-default.db", fixed_default)
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="默认值"):
+            await db.create_all()
+    finally:
+        await db.dispose()
+
+    def broken_event(conn: sqlite3.Connection) -> None:
+        conn.execute("DROP TABLE pending_cost_event")
+        conn.execute(
+            "CREATE TABLE pending_cost_event (task_id VARCHAR(64) PRIMARY KEY)"
+        )
+
+    dsn = await prepare("broken-event.db", broken_event)
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="pending_cost_event"):
+            await db.create_all()
+    finally:
+        await db.dispose()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from datetime import UTC, datetime, time, timedelta
@@ -40,6 +41,19 @@ def _cost_id(task_id: str | None, cost_key: str | None) -> str:
     if task_id and cost_key:
         return uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-cost:{task_id}:{cost_key}").hex
     return uuid.uuid4().hex
+
+
+def ledger_cost_key(charge_key: str, event_key: str) -> str:
+    """台账增量事件映射到稳定的成本行键；base 保留旧确定性键。"""
+    if charge_key == "base" and event_key == "base":
+        return "base"
+    return f"{charge_key}:{event_key}"
+
+
+def usage_event_key(tokens: int, cache_read: int, cache_creation: int) -> str:
+    """未显式给事件身份的调用按用量载荷生成稳定身份，保证重放幂等。"""
+    payload = f"{max(0, tokens)}:{max(0, cache_read)}:{max(0, cache_creation)}"
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
 
 
 def _configured_timezone():

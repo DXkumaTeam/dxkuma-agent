@@ -834,6 +834,8 @@ async def test_sdk_runner_cancel_bounded_when_enter_or_query_swallows_cancel(
         def __init__(self, *, options) -> None:
             self.started = asyncio.Event()
             self.block = asyncio.Event()
+            self.finished = False
+            self.finished_before_close = False
             self.interrupt_calls = 0
             self.closed = False
             clients.append(self)
@@ -846,9 +848,11 @@ async def test_sdk_runner_cancel_bounded_when_enter_or_query_swallows_cancel(
                     await self.block.wait()
                 except asyncio.CancelledError:
                     await self.block.wait()
+                self.finished = True
             return self
 
         async def __aexit__(self, *exc: object) -> bool:
+            self.finished_before_close = self.finished
             self.closed = True
             return False
 
@@ -859,6 +863,7 @@ async def test_sdk_runner_cancel_bounded_when_enter_or_query_swallows_cancel(
                     await self.block.wait()
                 except asyncio.CancelledError:
                     await self.block.wait()
+                self.finished = True
 
         async def interrupt(self) -> None:
             self.interrupt_calls += 1
@@ -885,16 +890,26 @@ async def test_sdk_runner_cancel_bounded_when_enter_or_query_swallows_cancel(
     await asyncio.wait_for(client.started.wait(), timeout=5)
     started = time.monotonic()
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as caught:
         await asyncio.wait_for(task, timeout=1.0)
     elapsed = time.monotonic() - started
     try:
         assert elapsed < 0.35
         assert client.interrupt_calls == 1
+        # 外层仍有界返回；真正的退出交给后台等待被放弃任务结束。
+        assert client.closed is False
+        assert client.finished is False
+        cleanup = getattr(caught.value, "exit_cleanup", None)
+        assert isinstance(cleanup, asyncio.Task)
+        assert getattr(caught.value, "client_exited", None) is False
+        client.block.set()
+        await asyncio.wait_for(cleanup, timeout=1.0)
+        assert client.finished is True
+        assert client.finished_before_close is True
         assert client.closed is True
+        assert getattr(caught.value, "client_exited", None) is True
     finally:
         client.block.set()
-        await asyncio.sleep(0.02)
 
 
 async def test_sdk_runner_client_exited_false_when_exit_swallows_cancel(

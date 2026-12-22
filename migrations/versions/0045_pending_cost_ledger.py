@@ -7,6 +7,8 @@ Create Date: 2026-12-22
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -53,6 +55,31 @@ _PENDING_COST = sa.Table(
     ),
 )
 
+_PENDING_COST_EVENT = sa.Table(
+    "pending_cost_event",
+    sa.MetaData(),
+    sa.Column("task_id", sa.String(64), primary_key=True),
+    sa.Column("charge_key", sa.String(32), primary_key=True),
+    sa.Column("event_key", sa.String(64), primary_key=True),
+    sa.Column("chat_id", sa.String(128), nullable=False),
+    sa.Column("tokens", sa.Integer(), nullable=False, server_default="0"),
+    sa.Column("cache_read", sa.Integer(), nullable=False, server_default="0"),
+    sa.Column("cache_creation", sa.Integer(), nullable=False, server_default="0"),
+    sa.Column("incurred_at", sa.DateTime(timezone=True)),
+    sa.Column(
+        "created_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+    sa.Column(
+        "updated_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
+
 _EXPECTED_PENDING_COLUMNS = (
     "task_id",
     "charge_key",
@@ -64,6 +91,80 @@ _EXPECTED_PENDING_COLUMNS = (
     "created_at",
     "updated_at",
 )
+_EXPECTED_EVENT_COLUMNS = (
+    "task_id",
+    "charge_key",
+    "event_key",
+    "chat_id",
+    "tokens",
+    "cache_read",
+    "cache_creation",
+    "incurred_at",
+    "created_at",
+    "updated_at",
+)
+_CURRENT_TIME_PATTERN = re.compile(
+    r"(?:"
+    r"current_timestamp(?:\(\d+\))?"
+    r"|localtimestamp(?:\(\d+\))?"
+    r"|now\(\)"
+    r"|transaction_timestamp\(\)"
+    r"|statement_timestamp\(\)"
+    r"|clock_timestamp\(\)"
+    r"|datetime\('now'\)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_current_time_default(value: Any) -> bool:
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        encloses_all = True
+        for index, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            if depth == 0 and index != len(text) - 1:
+                encloses_all = False
+                break
+        if not encloses_all:
+            break
+        text = text[1:-1].strip()
+    text = text.split("::", 1)[0].strip()
+    normalized = " ".join(text.split())
+    return bool(_CURRENT_TIME_PATTERN.fullmatch(normalized))
+
+
+def _plain_chat_index(index: Any) -> bool:
+    if list(index.get("column_names") or []) != ["chat_id"]:
+        return False
+    if bool(index.get("unique")):
+        return False
+    if index.get("expressions"):
+        return False
+    for key, value in (index.get("dialect_options") or {}).items():
+        if key.endswith("_include"):
+            if value:
+                return False
+        elif value not in (None, [], (), {}, ""):
+            return False
+    return True
+
+
+def _event_key(
+    charge_key: str, tokens: int, cache_read: int, cache_creation: int
+) -> str:
+    if charge_key == "base":
+        return "base"
+    payload = f"{max(0, tokens)}:{max(0, cache_read)}:{max(0, cache_creation)}"
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
 
 
 def _has_table(name: str) -> bool:
@@ -166,8 +267,10 @@ def _validate_pending_cost_shape() -> None:
                 raise RuntimeError(
                     f"pending_cost.{name} 默认值不兼容：期望 0，实际 {value!r}"
                 )
-        if expected == "present" and value is None:
-            raise RuntimeError(f"pending_cost.{name} 缺少默认值")
+        if expected == "present" and not _is_current_time_default(value):
+            raise RuntimeError(
+                f"pending_cost.{name} 默认值不兼容：期望当前时间表达式，实际 {value!r}"
+            )
     pk = inspector.get_pk_constraint("pending_cost")
     pk_columns = list(pk.get("constrained_columns") or [])
     if len(pk_columns) != 2 or set(pk_columns) != {"task_id", "charge_key"}:
@@ -175,10 +278,99 @@ def _validate_pending_cost_shape() -> None:
             f"pending_cost 主键不兼容：期望 (task_id, charge_key)，实际 {pk_columns!r}"
         )
     indexes = inspector.get_indexes("pending_cost")
-    if not any(
-        list(index.get("column_names") or []) == ["chat_id"] for index in indexes
+    chat_indexes = [
+        index for index in indexes if "chat_id" in list(index.get("column_names") or [])
+    ]
+    if any(bool(index.get("unique")) for index in chat_indexes):
+        raise RuntimeError("pending_cost.chat_id 索引不能唯一")
+    constraints = inspector.get_unique_constraints("pending_cost") or []
+    if any(
+        "chat_id" in list(constraint.get("column_names") or [])
+        for constraint in constraints
     ):
-        raise RuntimeError("pending_cost 缺少 chat_id 索引")
+        raise RuntimeError("pending_cost.chat_id 不能有唯一约束")
+    if constraints or len(indexes) != 1 or not _plain_chat_index(indexes[0]):
+        raise RuntimeError("pending_cost 索引形状不兼容")
+
+
+def _validate_pending_cost_event_shape() -> None:
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    columns = {col["name"]: col for col in inspector.get_columns("pending_cost_event")}
+    missing = [name for name in _EXPECTED_EVENT_COLUMNS if name not in columns]
+    if missing:
+        raise RuntimeError(
+            "pending_cost_event 表结构不兼容：缺少列 " + ", ".join(missing)
+        )
+    extra = sorted(set(columns) - set(_EXPECTED_EVENT_COLUMNS))
+    if extra:
+        raise RuntimeError(
+            "pending_cost_event 表结构不兼容：多出列 " + ", ".join(extra)
+        )
+    expected_types = {
+        col.name: _type_name(col.type, bind.dialect)
+        for col in _PENDING_COST_EVENT.columns
+    }
+    for name in _EXPECTED_EVENT_COLUMNS:
+        actual_type = _type_name(columns[name].get("type"), bind.dialect)
+        if actual_type != expected_types[name]:
+            raise RuntimeError(
+                f"pending_cost_event.{name} 类型不兼容：期望 {expected_types[name]}，"
+                f"实际 {actual_type}"
+            )
+    nullable = {
+        "task_id": False,
+        "charge_key": False,
+        "event_key": False,
+        "chat_id": False,
+        "tokens": False,
+        "cache_read": False,
+        "cache_creation": False,
+        "incurred_at": True,
+        "created_at": False,
+        "updated_at": False,
+    }
+    for name, expected_nullable in nullable.items():
+        if bool(columns[name].get("nullable")) != expected_nullable:
+            raise RuntimeError(
+                f"pending_cost_event.{name} 可空性不兼容："
+                f"期望 nullable={expected_nullable}，"
+                f"实际 {columns[name].get('nullable')}"
+            )
+    for name in _EXPECTED_EVENT_COLUMNS:
+        value = columns[name].get("default")
+        if name in {"task_id", "charge_key", "event_key", "chat_id", "incurred_at"}:
+            if value is not None:
+                raise RuntimeError(
+                    f"pending_cost_event.{name} 默认值不兼容："
+                    f"期望无默认值，实际 {value!r}"
+                )
+        elif name in {"tokens", "cache_read", "cache_creation"}:
+            normalized = (
+                str(value).strip().strip("'\"").split("::", 1)[0].strip("'\"")
+                if value is not None
+                else ""
+            )
+            if normalized != "0":
+                raise RuntimeError(
+                    f"pending_cost_event.{name} 默认值不兼容：期望 0，实际 {value!r}"
+                )
+        elif not _is_current_time_default(value):
+            raise RuntimeError(
+                f"pending_cost_event.{name} 默认值不兼容："
+                f"期望当前时间表达式，实际 {value!r}"
+            )
+    pk = inspector.get_pk_constraint("pending_cost_event")
+    pk_columns = list(pk.get("constrained_columns") or [])
+    if len(pk_columns) != 3 or set(pk_columns) != {
+        "task_id",
+        "charge_key",
+        "event_key",
+    }:
+        raise RuntimeError(
+            "pending_cost_event 主键不兼容："
+            f"期望 (task_id, charge_key, event_key)，实际 {pk_columns!r}"
+        )
 
 
 def _row_time(value: object, fallback: datetime) -> datetime:
@@ -190,6 +382,13 @@ def _row_time(value: object, fallback: datetime) -> datetime:
         except ValueError:
             pass
     return fallback
+
+
+def _comparable_time(value: object, fallback: datetime) -> datetime:
+    parsed = _row_time(value, fallback)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _backfill() -> None:
@@ -222,52 +421,101 @@ def _backfill() -> None:
                 {"last_id": last_id, "limit": _BATCH_SIZE},
             ).all()
         if not rows:
-            return
+            break
         batch_ids = [str(row[0]) for row in rows]
-        existing: dict[str, tuple[int, int, int]] = {}
+        existing: dict[str, list[dict[str, Any]]] = {}
         # 分块查询已有台账，避免一次性把全部键载入内存。
-        for start in range(0, len(batch_ids), 500):
-            chunk = batch_ids[start : start + 500]
+        for start_index in range(0, len(batch_ids), 500):
+            chunk = batch_ids[start_index : start_index + 500]
             placeholders = ", ".join(f":id_{index}" for index in range(len(chunk)))
             params = {f"id_{index}": value for index, value in enumerate(chunk)}
             params["charge_key"] = "base"
             found = bind.execute(
                 sa.text(
-                    "SELECT task_id, tokens, cache_read, cache_creation "
-                    "FROM pending_cost WHERE charge_key = :charge_key "
-                    f"AND task_id IN ({placeholders})"
+                    "SELECT task_id, charge_key, chat_id, tokens, cache_read, "
+                    "cache_creation, incurred_at "
+                    "FROM pending_cost "
+                    f"WHERE task_id IN ({placeholders})"
                 ),
                 params,
             ).all()
             for found_row in found:
-                existing[str(found_row[0])] = (
-                    max(0, int(found_row[1] or 0)),
-                    max(0, int(found_row[2] or 0)),
-                    max(0, int(found_row[3] or 0)),
+                existing.setdefault(str(found_row[0]), []).append(
+                    {
+                        "charge_key": str(found_row[1]),
+                        "chat_id": str(found_row[2]),
+                        "tokens": max(0, int(found_row[3] or 0)),
+                        "cache_read": max(0, int(found_row[4] or 0)),
+                        "cache_creation": max(0, int(found_row[5] or 0)),
+                        "incurred_at": found_row[6],
+                    }
                 )
         pending: list[dict[str, Any]] = []
         for row in rows:
             task_id = str(row[0])
-            values = (
+            total = (
                 max(0, int(row[2] or 0)),
                 max(0, int(row[3] or 0)),
                 max(0, int(row[4] or 0)),
             )
-            if task_id in existing:
-                if existing[task_id] != values:
+            delegate_chat = str(row[1])
+            delegate_incurred = _comparable_time(row[5], now)
+            entries = existing.get(task_id, [])
+            base = next(
+                (item for item in entries if item["charge_key"] == "base"), None
+            )
+            others = [item for item in entries if item["charge_key"] != "base"]
+            other = tuple(
+                sum(int(item[column]) for item in others)
+                for column in ("tokens", "cache_read", "cache_creation")
+            )
+            expected_base = tuple(
+                max(0, total[index] - other[index]) for index in range(3)
+            )
+            for item in entries:
+                if item["chat_id"] != delegate_chat:
                     raise RuntimeError(
                         f"pending_cost 已有台账与 delegate_task 不一致：{task_id} "
-                        f"期望 {values}，实际 {existing[task_id]}"
+                        f"chat_id 期望 {delegate_chat}，实际 {item['chat_id']}"
+                    )
+            if (
+                tuple(expected_base[index] + other[index] for index in range(3))
+                != total
+            ):
+                raise RuntimeError(
+                    f"pending_cost 已有台账与 delegate_task 合计不一致：{task_id} "
+                    f"期望 {total}，台账合计 {expected_base} + {other}"
+                )
+            if base is not None:
+                actual = (
+                    int(base["tokens"]),
+                    int(base["cache_read"]),
+                    int(base["cache_creation"]),
+                )
+                if actual != expected_base:
+                    raise RuntimeError(
+                        f"pending_cost 已有台账与 delegate_task 不一致：{task_id} "
+                        f"期望 {expected_base}，实际 {actual}"
+                    )
+                if base["incurred_at"] is None:
+                    raise RuntimeError(
+                        f"pending_cost 已有台账与 delegate_task 不一致：{task_id} "
+                        "incurred_at 缺失"
+                    )
+                if _comparable_time(base["incurred_at"], now) != delegate_incurred:
+                    raise RuntimeError(
+                        f"pending_cost 已有台账与 delegate_task 不一致：{task_id} "
+                        "incurred_at 不一致"
                     )
                 continue
             pending.append(
                 {
                     "task_id": task_id,
                     "charge_key": "base",
-                    "chat_id": str(row[1]),
-                    "tokens": values[0],
-                    "cache_read": values[1],
-                    "cache_creation": values[2],
+                    "chat_id": delegate_chat,
+                    "tokens": expected_base[0],
+                    "cache_read": expected_base[1],
+                    "cache_creation": expected_base[2],
                     "incurred_at": _row_time(row[5], now),
                     "created_at": now,
                     "updated_at": now,
@@ -276,6 +524,66 @@ def _backfill() -> None:
         if pending:
             bind.execute(_PENDING_COST.insert(), pending)
         last_id = batch_ids[-1]
+    _backfill_events(bind, now)
+
+
+def _backfill_events(bind: Any, now: datetime) -> None:
+    """为旧台账聚合行补齐增量事件身份，孤立未结算任务也保留。"""
+    last_task: str | None = None
+    last_key: str | None = None
+    while True:
+        order_filter = ""
+        params: dict[str, Any] = {"limit": _BATCH_SIZE}
+        if last_task is not None and last_key is not None:
+            order_filter = (
+                "AND (p.task_id > :last_task OR "
+                "(p.task_id = :last_task AND p.charge_key > :last_key)) "
+            )
+            params["last_task"] = last_task
+            params["last_key"] = last_key
+        rows = bind.execute(
+            sa.text(
+                "SELECT p.task_id, p.charge_key, p.chat_id, p.tokens, "
+                "p.cache_read, p.cache_creation, p.incurred_at, p.created_at "
+                "FROM pending_cost p "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM pending_cost_event e "
+                "WHERE e.task_id = p.task_id AND e.charge_key = p.charge_key"
+                ") "
+                f"{order_filter}"
+                "ORDER BY p.task_id, p.charge_key LIMIT :limit"
+            ),
+            params,
+        ).all()
+        if not rows:
+            return
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            task_id = str(row[0])
+            charge_key = str(row[1])
+            tokens = max(0, int(row[3] or 0))
+            cache_read = max(0, int(row[4] or 0))
+            cache_creation = max(0, int(row[5] or 0))
+            created_at = _row_time(row[7], now)
+            events.append(
+                {
+                    "task_id": task_id,
+                    "charge_key": charge_key,
+                    "event_key": _event_key(
+                        charge_key, tokens, cache_read, cache_creation
+                    ),
+                    "chat_id": str(row[2]),
+                    "tokens": tokens,
+                    "cache_read": cache_read,
+                    "cache_creation": cache_creation,
+                    "incurred_at": _row_time(row[6], created_at),
+                    "created_at": created_at,
+                    "updated_at": now,
+                }
+            )
+            last_task = task_id
+            last_key = charge_key
+        bind.execute(_PENDING_COST_EVENT.insert(), events)
 
 
 def upgrade() -> None:
@@ -284,9 +592,15 @@ def upgrade() -> None:
         _validate_pending_cost_shape()
     else:
         _PENDING_COST.create(bind=op.get_bind(), checkfirst=True)
+    if _has_table("pending_cost_event"):
+        _validate_pending_cost_event_shape()
+    else:
+        _PENDING_COST_EVENT.create(bind=op.get_bind(), checkfirst=True)
     _backfill()
 
 
 def downgrade() -> None:
+    if _has_table("pending_cost_event"):
+        op.drop_table("pending_cost_event")
     if _has_table("pending_cost"):
         op.drop_table("pending_cost")

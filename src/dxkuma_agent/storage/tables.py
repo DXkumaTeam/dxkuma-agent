@@ -448,6 +448,22 @@ pending_cost = Table(
     _updated(),
 )
 
+# 待记账台账的增量事件明细：每条事件带稳定身份，台账聚合与结算成本行都由它派生。
+pending_cost_event = Table(
+    "pending_cost_event",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("event_key", String(64), primary_key=True),
+    Column("chat_id", String(128), nullable=False),
+    Column("tokens", Integer, nullable=False, server_default="0"),
+    Column("cache_read", Integer, nullable=False, server_default="0"),
+    Column("cache_creation", Integer, nullable=False, server_default="0"),
+    Column("incurred_at", DateTime(timezone=True)),
+    _created(),
+    _updated(),
+)
+
 scheduled_job = Table(
     "scheduled_job",
     metadata,

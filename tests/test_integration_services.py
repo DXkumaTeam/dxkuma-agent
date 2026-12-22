@@ -2169,6 +2169,19 @@ async def test_postgres_0045_validates_columns_and_pending_cost_ledger() -> None
                 ledger["cache_creation"],
             ) == ("t1", "base", "c1", 42, 5, 3)
             assert ledger["incurred_at"].date().isoformat() == "2026-12-20"
+            event = await conn.fetchrow(
+                "SELECT task_id, charge_key, event_key, chat_id, tokens, "
+                "cache_read, cache_creation FROM pending_cost_event "
+                "WHERE task_id = 't1' AND charge_key = 'base'"
+            )
+            assert event is not None
+            assert (
+                event["event_key"],
+                event["chat_id"],
+                event["tokens"],
+                event["cache_read"],
+                event["cache_creation"],
+            ) == ("base", "c1", 42, 5, 3)
         finally:
             await conn.close()
         ok, err = await _pg_alembic("downgrade", "0044", schema)
@@ -2179,7 +2192,11 @@ async def test_postgres_0045_validates_columns_and_pending_cost_ledger() -> None
             exists = await conn.fetchval(
                 "SELECT to_regclass('pending_cost') IS NOT NULL"
             )
+            event_exists = await conn.fetchval(
+                "SELECT to_regclass('pending_cost_event') IS NOT NULL"
+            )
             assert exists is False
+            assert event_exists is False
         finally:
             await conn.close()
         # 0045 校验在旧库同名列不兼容时不能静默成功。
@@ -2268,13 +2285,116 @@ async def test_postgres_orphan_pending_cost_ledger_absorbs_concurrent_append(
         ]
         release.set()
         await asyncio.wait_for(flush, timeout=10)
-        used = await cost.used_tokens("delegate")
+        from sqlalchemy import select
+
+        from dxkuma_agent.storage.tables import cost as cost_t
+
+        async with db.session() as s:
+            usage_rows = (
+                (await s.execute(select(cost_t).where(cost_t.c.task_id == task_id)))
+                .mappings()
+                .all()
+            )
+        used = sum(int(row["tokens"] or 0) for row in usage_rows)
         remaining = await store.pending_cost_entries(task_id=task_id)
     finally:
         release.set()
         await db.dispose()
     assert used == 13
     assert remaining == []
+
+
+async def test_postgres_pending_cost_event_protocol_roundtrip() -> None:
+    from sqlalchemy import delete, select
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.tables import cost as cost_t
+    from dxkuma_agent.storage.tables import delegate_task as delegate_t
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    store = SqlDelegate(db)
+    cost = SqlCost(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+
+    async def make_orphan() -> tuple[str, str]:
+        chat_id = f"pg-events-{uuid.uuid4().hex[:8]}"
+        task_id = await store.create(chat_id, "孤立任务")
+        async with db.transaction() as s:
+            await s.execute(delete(delegate_t).where(delegate_t.c.id == task_id))
+        return chat_id, task_id
+
+    async def task_tokens(task_id: str) -> int:
+        async with db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(cost_t.c.tokens).where(cost_t.c.task_id == task_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return sum(int(value or 0) for value in rows)
+
+    try:
+        chat_a, task_a = await make_orphan()
+        assert await asyncio.gather(
+            store.add_pending_cost(
+                task_a,
+                tokens=9,
+                chat_id=chat_a,
+                cost_key="late",
+                event_key="event-a-1",
+            ),
+            store.add_pending_cost(
+                task_a,
+                tokens=4,
+                chat_id=chat_a,
+                cost_key="late",
+                event_key="event-a-2",
+            ),
+        ) == [True, True]
+        entries = await store.pending_cost_entries(task_id=task_a)
+        assert [(entry["tokens"], entry["charge_key"]) for entry in entries] == [
+            (13, "late")
+        ]
+        await delegator.flush_pending_callbacks(chat_a)
+        assert await store.pending_cost_entries(task_id=task_a) == []
+        assert await task_tokens(task_a) == 13
+
+        chat_b, task_b = await make_orphan()
+        assert await store.add_pending_cost(
+            task_b, tokens=9, chat_id=chat_b, cost_key="late"
+        )
+        await delegator.flush_pending_callbacks(chat_b)
+        assert await task_tokens(task_b) == 9
+        assert await store.add_pending_cost(
+            task_b, tokens=4, chat_id=chat_b, cost_key="late"
+        )
+        await delegator.flush_pending_callbacks(chat_b)
+        assert await task_tokens(task_b) == 13
+
+        chat_c, task_c = await make_orphan()
+        for tokens in (9, 4, 9):
+            assert await store.add_pending_cost(
+                task_c, tokens=tokens, chat_id=chat_c, cost_key="late"
+            )
+        entries = await store.pending_cost_entries(task_id=task_c)
+        assert [entry["tokens"] for entry in entries] == [13]
+        await delegator.flush_pending_callbacks(chat_c)
+        assert await store.pending_cost_entries(task_id=task_c) == []
+        assert await task_tokens(task_c) == 13
+    finally:
+        await db.dispose()
 
 
 async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
@@ -2289,6 +2409,11 @@ async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
             "match",
             "mismatch",
             "roundtrip",
+            "unique_chat",
+            "bad_default",
+            "chat_mismatch",
+            "incurred_mismatch",
+            "bad_event",
         )
     }
     admin = await asyncpg.connect(admin_url)
@@ -2360,8 +2485,8 @@ async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
                 "('t1', 'c1', 'p', 'done', 42, 5, 3, 0, "
                 "'2026-12-20 12:00:00+00')",
                 "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
-                "tokens, cache_read, cache_creation) VALUES "
-                f"('t1', 'base', 'c1', {tokens}, 5, 3)",
+                "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                f"('t1', 'base', 'c1', {tokens}, 5, 3, '2026-12-20 12:00:00+00')",
             )
             ok, err = await _pg_alembic("upgrade", "0045", schema)
             if key == "match":
@@ -2378,6 +2503,61 @@ async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
             else:
                 assert not ok
                 assert "t1" in err or "不一致" in err
+
+        ok, err = await _pg_alembic("upgrade", "0044", names["unique_chat"])
+        assert ok, err
+        await execute(
+            names["unique_chat"],
+            "DROP INDEX ix_pending_cost_chat_id",
+            "CREATE UNIQUE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)",
+        )
+        ok, err = await _pg_alembic("upgrade", "0045", names["unique_chat"])
+        assert not ok
+        assert "chat_id" in err
+
+        ok, err = await _pg_alembic("upgrade", "0044", names["bad_default"])
+        assert ok, err
+        await execute(
+            names["bad_default"],
+            "ALTER TABLE pending_cost ALTER COLUMN created_at "
+            "SET DEFAULT '2001-01-01 00:00:00+00'",
+        )
+        ok, err = await _pg_alembic("upgrade", "0045", names["bad_default"])
+        assert not ok
+        assert "created_at" in err
+
+        for key, target_chat, incurred in (
+            ("chat_mismatch", "other", "2026-12-20 12:00:00+00"),
+            ("incurred_mismatch", "c1", "2026-12-19 12:00:00+00"),
+        ):
+            schema = names[key]
+            ok, err = await _pg_alembic("upgrade", "0044", schema)
+            assert ok, err
+            await execute(
+                schema,
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, "
+                "cost_tokens, cost_cache_read, cost_cache_creation, "
+                "forget_version, updated_at) VALUES "
+                "('t1', 'c1', 'p', 'done', 42, 5, 3, 0, "
+                "'2026-12-20 12:00:00+00')",
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                f"('t1', 'base', '{target_chat}', 42, 5, 3, '{incurred}')",
+            )
+            ok, err = await _pg_alembic("upgrade", "0045", schema)
+            assert not ok
+            assert "t1" in err or "不一致" in err
+
+        ok, err = await _pg_alembic("upgrade", "0044", names["bad_event"])
+        assert ok, err
+        await execute(
+            names["bad_event"],
+            "DROP TABLE pending_cost_event",
+            "CREATE TABLE pending_cost_event (task_id VARCHAR(64))",
+        )
+        ok, err = await _pg_alembic("upgrade", "0045", names["bad_event"])
+        assert not ok
+        assert "pending_cost_event" in err
 
         schema = names["roundtrip"]
         ok, err = await _pg_alembic("upgrade", "0042", schema)

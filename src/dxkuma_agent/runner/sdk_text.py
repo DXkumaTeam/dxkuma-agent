@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 USAGE_KEYS = (
@@ -20,6 +21,7 @@ class Usage:
     output: int = 0
     cache_creation: int = 0
     cache_read: int = 0
+    occurred_at: datetime | None = None
 
     @property
     def total(self) -> int:
@@ -38,6 +40,7 @@ class RunText(str):
     tokens: int
     cache_read: int
     cache_creation: int
+    occurred_at: datetime | None
 
     def __new__(
         cls,
@@ -46,11 +49,13 @@ class RunText(str):
         *,
         cache_read: int = 0,
         cache_creation: int = 0,
+        occurred_at: datetime | None = None,
     ) -> RunText:
         obj = super().__new__(cls, text)
         obj.tokens = tokens
         obj.cache_read = cache_read
         obj.cache_creation = cache_creation
+        obj.occurred_at = occurred_at
         return obj
 
 
@@ -73,12 +78,20 @@ def usage_tokens(message: Any) -> int:
 
 
 async def collect_text(
-    messages: AsyncIterator[Any], *, usage: Usage | None = None
+    messages: AsyncIterator[Any],
+    *,
+    usage: Usage | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> RunText:
     parts: list[str] = []
     totals = usage if usage is not None else Usage()
     async for message in messages:
-        totals.add(usage_split(message))
+        split = usage_split(message)
+        if clock is not None and (
+            split.total or split.cache_read or split.cache_creation
+        ):
+            totals.occurred_at = clock()
+        totals.add(split)
         for block in getattr(message, "content", None) or []:
             text = getattr(block, "text", None)
             if text:
@@ -88,4 +101,5 @@ async def collect_text(
         totals.total,
         cache_read=totals.cache_read,
         cache_creation=totals.cache_creation,
+        occurred_at=totals.occurred_at,
     )

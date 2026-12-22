@@ -24,6 +24,7 @@ from dxkuma_agent.runner.workspace import ensure as ensure_workspace
 from dxkuma_agent.runner.workspace import ensure_delegate as ensure_delegate_workspace
 from dxkuma_agent.storage import delegate as delegate_store
 from dxkuma_agent.storage.callbacks import SqlCallbacks
+from dxkuma_agent.storage.cost import ledger_cost_key, usage_event_key
 from dxkuma_agent.storage.delegate import SqlDelegate
 
 Runner = Callable[[str, str], Awaitable[str]]
@@ -78,6 +79,8 @@ def _attach_usage(exc: BaseException, usage: Usage) -> None:
     target.cache_read = usage.cache_read
     target.cache_creation = usage.cache_creation
     target.usage = usage
+    if usage.occurred_at is not None:
+        target.occurred_at = usage.occurred_at
 
 
 def _silence_reader(reader: asyncio.Task[Any]) -> None:
@@ -103,6 +106,23 @@ async def _wait_task_until(task: asyncio.Future[Any], limit: float) -> bool:
             # 外层重复取消打断收尾时继续等本步骤截止；不能丢掉迟到用量登记。
             continue
     return True
+
+
+async def _wait_task_uncancellable(task: asyncio.Task[Any]) -> None:
+    """等待任务自然结束；重复取消只记录请求，不打断已取得事实的落库。"""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                break
+            continue
+        except BaseException:
+            if task.done():
+                break
+    if task.done() and not task.cancelled():
+        with suppress(BaseException):
+            task.exception()
 
 
 async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
@@ -158,11 +178,11 @@ async def _exit_client_bounded(client: Any) -> bool:
     return error is None
 
 
-async def _abandon_task(task: asyncio.Task[Any]) -> None:
-    """取消并有限等待建连/初始 query 任务，吞取消时也不再阻塞外层。"""
+async def _abandon_task(task: asyncio.Task[Any]) -> bool:
+    """取消并有限等待建连/初始 query 任务；返回任务是否已实际结束。"""
     if task.done():
         _silence_reader(task)
-        return
+        return True
     task.cancel()
     timeout = max(
         0.01,
@@ -173,8 +193,22 @@ async def _abandon_task(task: asyncio.Task[Any]) -> None:
             SDK_LATE_RESULT_TIMEOUT,
         ),
     )
-    await _wait_task_until(task, timeout)
+    finished = await _wait_task_until(task, timeout)
     _silence_reader(task)
+    return finished
+
+
+async def _exit_after_abandoned_task(
+    client: Any,
+    task: asyncio.Task[Any],
+    target: BaseException | None,
+) -> None:
+    """等待被放弃的建连/query 真正结束后再退出客户端，避免操作落到已关闭客户端。"""
+    with suppress(BaseException):
+        await task
+    exited = await _exit_client_bounded(client)
+    if target is not None:
+        cast("Any", target).client_exited = exited
 
 
 class _CostFields(TypedDict, total=False):
@@ -324,6 +358,27 @@ def sdk_runner(
         query_task: asyncio.Task[Any] | None = None
         current_exc: BaseException | None = None
         phase = "enter"
+
+        async def abandon_or_handoff(task: asyncio.Task[Any] | None) -> None:
+            nonlocal exit_handed_off
+            if task is None or task.done():
+                return
+            finished = await _abandon_task(task)
+            if finished or exit_handed_off:
+                return
+            exit_handed_off = True
+            if current_exc is not None:
+                cast("Any", current_exc).client_exited = False
+                cast("Any", current_exc).abandoned_task = task
+            cleanup = asyncio.create_task(
+                _exit_after_abandoned_task(client, task, current_exc)
+            )
+            if current_exc is not None:
+                cast("Any", current_exc).exit_cleanup = cleanup
+            cleanup.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+
         try:
             try:
                 enter_task = asyncio.create_task(client.__aenter__())
@@ -333,7 +388,11 @@ def sdk_runner(
                 await asyncio.shield(query_task)
                 phase = "reader"
                 reader = asyncio.create_task(
-                    collect_text(client.receive_response(), usage=usage)
+                    collect_text(
+                        client.receive_response(),
+                        usage=usage,
+                        clock=lambda: datetime.now(UTC),
+                    )
                 )
                 # 外层取消不直接取消后台读取器：先显式 interrupt，再等待它
                 # 消费 interrupt 收束的最终 result，补齐其中携带的用量。
@@ -341,10 +400,9 @@ def sdk_runner(
             except asyncio.CancelledError as exc:
                 current_exc = exc
                 if phase == "enter":
-                    if enter_task is not None and not enter_task.done():
-                        await _abandon_task(enter_task)
+                    await abandon_or_handoff(enter_task)
                 elif query_task is not None and not query_task.done():
-                    await _abandon_task(query_task)
+                    await abandon_or_handoff(query_task)
                 await _cancel_sdk_call(client, reader, exc, usage)
                 _attach_usage(exc, usage)
                 usage_task = getattr(exc, "usage_task", None)
@@ -355,9 +413,9 @@ def sdk_runner(
             except Exception as exc:
                 current_exc = exc
                 if enter_task is not None and not enter_task.done():
-                    await _abandon_task(enter_task)
+                    await abandon_or_handoff(enter_task)
                 if query_task is not None and not query_task.done():
-                    await _abandon_task(query_task)
+                    await abandon_or_handoff(query_task)
                 if reader is not None and not reader.done():
                     await _cancel_reader_bounded(reader)
                 _attach_usage(exc, usage)
@@ -535,52 +593,78 @@ class Delegator:
             for snapshot in entries:
                 charge_key = str(snapshot["charge_key"])
                 initial = self._pending_cost_values(snapshot) or (0, 0, 0)
-                occurred_at = (
+                fallback_at = (
                     snapshot.get("incurred_at")
                     or row.get("updated_at")
                     or row.get("created_at")
                 )
-                if any(initial):
+                events = await self._db.pending_cost_events(
+                    task_id, charge_key, session=session
+                )
+                if not events:
+                    events = [
+                        {
+                            "task_id": task_id,
+                            "charge_key": charge_key,
+                            "event_key": (
+                                "base"
+                                if charge_key == "base"
+                                else usage_event_key(*initial)
+                            ),
+                            "chat_id": snapshot.get("chat_id") or chat_id,
+                            "tokens": initial[0],
+                            "cache_read": initial[1],
+                            "cache_creation": initial[2],
+                            "incurred_at": fallback_at,
+                        }
+                    ]
+
+                async def pay(
+                    event: dict[str, Any],
+                    charge_key: str = charge_key,
+                    fallback_at: datetime | None = fallback_at,
+                ) -> bool:
+                    values = self._pending_cost_values(event) or (0, 0, 0)
+                    if not any(values):
+                        return True
                     if self._cost is None:
                         return False
+                    event_key = str(event["event_key"])
                     await self._cost.add(
                         "delegate",
                         amount=0.0,
-                        tokens=initial[0],
-                        cache_read=initial[1],
-                        cache_creation=initial[2],
-                        chat_id=chat_id,
+                        tokens=values[0],
+                        cache_read=values[1],
+                        cache_creation=values[2],
+                        chat_id=str(event.get("chat_id") or chat_id),
                         task_id=task_id,
-                        cost_key=charge_key,
-                        occurred_at=occurred_at,
+                        cost_key=ledger_cost_key(charge_key, event_key),
+                        occurred_at=event.get("incurred_at") or fallback_at,
                         session=session,
                     )
-                # 成本写入可能阻塞；写完后在行锁下复核台账，吸收等待期间
-                # 追加的增量并再次覆盖同一确定性成本行后再清除。
+                    return True
+
+                settled_keys: set[str] = set()
+                for event in events:
+                    if not await pay(event):
+                        return False
+                    settled_keys.add(str(event["event_key"]))
+                # 成本写入可能阻塞；写完后锁住聚合行并吸收等待期间追加的
+                # 增量事件，逐事件用稳定成本键再次写入后再清账。
                 latest = await self._db.lock_pending_entry(
                     task_id, charge_key, session=session
                 )
-                latest_values = (
-                    self._pending_cost_values(latest) or (0, 0, 0)
-                    if latest is not None
-                    else (0, 0, 0)
-                )
-                if latest is not None and latest_values != initial:
-                    if any(latest_values):
-                        if self._cost is None:
+                if latest is not None:
+                    latest_events = await self._db.pending_cost_events(
+                        task_id, charge_key, session=session
+                    )
+                    for event in latest_events:
+                        event_key = str(event["event_key"])
+                        if event_key in settled_keys:
+                            continue
+                        if not await pay(event):
                             return False
-                        await self._cost.add(
-                            "delegate",
-                            amount=0.0,
-                            tokens=latest_values[0],
-                            cache_read=latest_values[1],
-                            cache_creation=latest_values[2],
-                            chat_id=chat_id,
-                            task_id=task_id,
-                            cost_key=charge_key,
-                            occurred_at=latest.get("incurred_at") or occurred_at,
-                            session=session,
-                        )
+                        settled_keys.add(event_key)
                 await self._db.clear_pending_charge(
                     task_id, charge_key, session=session
                 )
@@ -739,6 +823,7 @@ class Delegator:
         *,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
         wait: bool = True,
+        forget_version: int | None = None,
     ) -> CancelStatus:
         local_task: asyncio.Task[None] | None = None
         task_id: str | None = None
@@ -746,7 +831,12 @@ class Delegator:
             task = self._tasks.get(chat_id)
             local_id = self._ids.get(chat_id)
             if task is not None and not task.done() and local_id is not None:
-                requested = await self._db.request_cancel(local_id, guard=guard)
+                requested = await self._db.request_cancel(
+                    local_id,
+                    guard=guard,
+                    chat_id=chat_id,
+                    forget_version=forget_version,
+                )
                 if not requested:
                     current = await self._db.by_id(local_id)
                     if current is None:
@@ -760,7 +850,12 @@ class Delegator:
                 if row is None:
                     return CancelStatus.NONE
                 task_id = row["id"]
-                requested = await self._db.request_cancel(task_id, guard=guard)
+                requested = await self._db.request_cancel(
+                    task_id,
+                    guard=guard,
+                    chat_id=chat_id,
+                    forget_version=forget_version,
+                )
                 if not requested:
                     current = await self._db.by_id(task_id)
                     if current is None:
@@ -964,31 +1059,52 @@ class Delegator:
             self._work_inner(chat_id, task_id, prompt, finalizing, stop_decided)
         )
         lost_wait = asyncio.create_task(lost.wait())
-        try:
-            await asyncio.wait({inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED)
-            if lost.is_set():
-                if not inner.done():
-                    stop_decided.set()
-                    inner.cancel()
-                    await self._request_stop(task_id)
-                with suppress(BaseException):
-                    await inner
-            else:
-                await inner
-        finally:
-            lost_wait.cancel()
-            with suppress(asyncio.CancelledError):
-                await lost_wait
+        stop_sent = False
+
+        async def stop_inner() -> None:
+            nonlocal stop_sent
+            stop_decided.set()
             if not inner.done():
-                stop_decided.set()
                 inner.cancel()
-                await self._request_stop(task_id)
-                with suppress(BaseException):
-                    await inner
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
-            delegate_store.unregister_delegate_execution(task_id)
+            if not stop_sent:
+                stop_sent = True
+                # 重复取消不得打断停止请求落库。
+                await _wait_task_uncancellable(
+                    asyncio.create_task(self._request_stop(task_id))
+                )
+
+        try:
+            try:
+                await asyncio.wait(
+                    {inner, lost_wait}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError:
+                await stop_inner()
+            else:
+                if lost.is_set() and not inner.done():
+                    await stop_inner()
+            while not inner.done():
+                try:
+                    await asyncio.shield(inner)
+                except asyncio.CancelledError:
+                    await stop_inner()
+                except BaseException:
+                    if inner.done():
+                        break
+        finally:
+            try:
+                lost_wait.cancel()
+                await _wait_task_uncancellable(lost_wait)
+                if not inner.done():
+                    await stop_inner()
+                    await _wait_task_uncancellable(inner)
+                elif not inner.cancelled():
+                    with suppress(BaseException):
+                        inner.exception()
+            finally:
+                heartbeat.cancel()
+                await _wait_task_uncancellable(heartbeat)
+                delegate_store.unregister_delegate_execution(task_id)
 
     async def _admit(self, chat_id: str, task_id: str) -> bool:
         async with self._db.transaction() as session:
@@ -1185,14 +1301,43 @@ class Delegator:
                             )
 
     async def _emit_audit(self, kind: str, **fields: Any) -> bool:
+        audit_fields = {
+            name: fields[name]
+            for name in (
+                "chat_id",
+                "task_id",
+                "tokens",
+                "cache_read",
+                "cache_creation",
+            )
+            if name in fields
+        }
+        reason = fields.get("reason")
+        if isinstance(reason, str) and ":" in reason:
+            error_type = reason.split(":", 1)[0].strip()
+            if error_type.isidentifier():
+                audit_fields["error_type"] = error_type
         if self._audit is not None:
             try:
                 await self._audit.write(kind, **fields)
                 return True
-            except Exception:
-                logger.warning("delegate audit write failed: %s", kind, exc_info=True)
+            except Exception as exc:
+                # 只记录稳定身份/用量字段与异常类型，避免把底层异常参数
+                # （可能含连接串或业务文本）写进日志。
+                audit_fields["error_type"] = type(exc).__name__
+                logger.warning(
+                    "delegate audit write failed: %s %s",
+                    kind,
+                    audit_fields,
+                    extra=audit_fields,
+                )
                 return False
-        logger.warning("delegate audit unavailable: %s %s", kind, fields)
+        logger.warning(
+            "delegate audit unavailable: %s %s",
+            kind,
+            audit_fields,
+            extra=audit_fields,
+        )
         return False
 
     async def _report_cost_failure(
@@ -1272,6 +1417,8 @@ class Delegator:
         cache_creation = max(0, final_creation - base_creation)
         if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
             return
+        event_key = uuid.uuid4().hex
+        event_at = getattr(exc, "occurred_at", None) or occurred_at
         try:
             await self._cost.add(
                 "delegate",
@@ -1281,8 +1428,8 @@ class Delegator:
                 cache_creation=cache_creation,
                 chat_id=chat_id,
                 task_id=task_id,
-                cost_key="late",
-                occurred_at=occurred_at,
+                cost_key=ledger_cost_key("late", event_key),
+                occurred_at=event_at,
             )
         except Exception as err:
             persisted = False
@@ -1294,13 +1441,17 @@ class Delegator:
                     cache_creation=cache_creation,
                     chat_id=chat_id,
                     cost_key="late",
-                    incurred_at=occurred_at,
+                    incurred_at=event_at,
+                    event_key=event_key,
                 )
             except Exception as pending_err:
                 await self._emit_audit(
                     "delegate_cost_pending_failed",
                     chat_id=chat_id,
                     task_id=task_id,
+                    tokens=tokens,
+                    cache_read=cache_read,
+                    cache_creation=cache_creation,
                     reason=f"{type(pending_err).__name__}: {pending_err}"[:300],
                 )
             await self._report_cost_failure(
@@ -1404,6 +1555,7 @@ class Delegator:
         usage: tuple[int, int, int] = (0, 0, 0)
         occurred_at: datetime | None = None
         charge_attempted = False
+        charged = False
         try:
             if not await self._admit(chat_id, task_id):
                 return
@@ -1417,9 +1569,8 @@ class Delegator:
                     finally:
                         _current_generation.reset(token)
                 except Exception as exc:
-                    occurred_at = datetime.now(UTC)
+                    occurred_at = getattr(exc, "occurred_at", None) or datetime.now(UTC)
                     usage = self._usage_values(exc)
-                    charged = False
                     charge_attempted = True
                     with suppress(Exception):
                         charged = await self._charge_tokens(
@@ -1442,9 +1593,8 @@ class Delegator:
                         cost_incurred_at=occurred_at,
                     )
                     return
-                occurred_at = datetime.now(UTC)
+                occurred_at = getattr(result, "occurred_at", None) or datetime.now(UTC)
                 usage = self._usage_values(result)
-                charged = False
                 charge_attempted = True
                 with suppress(Exception):
                     charged = await self._charge_tokens(
@@ -1484,31 +1634,33 @@ class Delegator:
         except asyncio.CancelledError as exc:
             if not any(usage):
                 usage = self._usage_values(exc)
-            at = occurred_at or datetime.now(UTC)
+            at = occurred_at or getattr(exc, "occurred_at", None) or datetime.now(UTC)
             occurred_at = at
-            charged = False
             if not charge_attempted:
                 charge_attempted = True
                 try:
-                    with suppress(Exception):
-                        charged = await self._charge_tokens(
-                            chat_id,
-                            task_id,
-                            exc,
-                            values=usage,
-                            occurred_at=at,
-                        )
+                    charged = await self._charge_tokens(
+                        chat_id,
+                        task_id,
+                        exc,
+                        values=usage,
+                        occurred_at=at,
+                    )
                 except asyncio.CancelledError:
                     charged = False
             self._schedule_late_usage(chat_id, task_id, exc, usage, occurred_at=at)
             cost_pending = usage if not charged and any(usage) else None
-            await self._db.finish(
-                task_id,
-                state="cancelled",
-                result=None,
-                owner_id=self._instance_id,
-                chat_id=chat_id,
-                cost_incurred_at=at,
-                **_cost_columns(cost_pending),
+            await _wait_task_uncancellable(
+                asyncio.create_task(
+                    self._db.finish(
+                        task_id,
+                        state="cancelled",
+                        result=None,
+                        owner_id=self._instance_id,
+                        chat_id=chat_id,
+                        cost_incurred_at=at,
+                        **_cost_columns(cost_pending),
+                    )
+                )
             )
             raise

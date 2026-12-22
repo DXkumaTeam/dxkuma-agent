@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import re
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -150,6 +152,69 @@ def _resolve_sqlite_scheduled_duplicates(conn: Connection) -> None:
             seen.add(key)
 
 
+_CURRENT_TIME_PATTERN = re.compile(
+    r"(?:"
+    r"current_timestamp(?:\(\d+\))?"
+    r"|localtimestamp(?:\(\d+\))?"
+    r"|now\(\)"
+    r"|transaction_timestamp\(\)"
+    r"|statement_timestamp\(\)"
+    r"|clock_timestamp\(\)"
+    r"|datetime\('now'\)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_current_time_default(value: Any) -> bool:
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        encloses_all = True
+        for index, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            if depth == 0 and index != len(text) - 1:
+                encloses_all = False
+                break
+        if not encloses_all:
+            break
+        text = text[1:-1].strip()
+    text = text.split("::", 1)[0].strip()
+    return bool(_CURRENT_TIME_PATTERN.fullmatch(" ".join(text.split())))
+
+
+def _plain_chat_index(index: Mapping[str, Any]) -> bool:
+    if list(index.get("column_names") or []) != ["chat_id"]:
+        return False
+    if bool(index.get("unique")):
+        return False
+    if index.get("expressions"):
+        return False
+    for key, value in (index.get("dialect_options") or {}).items():
+        if key.endswith("_include"):
+            if value:
+                return False
+        elif value not in (None, [], (), {}, ""):
+            return False
+    return True
+
+
+def _pending_event_key(
+    charge_key: str, tokens: int, cache_read: int, cache_creation: int
+) -> str:
+    if charge_key == "base":
+        return "base"
+    payload = f"{max(0, tokens)}:{max(0, cache_read)}:{max(0, cache_creation)}"
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
+
+
 def _sqlite_affinity(type_name: str) -> str:
     upper = type_name.upper()
     if "INT" in upper:
@@ -179,7 +244,13 @@ def _validate_existing_columns(conn: Connection, table: Any, columns: Any) -> No
             continue
         expected_type = col.type.compile(dialect=conn.dialect)
         actual_type = str(info.get("type") or "")
-        if _sqlite_affinity(actual_type) != _sqlite_affinity(expected_type):
+        if table.name == "delegate_task" and col.name in exact_default:
+            if actual_type.strip().upper() != expected_type.strip().upper():
+                raise RuntimeError(
+                    f"SQLite 表 {table.name}.{col.name} 类型不兼容："
+                    f"期望 {expected_type}，实际 {actual_type}"
+                )
+        elif _sqlite_affinity(actual_type) != _sqlite_affinity(expected_type):
             raise RuntimeError(
                 f"SQLite 表 {table.name}.{col.name} 类型不兼容："
                 f"期望 {expected_type}，实际 {actual_type}"
@@ -246,8 +317,11 @@ def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
                 raise RuntimeError(
                     f"SQLite 表 pending_cost.{name} 默认值不兼容：期望 0，实际 {value}"
                 )
-        elif value is None:
-            raise RuntimeError(f"SQLite 表 pending_cost.{name} 缺少默认值")
+        elif not _is_current_time_default(value):
+            raise RuntimeError(
+                f"SQLite 表 pending_cost.{name} 默认值不兼容："
+                f"期望当前时间表达式，实际 {value}"
+            )
     pk = inspector.get_pk_constraint(table.name)
     pk_columns = list(pk.get("constrained_columns") or [])
     if len(pk_columns) != 2 or set(pk_columns) != {"task_id", "charge_key"}:
@@ -256,10 +330,89 @@ def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
             f"期望 (task_id, charge_key)，实际 {pk_columns!r}"
         )
     indexes = inspector.get_indexes(table.name)
-    if not any(
-        list(index.get("column_names") or []) == ["chat_id"] for index in indexes
+    chat_indexes = [
+        index for index in indexes if "chat_id" in list(index.get("column_names") or [])
+    ]
+    if any(bool(index.get("unique")) for index in chat_indexes):
+        raise RuntimeError("SQLite 表 pending_cost.chat_id 索引不能唯一")
+    constraints = inspector.get_unique_constraints(table.name) or []
+    if any(
+        "chat_id" in list(constraint.get("column_names") or [])
+        for constraint in constraints
     ):
-        raise RuntimeError("SQLite 表 pending_cost 缺少 chat_id 索引")
+        raise RuntimeError("SQLite 表 pending_cost.chat_id 不能有唯一约束")
+    if constraints or len(indexes) != 1 or not _plain_chat_index(indexes[0]):
+        raise RuntimeError("SQLite 表 pending_cost 索引形状不兼容")
+
+
+def _validate_sqlite_pending_cost_event_shape(conn: Connection) -> None:
+    inspector = inspect(conn)
+    table = metadata.tables["pending_cost_event"]
+    columns = {
+        column["name"]: column for column in inspector.get_columns("pending_cost_event")
+    }
+    expected_names = [column.name for column in table.columns]
+    missing = [name for name in expected_names if name not in columns]
+    if missing:
+        raise RuntimeError("SQLite 表 pending_cost_event 缺少列：" + ", ".join(missing))
+    extra = sorted(set(columns) - set(expected_names))
+    if extra:
+        raise RuntimeError("SQLite 表 pending_cost_event 多出列：" + ", ".join(extra))
+    for column in table.columns:
+        info = columns[column.name]
+        expected_type = column.type.compile(dialect=conn.dialect).upper()
+        actual_type = str(info.get("type") or "").strip().upper()
+        if actual_type != expected_type:
+            raise RuntimeError(
+                f"SQLite 表 pending_cost_event.{column.name} 类型不兼容："
+                f"期望 {expected_type}，实际 {actual_type}"
+            )
+        if bool(info.get("nullable")) != bool(column.nullable):
+            raise RuntimeError(
+                f"SQLite 表 pending_cost_event.{column.name} 可空性不兼容："
+                f"期望 nullable={bool(column.nullable)}，"
+                f"实际 {info.get('nullable')}"
+            )
+        value = info.get("default")
+        if column.name in {
+            "task_id",
+            "charge_key",
+            "event_key",
+            "chat_id",
+            "incurred_at",
+        }:
+            if value is not None:
+                raise RuntimeError(
+                    f"SQLite 表 pending_cost_event.{column.name} 默认值不兼容："
+                    f"期望无默认值，实际 {value}"
+                )
+        elif column.name in {"tokens", "cache_read", "cache_creation"}:
+            normalized = (
+                str(value).strip().strip("'\"").split("::", 1)[0].strip("'\"")
+                if value is not None
+                else ""
+            )
+            if normalized != "0":
+                raise RuntimeError(
+                    f"SQLite 表 pending_cost_event.{column.name} 默认值不兼容："
+                    f"期望 0，实际 {value}"
+                )
+        elif not _is_current_time_default(value):
+            raise RuntimeError(
+                f"SQLite 表 pending_cost_event.{column.name} 默认值不兼容："
+                f"期望当前时间表达式，实际 {value}"
+            )
+    pk = inspector.get_pk_constraint("pending_cost_event")
+    pk_columns = list(pk.get("constrained_columns") or [])
+    if len(pk_columns) != 3 or set(pk_columns) != {
+        "task_id",
+        "charge_key",
+        "event_key",
+    }:
+        raise RuntimeError(
+            "SQLite 表 pending_cost_event 主键不兼容："
+            f"期望 (task_id, charge_key, event_key)，实际 {pk_columns!r}"
+        )
 
 
 def _pending_row_time(value: Any, fallback: datetime) -> datetime:
@@ -294,7 +447,7 @@ def backfill_pending_cost(conn: Connection) -> None:
         query = query.order_by(delegate.c.id).limit(batch_size)
         rows = conn.execute(query).mappings().all()
         if not rows:
-            return
+            break
         task_ids = [str(row["id"]) for row in rows]
         existing: dict[str, list[dict[str, Any]]] = {}
         for start in range(0, len(task_ids), 500):
@@ -304,6 +457,7 @@ def backfill_pending_cost(conn: Connection) -> None:
                     select(
                         pending.c.task_id,
                         pending.c.charge_key,
+                        pending.c.chat_id,
                         pending.c.tokens,
                         pending.c.cache_read,
                         pending.c.cache_creation,
@@ -338,6 +492,12 @@ def backfill_pending_cost(conn: Connection) -> None:
                 max(0, total[index] - other[index]) for index in range(3)
             )
             if base is not None:
+                if str(base["chat_id"]) != str(row["chat_id"]):
+                    raise RuntimeError(
+                        "pending_cost 台账与 delegate_task 不一致："
+                        f"{task_id} chat_id 期望 {row['chat_id']}，"
+                        f"实际 {base['chat_id']}"
+                    )
                 actual = (
                     max(0, int(base["tokens"] or 0)),
                     max(0, int(base["cache_read"] or 0)),
@@ -365,11 +525,77 @@ def backfill_pending_cost(conn: Connection) -> None:
         if inserts:
             conn.execute(pending.insert(), inserts)
         last_id = str(rows[-1]["id"])
+    _backfill_sqlite_pending_events(conn)
+
+
+def _backfill_sqlite_pending_events(conn: Connection) -> None:
+    event = metadata.tables["pending_cost_event"]
+    now = datetime.now(UTC)
+    last_task: str | None = None
+    last_key: str | None = None
+    while True:
+        order_filter = ""
+        params: dict[str, Any] = {"limit": 1000}
+        if last_task is not None and last_key is not None:
+            order_filter = (
+                "AND (p.task_id > :last_task OR "
+                "(p.task_id = :last_task AND p.charge_key > :last_key)) "
+            )
+            params["last_task"] = last_task
+            params["last_key"] = last_key
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT p.task_id, p.charge_key, p.chat_id, p.tokens, "
+                    "p.cache_read, p.cache_creation, p.incurred_at, p.created_at "
+                    "FROM pending_cost p "
+                    "WHERE NOT EXISTS ("
+                    "SELECT 1 FROM pending_cost_event e "
+                    "WHERE e.task_id = p.task_id AND e.charge_key = p.charge_key"
+                    ") "
+                    + order_filter
+                    + "ORDER BY p.task_id, p.charge_key LIMIT :limit"
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
+        if not rows:
+            return
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            task_id = str(row["task_id"])
+            charge_key = str(row["charge_key"])
+            tokens = max(0, int(row["tokens"] or 0))
+            cache_read = max(0, int(row["cache_read"] or 0))
+            cache_creation = max(0, int(row["cache_creation"] or 0))
+            created_at = _pending_row_time(row["created_at"], now)
+            events.append(
+                {
+                    "task_id": task_id,
+                    "charge_key": charge_key,
+                    "event_key": _pending_event_key(
+                        charge_key, tokens, cache_read, cache_creation
+                    ),
+                    "chat_id": str(row["chat_id"]),
+                    "tokens": tokens,
+                    "cache_read": cache_read,
+                    "cache_creation": cache_creation,
+                    "incurred_at": _pending_row_time(row["incurred_at"], created_at),
+                    "created_at": created_at,
+                    "updated_at": now,
+                }
+            )
+            last_task = task_id
+            last_key = charge_key
+        conn.execute(event.insert(), events)
 
 
 def _create_and_upgrade_sqlite(conn: Connection) -> None:
     metadata.create_all(conn)
     _validate_sqlite_pending_cost_shape(conn)
+    _validate_sqlite_pending_cost_event_shape(conn)
     _upgrade_sqlite_schema(conn)
     # 可重复、只补缺失记录的幂等回填；建表后中断也能在下次启动补齐。
     backfill_pending_cost(conn)
