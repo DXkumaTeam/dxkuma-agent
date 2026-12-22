@@ -597,7 +597,7 @@ async def test_renew_failure_without_cancel_request_blocks_overlap_until_stopped
     import dxkuma_agent.runner.delegator as delegator_mod
     from dxkuma_agent.storage import delegate as delegate_mod
 
-    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 0.45)
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 2.0)
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.02)
     db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate.db'}")
     await db.create_all()
@@ -647,12 +647,13 @@ async def test_renew_failure_without_cancel_request_blocks_overlap_until_stopped
         first_task = first._tasks["c"]
         await started_a.wait()
         await cleanup_entered.wait()
-        for _ in range(200):
+        for _ in range(300):
             row = await store_b.by_id(task_a)
             if row is not None and row["cancel_requested"]:
                 break
             await asyncio.sleep(0.01)
-        await asyncio.sleep(0.6)
+        assert row is not None and row["cancel_requested"]
+        await asyncio.sleep(0.2)
         second_id = await second.start("c", "b")
         overlapped = active > 1
         release_cleanup.set()

@@ -144,6 +144,13 @@ async def test_profiles_retention_and_visibility(db: Database) -> None:
         "test:group:1",
         round_id="r",
     )
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.tables import fact as fact_t
+
+    fixed = datetime.now(UTC)
+    async with db.transaction() as s:
+        await s.execute(update(fact_t).values(updated_at=fixed))
     mem = SqlMemory(db, Vecs())
     rows = await mem.profiles(
         ["u1"], chat(), "u1", threshold=0.0, half_life_seconds=100
