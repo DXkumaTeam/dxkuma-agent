@@ -174,6 +174,15 @@ async def test_postgres_fresh_and_seeded_upgrade_chain() -> None:
             )
         finally:
             await conn.close()
+        alembic("upgrade", "0036", schema=schema)
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO chat_forget (chat_id, version) VALUES ('mig', 2)"
+            )
+        finally:
+            await conn.close()
         alembic("upgrade", "head", schema=schema)
         conn = await asyncpg.connect(admin_url)
         try:
@@ -1093,6 +1102,11 @@ async def _pg_seed_job_recovery(schema: str, chat_id: str, job_id: str) -> None:
     conn = await asyncpg.connect(admin_url)
     try:
         await conn.execute(f'SET search_path TO "{schema}"')
+        await conn.execute(
+            "INSERT INTO chat_forget (chat_id, version) VALUES ($1, 4) "
+            "ON CONFLICT (chat_id) DO UPDATE SET version = 4",
+            chat_id,
+        )
         await conn.execute(
             """
             INSERT INTO job_recovery
@@ -2088,5 +2102,113 @@ async def test_postgres_delegate_cost_and_forget_columns_chain() -> None:
         admin = await asyncpg.connect(admin_url)
         try:
             await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
+async def test_postgres_0045_validates_columns_and_pending_cost_ledger() -> None:
+    schema = f"dxkuma_r14_0045_{uuid.uuid4().hex[:8]}"
+    bad_schema = f"dxkuma_r14_bad_{uuid.uuid4().hex[:8]}"
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+        await admin.execute(f'CREATE SCHEMA "{bad_schema}"')
+    finally:
+        await admin.close()
+
+    try:
+        ok, err = await _pg_alembic("upgrade", "0042", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute("DROP TABLE IF EXISTS pending_cost")
+            await conn.execute(
+                "ALTER TABLE delegate_task "
+                "DROP COLUMN IF EXISTS cost_tokens, "
+                "DROP COLUMN IF EXISTS cost_cache_read, "
+                "DROP COLUMN IF EXISTS cost_cache_creation, "
+                "DROP COLUMN IF EXISTS forget_version"
+            )
+            await conn.execute(
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, updated_at) "
+                "VALUES ('t1', 'c1', 'p1', 'done', "
+                "'2026-12-20 12:00:00+00')"
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "0044", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "UPDATE delegate_task SET cost_tokens = 42, cost_cache_read = 5, "
+                "cost_cache_creation = 3, updated_at = '2026-12-20 12:00:00+00' "
+                "WHERE id = 't1'"
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "0045", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            ledger = await conn.fetchrow(
+                "SELECT task_id, charge_key, chat_id, tokens, cache_read, "
+                "cache_creation, incurred_at FROM pending_cost"
+            )
+            assert ledger is not None
+            assert (
+                ledger["task_id"],
+                ledger["charge_key"],
+                ledger["chat_id"],
+                ledger["tokens"],
+                ledger["cache_read"],
+                ledger["cache_creation"],
+            ) == ("t1", "base", "c1", 42, 5, 3)
+            assert ledger["incurred_at"].date().isoformat() == "2026-12-20"
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("downgrade", "0044", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            exists = await conn.fetchval(
+                "SELECT to_regclass('pending_cost') IS NOT NULL"
+            )
+            assert exists is False
+        finally:
+            await conn.close()
+        # 0045 校验在旧库同名列不兼容时不能静默成功。
+        ok, err = await _pg_alembic("upgrade", "0042", bad_schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{bad_schema}"')
+            await conn.execute("DROP TABLE IF EXISTS pending_cost")
+            await conn.execute(
+                "ALTER TABLE delegate_task "
+                "DROP COLUMN IF EXISTS cost_tokens, "
+                "DROP COLUMN IF EXISTS cost_cache_read, "
+                "DROP COLUMN IF EXISTS cost_cache_creation, "
+                "DROP COLUMN IF EXISTS forget_version"
+            )
+            await conn.execute(
+                "ALTER TABLE delegate_task ADD COLUMN "
+                "cost_tokens TEXT NOT NULL DEFAULT 'invalid'"
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "0045", bad_schema)
+        assert not ok
+        assert "cost_tokens" in err
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{bad_schema}" CASCADE')
         finally:
             await admin.close()

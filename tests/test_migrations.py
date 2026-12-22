@@ -170,6 +170,15 @@ def test_0039_backfills_job_recovery_from_old_audit() -> None:
             "kind VARCHAR(64) NOT NULL, chat_id VARCHAR(128), "
             "ts DATETIME NOT NULL, payload JSON NOT NULL)"
         )
+        conn.exec_driver_sql(
+            "CREATE TABLE chat_forget ("
+            "chat_id VARCHAR(128) PRIMARY KEY, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.execute(
+            sa.text("INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 2)")
+        )
         started = {
             "job_id": "j1",
             "round_id": "r-start",
@@ -360,6 +369,15 @@ def test_0040_downgrade_restores_full_audit_payload_for_0039() -> None:
     with engine.begin() as conn:
         audit_t.create(conn)
         jr_t.create(conn)
+        conn.exec_driver_sql(
+            "CREATE TABLE chat_forget ("
+            "chat_id VARCHAR(128) PRIMARY KEY, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 2)"
+        )
         conn.execute(
             jr_t.insert().values(
                 job_id="j1",
@@ -446,6 +464,15 @@ def test_backfill_job_recovery_keeps_one_execution_identity_across_batches() -> 
     def seed(conn) -> None:
         audit_t.create(conn)
         jr_t.create(conn)
+        conn.exec_driver_sql(
+            "CREATE TABLE chat_forget ("
+            "chat_id VARCHAR(128) PRIMARY KEY, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 1)"
+        )
         newer = {
             "job_id": "j1",
             "round_id": "round-new",
@@ -630,6 +657,15 @@ def test_restore_job_recovery_to_audit_is_idempotent() -> None:
     with engine.begin() as conn:
         audit_t.create(conn)
         jr_t.create(conn)
+        conn.exec_driver_sql(
+            "CREATE TABLE chat_forget ("
+            "chat_id VARCHAR(128) PRIMARY KEY, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO chat_forget (chat_id, version) VALUES ('c1', 2)"
+        )
         conn.execute(
             jr_t.insert().values(
                 job_id="j1",
@@ -1235,4 +1271,134 @@ def test_env_downgrade_keeps_known_commands_and_revision_steps(monkeypatch) -> N
         assert env._restore_job_recovery_before_downgrade(conn) is True
         assert len(restored) == 2
         assert "__job_recovery_restore_tmp" in sa.inspect(conn).get_table_names()
+    engine.dispose()
+
+
+def test_0045_validates_columns_and_backfills_pending_cost_ledger() -> None:
+    from datetime import datetime
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE delegate_task ("
+            "id VARCHAR(32) PRIMARY KEY, chat_id VARCHAR(128), "
+            "cost_tokens INTEGER, cost_cache_read INTEGER, "
+            "cost_cache_creation INTEGER, forget_version INTEGER, "
+            "updated_at DATETIME)"
+        )
+        updated = datetime(2026, 12, 20, 12, 0)
+        conn.execute(
+            sa.text(
+                "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('legacy-pending', 'c1', 42, 5, 3, 0, :ts)"
+            ),
+            {"ts": updated},
+        )
+        migration = _load("0045_pending_cost_ledger")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            rows = conn.execute(
+                sa.text(
+                    "SELECT task_id, charge_key, chat_id, tokens, cache_read, "
+                    "cache_creation, incurred_at FROM pending_cost"
+                )
+            ).all()
+            assert len(rows) == 1
+            assert rows[0][:6] == ("legacy-pending", "base", "c1", 42, 5, 3)
+            from datetime import datetime as dt
+
+            assert dt.fromisoformat(str(rows[0][6])) == updated
+            conn.exec_driver_sql(
+                "UPDATE delegate_task SET cost_tokens = 0, "
+                "cost_cache_read = 0, cost_cache_creation = 0"
+            )
+            migration.downgrade()
+        assert "pending_cost" not in sa.inspect(conn).get_table_names()
+    engine.dispose()
+
+
+def test_0045_rejects_incompatible_same_name_delegate_column() -> None:
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE delegate_task ("
+            "id VARCHAR(32) PRIMARY KEY, chat_id VARCHAR(128), "
+            "cost_tokens TEXT NOT NULL DEFAULT 'invalid', "
+            "cost_cache_read INTEGER, cost_cache_creation INTEGER, "
+            "forget_version INTEGER, updated_at DATETIME)"
+        )
+        migration = _load("0045_pending_cost_ledger")
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="cost_tokens"),
+        ):
+            migration.upgrade()
+    engine.dispose()
+
+
+def test_backfill_treats_missing_forget_row_and_bad_version_as_zero() -> None:
+    import json
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE audit ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "kind VARCHAR(64) NOT NULL, chat_id VARCHAR(128), "
+            "ts DATETIME NOT NULL, payload JSON NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE chat_forget ("
+            "chat_id VARCHAR(128) PRIMARY KEY, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE job_recovery ("
+            "job_id VARCHAR(64) PRIMARY KEY, chat_id VARCHAR(128) NOT NULL, "
+            "journal_round_id VARCHAR(64), journal_pending_outcome VARCHAR(32), "
+            "journal_payload JSON, journal_senders JSON, journal_profiles JSON, "
+            "journal_owner_token VARCHAR(64), journal_forget_version INTEGER, "
+            "journal_at DATETIME, started_round_id VARCHAR(64), "
+            "started_owner_token VARCHAR(64), started_forget_version INTEGER, "
+            "started_at DATETIME, created_at DATETIME, updated_at DATETIME)"
+        )
+        payload = {
+            "job_id": "job-bad",
+            "round_id": "round-bad",
+            "pending_outcome": "silent",
+            "forget_version": "oops",
+        }
+        conn.execute(
+            sa.text(
+                "INSERT INTO audit (kind, chat_id, ts, payload) VALUES "
+                "('job_pending_recovery', 'no-version-row', "
+                "'2026-12-20 12:00:00', :payload)"
+            ),
+            {"payload": json.dumps(payload)},
+        )
+        payload_v1 = payload | {
+            "job_id": "job-v1",
+            "round_id": "round-v1",
+            "forget_version": 1,
+        }
+        conn.execute(
+            sa.text(
+                "INSERT INTO audit (kind, chat_id, ts, payload) VALUES "
+                "('job_pending_recovery', 'no-version-row', "
+                "'2026-12-20 12:01:00', :payload)"
+            ),
+            {"payload": json.dumps(payload_v1)},
+        )
+        from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+
+        assert backfill_job_recovery(conn) == 1
+        rows = conn.execute(
+            sa.text(
+                "SELECT job_id, journal_round_id, journal_forget_version "
+                "FROM job_recovery"
+            )
+        ).all()
+        assert rows == [("job-bad", "round-bad", 0)]
     engine.dispose()

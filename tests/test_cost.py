@@ -136,3 +136,100 @@ async def test_today_windows_use_local_calendar_day(monkeypatch, cost: SqlCost) 
     month = await cost.summary(days=30)
     assert month["reply"] == 1
     assert month["delegate"] == 2
+
+
+async def test_day_window_uses_configured_timezone_and_upper_bound(
+    monkeypatch, cost: SqlCost
+) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    import dxkuma_agent.storage.cost as cost_mod
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    fixed = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    monkeypatch.setenv("TZ", "America/New_York")
+    monkeypatch.setenv("DXKUMA_TIMEZONE", "Asia/Shanghai")
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed.astimezone().replace(tzinfo=None)
+            return fixed.astimezone(tz)
+
+    monkeypatch.setattr(cost_mod, "datetime", FixedDateTime)
+    # Shanghai Dec 21 day = [Dec 20 16:00 UTC, Dec 21 16:00 UTC).
+    await cost.add(
+        "reply", amount=1, tokens=11, input_tokens=5, cache_read=3, task_id="old"
+    )
+    await cost.add(
+        "delegate", chat_id="c", task_id="today", amount=2, tokens=7, cache_creation=2
+    )
+    await cost.add("delegate", chat_id="c", amount=4, tokens=3)
+    async with cost._db.session() as s:
+        await s.execute(
+            update(cost_t)
+            .where(cost_t.c.pool == "reply")
+            .values(created_at=datetime(2026, 12, 20, 15, 59, tzinfo=UTC))
+        )
+        await s.execute(
+            update(cost_t)
+            .where(cost_t.c.task_id == "today")
+            .values(created_at=datetime(2026, 12, 20, 16, 1, tzinfo=UTC))
+        )
+        await s.execute(
+            update(cost_t)
+            .where(cost_t.c.pool == "delegate")
+            .where(cost_t.c.task_id.is_(None))
+            .values(
+                created_at=datetime(2026, 12, 21, 16, 0, tzinfo=UTC),
+                task_id="future",
+                chat_id="c",
+            )
+        )
+    summary = await cost.summary()
+    assert summary["reply"] == 0
+    assert summary["delegate"] == 2
+    assert await cost.used_tokens("delegate") == 7
+    assert await cost.cache_summary() == (0, 0, 2)
+    assert [row["task_id"] for row in await cost.delegate_generations()] == ["today"]
+    assert await cost.over("delegate", 2) is True
+    assert await cost.over("delegate", 3) is False
+
+
+async def test_day_window_keeps_dst_length(monkeypatch, cost: SqlCost) -> None:
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select, update
+
+    import dxkuma_agent.storage.cost as cost_mod
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    fixed = datetime(2026, 3, 8, 12, 0, tzinfo=UTC)
+    monkeypatch.setenv("DXKUMA_TIMEZONE", "America/New_York")
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(cost_mod, "datetime", FixedDateTime)
+    for _ in range(4):
+        await cost.add("reply", amount=1)
+    stamps = [
+        datetime(2026, 3, 8, 4, 30, tzinfo=UTC),
+        datetime(2026, 3, 8, 5, 1, tzinfo=UTC),
+        datetime(2026, 3, 9, 3, 59, tzinfo=UTC),
+        datetime(2026, 3, 9, 4, 0, tzinfo=UTC),
+    ]
+    async with cost._db.session() as s:
+        rows = (
+            (await s.execute(select(cost_t.c.id).order_by(cost_t.c.id))).scalars().all()
+        )
+        for row_id, stamp in zip(rows, stamps, strict=True):
+            await s.execute(
+                update(cost_t).where(cost_t.c.id == row_id).values(created_at=stamp)
+            )
+    assert await cost.used("reply") == pytest.approx(2)

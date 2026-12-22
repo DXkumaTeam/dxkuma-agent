@@ -25,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     false,
     func,
+    or_,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -433,6 +434,20 @@ cost = Table(
     _created(),
 )
 
+pending_cost = Table(
+    "pending_cost",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("chat_id", String(128), nullable=False, index=True),
+    Column("tokens", Integer, nullable=False, server_default="0"),
+    Column("cache_read", Integer, nullable=False, server_default="0"),
+    Column("cache_creation", Integer, nullable=False, server_default="0"),
+    Column("incurred_at", DateTime(timezone=True)),
+    _created(),
+    _updated(),
+)
+
 scheduled_job = Table(
     "scheduled_job",
     metadata,
@@ -569,6 +584,16 @@ delegate_task = Table(
         postgresql_where=text("state = 'running'"),
     ),
 )
+
+
+def pending_cost_clause(table: Table):
+    """待记账行的唯一判定：任一成本列非 NULL（包括显式零值）。"""
+    return or_(
+        table.c.cost_tokens.is_not(None),
+        table.c.cost_cache_read.is_not(None),
+        table.c.cost_cache_creation.is_not(None),
+    )
+
 
 guardian = Table(
     "guardian",

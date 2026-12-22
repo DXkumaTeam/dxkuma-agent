@@ -9,11 +9,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, case, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version
+from dxkuma_agent.storage.forget import (
+    check_forget_version,
+    lock_forget_version,
+    read_forget_version,
+)
 from dxkuma_agent.storage.tables import delegate_task as t
+from dxkuma_agent.storage.tables import pending_cost as pc_t
+from dxkuma_agent.storage.tables import pending_cost_clause
 
 DELEGATE_LEASE_SECONDS = 120.0
 
@@ -71,6 +79,8 @@ class SqlDelegate:
     ) -> str:
         task_id = uuid.uuid4().hex
         async with self._db.transaction() as s:
+            current = await lock_forget_version(self._db, s, chat_id)
+            check_forget_version(current, forget_version)
             await self._db.guard_write(s, guard)
             await s.execute(
                 t.insert().values(
@@ -103,6 +113,7 @@ class SqlDelegate:
                     .where(t.c.id == task_id)
                     .where(t.c.state == "running")
                     .where(t.c.owner_id == owner_id)
+                    .where(t.c.cancel_requested.is_(False))
                     .where(t.c.lease_until.is_not(None))
                     .where(t.c.lease_until > at)
                     .values(lease_until=lease_until, updated_at=at)
@@ -242,9 +253,11 @@ class SqlDelegate:
         cost_tokens: int | None = None,
         cost_cache_read: int | None = None,
         cost_cache_creation: int | None = None,
+        cost_key: str = "base",
         now: datetime | None = None,
         session: AsyncSession | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        chat_id: str | None = None,
     ) -> bool:
         at = now or datetime.now(UTC)
         stmt = update(t).where(t.c.id == task_id).where(t.c.state == "running")
@@ -275,14 +288,37 @@ class SqlDelegate:
             changes["cost_cache_read"] = max(0, cost_cache_read or 0)
             changes["cost_cache_creation"] = max(0, cost_cache_creation or 0)
         values = stmt.values(**changes)
-        if session is not None:
-            await self._db.guard_write(session, guard)
-            result_row = cast("CursorResult[Any]", await session.execute(values))
-            return bool(result_row.rowcount)
-        async with self._db.transaction() as s:
+
+        async def apply(s: AsyncSession) -> bool:
             await self._db.guard_write(s, guard)
             result_row = cast("CursorResult[Any]", await s.execute(values))
-        return bool(result_row.rowcount)
+            changed = bool(result_row.rowcount)
+            if cost_tokens is not None:
+                pending_chat = (
+                    (
+                        await s.execute(select(t.c.chat_id).where(t.c.id == task_id))
+                    ).scalar_one_or_none()
+                    if changed
+                    else None
+                )
+                resolved_chat = pending_chat or chat_id
+                if resolved_chat is not None:
+                    await self._replace_pending_entry(
+                        s,
+                        task_id=task_id,
+                        charge_key=cost_key,
+                        chat_id=str(resolved_chat),
+                        tokens=max(0, cost_tokens),
+                        cache_read=max(0, cost_cache_read or 0),
+                        cache_creation=max(0, cost_cache_creation or 0),
+                        incurred_at=at,
+                    )
+            return changed
+
+        if session is not None:
+            return await apply(session)
+        async with self._db.transaction() as s:
+            return await apply(s)
 
     async def pending_callbacks(self, chat_id: str | None = None) -> list[dict]:
         query = select(t).where(t.c.state == "callback_pending")
@@ -310,19 +346,89 @@ class SqlDelegate:
     async def pending_cost_rows(
         self, chat_id: str | None = None
     ) -> list[dict[str, Any]]:
-        query = select(t).where(
-            or_(
-                t.c.cost_tokens.is_not(None),
-                t.c.cost_cache_read.is_not(None),
-                t.c.cost_cache_creation.is_not(None),
-            )
-        )
+        query = select(t).where(pending_cost_clause(t))
         if chat_id is not None:
             query = query.where(t.c.chat_id == chat_id)
         query = query.order_by(t.c.created_at)
         async with self._db.session() as s:
             rows = (await s.execute(query)).mappings().all()
         return [dict(row) for row in rows]
+
+    async def _replace_pending_entry(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: str,
+        charge_key: str,
+        chat_id: str,
+        tokens: int,
+        cache_read: int,
+        cache_creation: int,
+        incurred_at: datetime | None = None,
+    ) -> None:
+        now = datetime.now(UTC)
+        incurred = incurred_at or now
+        insert_cls = sqlite_insert if self._db.dialect == "sqlite" else pg_insert
+        values = {
+            "task_id": task_id,
+            "charge_key": charge_key,
+            "chat_id": chat_id,
+            "tokens": tokens,
+            "cache_read": cache_read,
+            "cache_creation": cache_creation,
+            "incurred_at": incurred,
+            "created_at": now,
+            "updated_at": now,
+        }
+        stmt = insert_cls(pc_t).values(**values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[pc_t.c.task_id, pc_t.c.charge_key],
+            set_={
+                "chat_id": values["chat_id"],
+                "tokens": values["tokens"],
+                "cache_read": values["cache_read"],
+                "cache_creation": values["cache_creation"],
+                "incurred_at": incurred,
+                "updated_at": now,
+            },
+        )
+        await session.execute(stmt)
+
+    async def pending_cost_entries(
+        self,
+        *,
+        chat_id: str | None = None,
+        task_id: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> list[dict[str, Any]]:
+        query = select(pc_t)
+        if chat_id is not None:
+            query = query.where(pc_t.c.chat_id == chat_id)
+        if task_id is not None:
+            query = query.where(pc_t.c.task_id == task_id)
+        query = query.order_by(pc_t.c.created_at, pc_t.c.task_id, pc_t.c.charge_key)
+
+        async def load(s: AsyncSession) -> list[dict[str, Any]]:
+            rows = (await s.execute(query)).mappings().all()
+            return [dict(row) for row in rows]
+
+        if session is not None:
+            return await load(session)
+        async with self._db.session() as s:
+            return await load(s)
+
+    async def pending_cost_chats(self) -> list[str]:
+        async with self._db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(pc_t.c.chat_id).distinct().order_by(pc_t.c.chat_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [str(row) for row in rows]
 
     async def clear_pending_cost(
         self, task_id: str, *, session: AsyncSession | None = None
@@ -337,12 +443,46 @@ class SqlDelegate:
                 updated_at=datetime.now(UTC),
             )
         )
-        if session is not None:
-            result = cast("CursorResult[Any]", await session.execute(stmt))
-            return bool(result.rowcount)
-        async with self._db.session() as s:
+
+        async def apply(s: AsyncSession) -> bool:
             result = cast("CursorResult[Any]", await s.execute(stmt))
-        return bool(result.rowcount)
+            deleted = cast(
+                "CursorResult[Any]",
+                await s.execute(pc_t.delete().where(pc_t.c.task_id == task_id)),
+            )
+            return bool(result.rowcount or deleted.rowcount)
+
+        if session is not None:
+            return await apply(session)
+        async with self._db.transaction() as s:
+            return await apply(s)
+
+    async def clear_pending_charge(
+        self, task_id: str, charge_key: str, *, session: AsyncSession
+    ) -> int:
+        """删除一条已结算台账；返回该任务剩余待记账条数。"""
+        await session.execute(
+            pc_t.delete()
+            .where(pc_t.c.task_id == task_id)
+            .where(pc_t.c.charge_key == charge_key)
+        )
+        remaining = (
+            await session.execute(
+                select(func.count()).select_from(pc_t).where(pc_t.c.task_id == task_id)
+            )
+        ).scalar_one()
+        if not remaining:
+            await session.execute(
+                update(t)
+                .where(t.c.id == task_id)
+                .values(
+                    cost_tokens=None,
+                    cost_cache_read=None,
+                    cost_cache_creation=None,
+                    updated_at=datetime.now(UTC),
+                )
+            )
+        return int(remaining)
 
     async def add_pending_cost(
         self,
@@ -351,24 +491,63 @@ class SqlDelegate:
         tokens: int,
         cache_read: int = 0,
         cache_creation: int = 0,
+        chat_id: str | None = None,
+        cost_key: str = "late",
+        incurred_at: datetime | None = None,
     ) -> bool:
         if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
             return False
+        tokens = max(0, tokens)
+        cache_read = max(0, cache_read)
+        cache_creation = max(0, cache_creation)
         stmt = (
             update(t)
             .where(t.c.id == task_id)
             .values(
-                cost_tokens=func.coalesce(t.c.cost_tokens, 0) + max(0, tokens),
-                cost_cache_read=func.coalesce(t.c.cost_cache_read, 0)
-                + max(0, cache_read),
+                cost_tokens=func.coalesce(t.c.cost_tokens, 0) + tokens,
+                cost_cache_read=func.coalesce(t.c.cost_cache_read, 0) + cache_read,
                 cost_cache_creation=func.coalesce(t.c.cost_cache_creation, 0)
-                + max(0, cache_creation),
+                + cache_creation,
                 updated_at=datetime.now(UTC),
             )
         )
-        async with self._db.session() as s:
-            result = cast("CursorResult[Any]", await s.execute(stmt))
-        return bool(result.rowcount)
+        async with self._db.transaction() as s:
+            await s.execute(stmt)
+            row = (
+                (await s.execute(select(t.c.chat_id).where(t.c.id == task_id)))
+                .mappings()
+                .first()
+            )
+            resolved_chat = str(row["chat_id"]) if row is not None else chat_id
+            if resolved_chat is None:
+                return False
+            existing = (
+                (
+                    await s.execute(
+                        select(pc_t)
+                        .where(pc_t.c.task_id == task_id)
+                        .where(pc_t.c.charge_key == cost_key)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            base = existing or {}
+            await self._replace_pending_entry(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                chat_id=resolved_chat,
+                tokens=int(base.get("tokens") or 0) + tokens,
+                cache_read=int(base.get("cache_read") or 0) + cache_read,
+                cache_creation=int(base.get("cache_creation") or 0) + cache_creation,
+                incurred_at=(
+                    existing.get("incurred_at")
+                    if existing is not None and existing.get("incurred_at") is not None
+                    else incurred_at
+                ),
+            )
+            return True
 
     async def cancel_pending_callback(
         self, task_id: str, *, session: AsyncSession | None = None

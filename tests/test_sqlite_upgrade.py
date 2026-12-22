@@ -564,3 +564,85 @@ async def test_sqlite_upgrade_summarizes_legacy_recovery_audit_before_cleanup(
     assert token == "old-token"
     assert journal is not None
     assert journal.payload == {"events": [{"description": "不丢失"}]}
+
+
+async def test_sqlite_upgrade_rejects_incompatible_delegate_cost_column(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    path = tmp_path / "bad-column.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    ddl = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'delegate_task'"
+    ).fetchone()[0]
+    conn.execute("ALTER TABLE delegate_task RENAME TO old_delegate")
+    conn.execute(
+        ddl.replace(
+            "cost_tokens INTEGER",
+            "cost_tokens TEXT NOT NULL DEFAULT 'invalid'",
+        )
+    )
+    conn.execute("DROP TABLE old_delegate")
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="cost_tokens"):
+            await db.create_all()
+    finally:
+        await db.dispose()
+
+
+async def test_sqlite_upgrade_adds_pending_cost_ledger(tmp_path: Path) -> None:
+    from sqlalchemy import text
+
+    path = tmp_path / "legacy-delegate.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE pending_cost")
+    for column in (
+        "cost_tokens",
+        "cost_cache_read",
+        "cost_cache_creation",
+        "forget_version",
+    ):
+        conn.execute(f"ALTER TABLE delegate_task DROP COLUMN {column}")
+    conn.execute(
+        "INSERT INTO delegate_task (id, chat_id, prompt, state) "
+        "VALUES ('old', 'c', 'p', 'done')"
+    )
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            cols = [
+                row[1]
+                for row in (
+                    await s.execute(text("PRAGMA table_info(pending_cost)"))
+                ).all()
+            ]
+            restored = {
+                row[1]
+                for row in (
+                    await s.execute(text("PRAGMA table_info(delegate_task)"))
+                ).all()
+            }
+            old_id = (
+                await s.execute(text("SELECT id FROM delegate_task WHERE id = 'old'"))
+            ).scalar_one_or_none()
+        assert "task_id" in cols
+        assert "charge_key" in cols
+        assert {"cost_tokens", "cost_cache_read", "forget_version"} <= restored
+        assert old_id == "old"
+    finally:
+        await db.dispose()

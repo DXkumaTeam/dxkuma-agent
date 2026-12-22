@@ -365,8 +365,8 @@ async def test_delegate_started_by_stale_round_after_forget_has_no_callback(
         await s.execute(cf_t.insert().values(chat_id=str(CHAT), version=1))
     try:
         result = await captured["tools"]["delegate_task"].handler({"prompt": "旧任务"})
-        assert not result.get("is_error")
-        await asyncio.wait_for(delegator._tasks[str(CHAT)], timeout=5)
+        assert result.get("is_error")
+        assert not delegator._tasks
         due = await calls.due(datetime.now(UTC) + timedelta(seconds=1))
         async with db.session() as s:
             rows = (
@@ -378,9 +378,7 @@ async def test_delegate_started_by_stale_round_after_forget_has_no_callback(
                 *list(delegator._tasks.values()), return_exceptions=True
             )
     assert due == []
-    assert len(rows) == 1
-    assert rows[0][1] == "cancelled"
-    assert rows[0][2] is None
+    assert rows == []
 
 
 async def test_register_callback_rechecks_owner_at_insert(
@@ -1291,3 +1289,77 @@ async def test_register_callback_keeps_total_pending_within_limit(
         pending = [payload["content"] for payload, state in rows if state == "pending"]
         assert len(pending) == min(i + 1, limit)
         assert f"c{i}" in pending
+
+
+async def test_register_callback_after_forget_fails_without_insert(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.tables import callback as cb_t
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, InMemorySentLog(), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    async with db.transaction() as s:
+        await s.execute(cf_t.insert().values(chat_id=str(CHAT), version=1))
+    result = await captured["tools"]["register_callback"].handler(
+        {"delay_seconds": 1, "content": "旧提醒"}
+    )
+    due = await calls.due(datetime.now(UTC) + timedelta(seconds=5))
+    async with db.session() as s:
+        rows = (await s.execute(select(cb_t))).all()
+    assert result.get("is_error")
+    assert due == []
+    assert rows == []
+
+
+async def test_reply_after_forget_does_not_call_sender_or_reserve_sent(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import chat_forget as cf_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class RecordingSender(FakeSender):
+        def __init__(self) -> None:
+            self.sent: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        async def send(self, *args: Any, **kwargs: Any) -> str:
+            self.sent.append((args, kwargs))
+            return "m1"
+
+    captured = capture_tools(monkeypatch)
+    sender = RecordingSender()
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    async with db.transaction() as s:
+        await s.execute(cf_t.insert().values(chat_id=str(CHAT), version=1))
+    result = await captured["tools"]["reply"].handler({"text": "旧回复"})
+    async with db.session() as s:
+        rows = (await s.execute(select(sent_t))).all()
+    assert result.get("is_error")
+    assert sender.sent == []
+    assert rows == []

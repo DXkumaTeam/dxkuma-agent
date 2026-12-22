@@ -149,6 +149,54 @@ def _resolve_sqlite_scheduled_duplicates(conn: Connection) -> None:
             seen.add(key)
 
 
+def _sqlite_affinity(type_name: str) -> str:
+    upper = type_name.upper()
+    if "INT" in upper:
+        return "INTEGER"
+    if any(token in upper for token in ("CHAR", "CLOB", "TEXT")):
+        return "TEXT"
+    if not upper or "BLOB" in upper:
+        return "BLOB"
+    if any(token in upper for token in ("REAL", "FLOA", "DOUB")):
+        return "REAL"
+    return "NUMERIC"
+
+
+def _validate_existing_columns(conn: Connection, table: Any, columns: Any) -> None:
+    """SQLite 轻量升级不能只按列名跳过：已有列必须与模型形状兼容。"""
+    inspector = inspect(conn)
+    existing = {column["name"]: column for column in inspector.get_columns(table.name)}
+    exact_default = {
+        "cost_tokens",
+        "cost_cache_read",
+        "cost_cache_creation",
+        "forget_version",
+    }
+    for col in columns:
+        info = existing.get(col.name)
+        if info is None:
+            continue
+        expected_type = col.type.compile(dialect=conn.dialect)
+        actual_type = str(info.get("type") or "")
+        if _sqlite_affinity(actual_type) != _sqlite_affinity(expected_type):
+            raise RuntimeError(
+                f"SQLite 表 {table.name}.{col.name} 类型不兼容："
+                f"期望 {expected_type}，实际 {actual_type}"
+            )
+        if not info.get("primary_key") and bool(info.get("nullable")) != bool(
+            col.nullable
+        ):
+            raise RuntimeError(
+                f"SQLite 表 {table.name}.{col.name} 可空性不兼容："
+                f"期望 nullable={col.nullable}，实际 {info.get('nullable')}"
+            )
+        if col.name in exact_default and info.get("default") is not None:
+            raise RuntimeError(
+                f"SQLite 表 {table.name}.{col.name} 默认值不兼容："
+                f"期望无默认值，实际 {info.get('default')}"
+            )
+
+
 def _create_and_upgrade_sqlite(conn: Connection) -> None:
     metadata.create_all(conn)
     _upgrade_sqlite_schema(conn)
@@ -164,6 +212,7 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
     for table in metadata.sorted_tables:
         if table.name not in tables:
             continue
+        _validate_existing_columns(conn, table, table.columns)
         existing_cols = {column["name"] for column in inspector.get_columns(table.name)}
         for col in table.columns:
             if col.name in existing_cols:
