@@ -465,6 +465,11 @@ class SdkRoundExecutor:
                 )
             except RoundForgotten:
                 return fail("会话已遗忘，本轮不再发送")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("会话已遗忘，本轮不再发送")
             typing = getattr(sender, "typing", None)
             delay_ms = segment_delay_ms(len(text), energy=energy)
             if delay_ms:
@@ -474,7 +479,11 @@ class SdkRoundExecutor:
                     except Exception:
                         pass
                 await asyncio.sleep(delay_ms / 1000)
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("会话已遗忘，本轮不再发送")
             try:
                 message_id = await sender.send(
                     events[0].chat,
@@ -532,7 +541,10 @@ class SdkRoundExecutor:
                 return fail("当前平台不支持撤回")
             if not self._recall_budget.allow(round.chat_id):
                 return fail("撤回太频繁，先不发")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，不再撤回")
             try:
                 await delete_send(rec.message_id)
             except Exception as exc:
@@ -586,7 +598,10 @@ class SdkRoundExecutor:
             if edit_send is not None:
                 if not self._edit_budget.allow(round.chat_id):
                     return fail("编辑太频繁")
-                await tx.check_owner()
+                try:
+                    await tx.ensure_active()
+                except RoundForgotten:
+                    return fail("会话已遗忘，本轮不再编辑")
                 try:
                     await edit_send(rec.message_id, text)
                 except Exception as exc:
@@ -615,7 +630,10 @@ class SdkRoundExecutor:
                 return fail("本轮发送预算已满，改不了")
             if not self._recall_budget.allow(round.chat_id):
                 return fail("撤回太频繁，先不改")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，本轮不再编辑")
             try:
                 await delete_send(rec.message_id)
             except Exception as exc:
@@ -634,7 +652,11 @@ class SdkRoundExecutor:
             except Exception as exc:
                 return fail(f"旧消息已撤回，新消息未发：{type(exc).__name__}")
             try:
-                await tx.check_owner()
+                await tx.ensure_active()
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("旧消息已撤回，新消息未发：会话已遗忘")
+            try:
                 message_id = await sender.send(
                     events[0].chat, text, reply_to=rec.quote_message_id
                 )
@@ -681,7 +703,10 @@ class SdkRoundExecutor:
             user_id = str(args.get("user_id", "")).strip() or events[-1].sender_id
             if not user_id:
                 return fail("没有可点赞的 user_id")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未点赞")
             try:
                 await like_send(user_id)
             except Exception as exc:
@@ -726,10 +751,13 @@ class SdkRoundExecutor:
                         c if c.isalnum() or c in "-_." else "_" for c in name
                     )[:60]
                     try:
-                        await tx.check_owner()
+                        await tx.ensure_active()
                         await file_send(
                             events[0].chat, content, filename=f"{filename}.md"
                         )
+                    except RoundForgotten:
+                        await tx.release_unsent(key)
+                        return fail("会话已遗忘，技能文件未发")
                     except JobInvalidated:
                         raise
                     except Exception as exc:
@@ -898,7 +926,10 @@ class SdkRoundExecutor:
                 return fail("message_id 不属于本会话上下文")
             if react_send is None:
                 return fail("当前平台不支持表情回应")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未表态")
             try:
                 await react_send(message_id, emoji_id)
             except Exception as exc:
@@ -928,7 +959,10 @@ class SdkRoundExecutor:
                 return fail("没有可戳的 user_id")
             if poke_send is None:
                 return fail("当前平台不支持戳一戳")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未戳一戳")
             try:
                 await poke_send(events[-1].chat, user_id)
             except Exception as exc:
@@ -1504,8 +1538,11 @@ class SdkRoundExecutor:
             except RoundForgotten:
                 return fail("会话已遗忘，贴纸未发")
             try:
-                await tx.check_owner()
+                await tx.ensure_active()
                 message_id = await sticker_send(events[0].chat, ref)
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("会话已遗忘，贴纸未发")
             except JobInvalidated:
                 raise
             except Exception as exc:
@@ -1548,6 +1585,10 @@ class SdkRoundExecutor:
             if not text:
                 return fail("text 为空")
             voice_id = str(args.get("voice_id") or "").strip() or None
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，语音未发")
             if (
                 self._cost is not None
                 and self._cfg.tts_cap > 0
@@ -1560,11 +1601,24 @@ class SdkRoundExecutor:
                         pool="tts",
                     )
                 return fail("语音预算已到上限")
+            label = f"[语音] {text[:80]}"
+            # 先预留发送证据并核对版本，合成、计费、经济扣费与审计都不得
+            # 发生在已经失效的旧回合里。
+            try:
+                key = await tx.send(label)
+            except RoundForgotten:
+                return fail("会话已遗忘，语音未发")
             spoken = self._speech.render(text)
             try:
                 audio, chars = await self._tts.synthesize(spoken, voice_id)
             except Exception as exc:
+                await tx.release_unsent(key)
                 return fail(f"合成失败：{type(exc).__name__}: {exc}")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("会话已遗忘，语音未发")
             if self._cost is not None:
                 await self._cost.add(
                     "tts", amount=0.0, tokens=chars, chat_id=str(events[0].chat)
@@ -1576,6 +1630,18 @@ class SdkRoundExecutor:
                     )
                 except Exception as exc:
                     logger.warning("economic hook 失败：%s", exc)
+            try:
+                await tx.ensure_active()
+                message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
+            except RoundForgotten:
+                await tx.release_unsent(key)
+                return fail("会话已遗忘，语音未发")
+            except JobInvalidated:
+                raise
+            except Exception as exc:
+                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
+                return fail(f"发送失败：{type(exc).__name__}: {exc}")
+            await tx.sent(key, message_id)
             if self._audit is not None:
                 await self._audit.write(
                     "tts_sent",
@@ -1583,20 +1649,6 @@ class SdkRoundExecutor:
                     chars=chars,
                     voice_id=voice_id or "",
                 )
-            label = f"[语音] {text[:80]}"
-            try:
-                key = await tx.send(label)
-            except RoundForgotten:
-                return fail("会话已遗忘，语音未发")
-            try:
-                await tx.check_owner()
-                message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
-            except JobInvalidated:
-                raise
-            except Exception as exc:
-                await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
-                return fail(f"发送失败：{type(exc).__name__}: {exc}")
-            await tx.sent(key, message_id)
             sent_ids[message_id] = label
             dirty = True
             return ok(f"已发送语音，message_id={message_id}")

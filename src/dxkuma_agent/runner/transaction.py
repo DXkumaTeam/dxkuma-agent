@@ -81,6 +81,23 @@ class RoundTransaction:
         if not ok:
             raise JobInvalidated(self._idempotency_scope or self.round.id)
 
+    async def check_forget(self) -> None:
+        """核对本轮输入绑定的遗忘版本；普通回合无 owner 也必须生效。"""
+        if self.forget_version is None:
+            return
+        checker = getattr(self.sent_log, "check_forget_version", None)
+        if checker is None:
+            return
+        try:
+            await checker(self.round.chat_id, self.forget_version)
+        except ForgetVersionMismatch as exc:
+            raise RoundForgotten(self._idempotency_scope or self.round.id) from exc
+
+    async def ensure_active(self) -> None:
+        """平台副作用的统一准入：持有权与遗忘版本都必须仍有效。"""
+        await self.check_owner()
+        await self.check_forget()
+
     async def send(
         self,
         content: str,
@@ -88,7 +105,7 @@ class RoundTransaction:
         expects_reply: bool = False,
         quote_message_id: str | None = None,
     ) -> str:
-        await self.check_owner()
+        await self.ensure_active()
         async with self._lock:
             if self.round.sends >= self.max_sends:
                 raise TransactionError("MAX_SENDS_PER_TURN")
@@ -99,6 +116,7 @@ class RoundTransaction:
             )
             self._index += 1
             self.round.sends += 1
+            reserved = False
             try:
                 await self.sent_log.reserve(
                     key,
@@ -110,11 +128,24 @@ class RoundTransaction:
                     job_id=self._idempotency_scope,
                     forget_version=self.forget_version,
                 )
+                reserved = True
+                # reserve 返回也可能跨过一次 /forget；进入发送阶段前再核对。
+                await self.check_forget()
             except ForgetVersionMismatch as exc:
+                if reserved:
+                    await self.sent_log.release(key)
                 self.round.sends = max(0, self.round.sends - 1)
                 self._index = max(0, self._index - 1)
                 raise RoundForgotten(self._idempotency_scope or self.round.id) from exc
+            except RoundForgotten:
+                if reserved:
+                    await self.sent_log.release(key)
+                self.round.sends = max(0, self.round.sends - 1)
+                self._index = max(0, self._index - 1)
+                raise
             except BaseException:
+                if reserved:
+                    await self.sent_log.release(key)
                 self.round.sends = max(0, self.round.sends - 1)
                 raise
         return key

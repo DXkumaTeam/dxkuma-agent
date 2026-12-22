@@ -10,8 +10,10 @@ from sqlalchemy.exc import IntegrityError
 from dxkuma_agent.memory.sent_log import DuplicateSend, SentMark, SentRecord
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import (
+    ForgetVersionMismatch,
     check_forget_version,
     lock_forget_version,
+    read_forget_version,
     read_forget_version_in,
 )
 from dxkuma_agent.storage.tables import sent
@@ -20,6 +22,10 @@ from dxkuma_agent.storage.tables import sent
 class SqlSentLog:
     def __init__(self, db: Database) -> None:
         self._db = db
+
+    async def check_forget_version(self, chat_id: str, expected: int) -> None:
+        """副作用的每个阶段都核对同一遗忘版本，不能仅靠预留或 owner。"""
+        check_forget_version(await read_forget_version(self._db, chat_id), expected)
 
     async def reserve(
         self,
@@ -51,6 +57,13 @@ class SqlSentLog:
                 await s.execute(row)
         except IntegrityError as exc:
             raise DuplicateSend(key) from exc
+        if forget_version is not None:
+            try:
+                await self.check_forget_version(chat_id, forget_version)
+            except ForgetVersionMismatch:
+                # 提交后到返回前也可能完成 /forget；核对同一版本后再交给上层。
+                await self.release(key)
+                raise
         return SentRecord(
             key=key,
             round_id=round_id,
