@@ -72,6 +72,7 @@ compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一�
 | `DXKUMA_VEC_DB_PATH` | `data/dxkuma-vec.db` | dev 本地向量库路径；dev 下也可显式设 `DXKUMA_PG_DSN`/`DXKUMA_QDRANT_URL` 切到外部服务 |
 | `DXKUMA_WORKSPACE_ROOT` | `data/workspaces` | 每 chat 独立 cwd，沙盒写入边界跟随；`/forget` 删目录，30 天清理按 mtime prune（ADR-0035） |
 | `DXKUMA_WORKSPACE_ISOLATION` | `1` | 设 `0` 回退到进程 cwd |
+| `DXKUMA_TIMEZONE` | 进程本地时区 | 自然日统计与日成本窗口使用的 IANA 时区（如 `Asia/Shanghai`）；按 `DXKUMA_TIMEZONE` 配置时区 → 未设回退 `TZ` → 再回退进程本地时区的顺序解析 |
 
 ### 模型与外部服务
 
@@ -210,7 +211,7 @@ ASCII 词按边界匹配），用来修读音/错写；`【…】` 心理独白�
 | `/setmodel <模型名\|default>` | 按 chat 覆盖主模型；群内限群管/群主，私聊限监护人；成功时提醒多模态静态声明局限 |
 | `/settool <外部工具名> on\|off` | 按 chat 开关外部工具；权限同上 |
 | `/reloadprompt` | 重读人格文件，下回合生效；权限同上 |
-| `/cost` | 私聊汇总七个成本池与 prompt cache 读/写/命中率，并列出本地时区今日全部委托执行代次的用量（不截断；监护人看全局，其他私聊用户只看本会话；缓存只观测不改熔断） |
+| `/cost` | 私聊汇总七个成本池与 prompt cache 读/写/命中率，并列出 `DXKUMA_TIMEZONE`（未设回退 `TZ`，再回退进程本地时区）自然日 `[今日 00:00, 明日 00:00)` 内全部委托执行代次的用量（不截断；监护人看全局，其他私聊用户只看本会话；缓存只观测不改熔断；日成本熔断同用该自然日窗口；迟到补记按实际发生时间入账） |
 | `/forget` | 清除会话短期记录与工作区目录 |
 | `/trial add` / `/admin add\|remove` | 增删 trial 白名单会话 / 监护人 |
 

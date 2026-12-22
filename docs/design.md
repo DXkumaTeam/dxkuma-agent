@@ -49,7 +49,7 @@ flowchart TD
   文本内 `@all`/`@user:<id>`/`@face:<id>` 由 core `inline_tags` 解析、适配器注册渲染器，未注册/渲染失败整体剔除；schema 用法提示按注册表动态生成（ADR-0003）。
 - **Commit 闸**：`Stop` 钩子检查最后一条发送之后已有成功 commit；没有则阻塞补一轮；连续失败标 `ingest_degraded`，下一回合延迟开启直到恢复。模型不回复也必须 commit。
 - **Ack 与崩溃**：批次一到即 ack 入队；崩溃不重放；sent log 独立提交实现 at-most-once；崩溃由审计转录跑一次恢复 ingest；下一回合带失败注记。无 commit 的回合由恢复作业补写。
-- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。执行器启动前先写持久化开始标记；开始标记不可写时不执行执行器（受控失败，等待重试）。作业预写（`job_completion`）失败时，恢复来源回退到持久化恢复记录（`job_recovery`，按 `job_id` 唯一索引；迁移时由旧审计转录回填，审计表仅留可追踪摘要）；若核心写入与恢复记录也同时失败，服务重建后仍据开始标记按 `uncertain` 收尾而不重跑执行器。恢复对象携带读取时的遗忘版本，最终记忆写入事务先锁定并复核版本，再执行持有权检查和事件/画像/完成事实写入。迁移降级前把 `job_recovery` 待恢复负载还原为旧版审计转录，直接由 0039 或经 0040/0041 回滚到 0038 后仍可恢复（跨过 0039→0038 的降级统一先还原再删表，目标仍为 0039 时保留表）；旧审计正文回填后只保留摘要。混合确认与未确认发送一律按 `uncertain` 处理（优先于是否提交、执行器中断与记忆失败判定），正常执行、服务重启与记忆恢复三个入口保持一致；普通非调度回合也在装配输入前读取遗忘版本并在最终写入事务复核，`/forget` 后不再写回旧输入的新事件、画像与归档；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。无 `job_id` 的历史发送按作业 ID 序号在 0..1,048,575 内识别；超界且已有匹配证据时，仅未确认的残留旧行按 `uncertain` 保守处理，其他作业的已确认发送不改变本作业结论；清理删除这类未确认旧行前先为仍活跃且已有匹配证据的作业持久化 `uncertain` 结论，不把不确定升级为已确认发送。Callback 待发送上限只计 pending，满载时 `task_completion`（委托履约回投）优先于 `reminder`：完成回投可取消最早的较低优先级提醒（全为完成时保持同源最新），提醒可替换同源/更早提醒，满载均为完成时拒绝本次提醒登记并返回失败。委托任务创建时记录遗忘版本，完成与回投前在遗忘版本锁内复核；版本变化时委托按取消收敛、不写 Callback，待记账用量仍照常补偿。
+- **作业完成事实**：执行器结果（`RunOutcome.kind`）、核心记忆持久化（`persisted` / `memory_failed`）与调度入口的消费决定分开记录。`sent`、`silent` 为成功完成；`interrupted`、`uncertain`、`send_failed`、`failed` 为非成功完成事实，不自动重放。执行器启动前先写持久化开始标记；开始标记不可写时不执行执行器（受控失败，等待重试）。作业预写（`job_completion`）失败时，恢复来源回退到持久化恢复记录（`job_recovery`，按 `job_id` 唯一索引；迁移时由旧审计转录回填，审计表仅留可追踪摘要）；若核心写入与恢复记录也同时失败，服务重建后仍据开始标记按 `uncertain` 收尾而不重跑执行器。恢复对象携带读取时的遗忘版本，最终记忆写入事务先锁定并复核版本，再执行持有权检查和事件/画像/完成事实写入。迁移降级前把 `job_recovery` 待恢复负载还原为旧版审计转录，直接由 0039 或经 0040/0041 回滚到 0038 后仍可恢复（跨过 0039→0038 的降级统一先还原再删表，目标仍为 0039 时保留表）；旧审计正文回填后只保留摘要。混合确认与未确认发送一律按 `uncertain` 处理（优先于是否提交、执行器中断与记忆失败判定），正常执行、服务重启与记忆恢复三个入口保持一致；普通非调度回合也在装配输入前读取遗忘版本并在最终写入事务复核，`/forget` 后不再写回旧输入的新事件、画像与归档；Callback 对 `sent` / `silent` 记送达、其余记失败重试，linger 恢复出终态即结束、记忆待恢复时保持 pending。无 `job_id` 的历史发送按作业 ID 序号在 0..1,048,575 内识别；超界且已有匹配证据时，仅未确认的残留旧行按 `uncertain` 保守处理，其他作业的已确认发送不改变本作业结论；清理删除这类未确认旧行前先为仍活跃且已有匹配证据的作业持久化 `uncertain` 结论，不把不确定升级为已确认发送。Callback 待发送上限只计 pending，满载时 `task_completion`（委托履约回投）优先于 `reminder`：完成回投可取消最早的较低优先级提醒（全为完成时保持同源最新），提醒可替换同源/更早提醒，满载均为完成时拒绝本次提醒登记并返回失败。委托任务创建时记录遗忘版本，完成与回投前在遗忘版本锁内复核；版本变化时委托按取消收敛、不写 Callback，待记账用量仍照常补偿。无正文恢复只收敛作业执行结论（审计记最终结论而非 `memory_recovered`），不声称核心记忆已写入；待记账用量另存 `pending_cost` 台账（与 `delegate_task` 成本列同事务镜像）；`/forget` 删除会话表后台账保留，仍照常补偿，补偿成功后清除台账。
 - **并发**：worker 信号量 64、目标 50、全局队列 200；排队超 60 秒真人回合回"忙，稍等"并丢弃、调度作业直接丢；跨 chat 轮转公平；单 chat 单飞。
 - **子智能体**：独立并发池，全局 8、每 chat 1（数据库唯一 `running` 行＋租约，跨进程故障模型见 ADR-0020）；不占回合轮数，不计 worker。
 
@@ -66,7 +66,7 @@ flowchart TD
 - **遗忘**：低 importance＋高 age 自然降权；`/forget` 清短期记录；长期走曲线。
 - **Embedding**：每回合最多一次、最多 16 条；超出只存文本，下次补。
 - **归档**：episodic 与 checkpoint 分 collection、分条化；压缩前 `PreCompact` 收割。
-- **保留**：非必要信息一律 30 天（`sent`、action、转录、决策、成本、普通日志、审计）；必要＝profile/event/relation/knowledge/skill/affect/alias，至 `/forget` 或遗忘曲线。清理活跃作业候选使用系统 temp 下的临时 SQLite 索引（前缀 dxkuma-cleanup-），索引读写、周期性循环引用回收与闲置工作目录删除都在工作线程执行，循环引用回收按有界间隔进行、不再每批触发；本轮本机标定（内存 SQLite、tracemalloc）：48000 候选清理峰值约 1.05 MB、耗时约 19 秒，CI 用例以峰值低于 1.3 MB、耗时低于 60 秒为界（单次实测口径，非耗时硬保证，耗时随候选数增长）；临时索引随上下文退出清理；进程被强杀时可能残留该临时目录，仅含候选键索引，可直接删除。
+- **保留**：非必要信息一律 30 天（`sent`、action、转录、决策、成本、普通日志、审计）；必要＝profile/event/relation/knowledge/skill/affect/alias，至 `/forget` 或遗忘曲线。清理活跃作业候选使用系统 temp 下的临时 SQLite 索引（前缀 dxkuma-cleanup-），索引读写、周期性年轻代循环引用回收（`gc.collect(0)`，仍会短暂占用解释器）与闲置工作目录删除都在工作线程执行，循环引用回收按有界间隔进行、不再每批触发；候选索引操作与关闭用锁串行，取消或异常时也等工作线程关闭完成；本轮本机标定（内存 SQLite、tracemalloc）：48000 候选清理峰值约 1.05 MB、耗时约 19 秒，CI 用例以峰值低于 1.3 MB、耗时低于 60 秒为界（单次实测口径，非耗时硬保证，耗时随候选数增长）；临时索引随上下文退出清理；进程被强杀时可能残留该临时目录，仅含候选键索引，可直接删除。
 
 ## 5. 存在感（Presence）
 
@@ -112,14 +112,14 @@ flowchart TD
 
 ## 9. 运营与可观测
 
-- **成本**：七池 reply/proactive/reflection/multimodal/embedding/delegate/tts，各自预算＋熔断；前台 reply 优先保；`/cost` 查日/月及本地时区今日全部委托执行代次用量（不截断；监护人看全局，其他私聊用户只看本会话）。
+- **成本**：七池 reply/proactive/reflection/multimodal/embedding/delegate/tts，各自预算＋熔断；前台 reply 优先保；`/cost` 查日/月及 `DXKUMA_TIMEZONE`（未设回退 `TZ`，再回退进程本地时区）自然日 `[今日 00:00, 明日 00:00)` 内全部委托执行代次用量（不截断；监护人看全局，其他私聊用户只看本会话；窗口不含未来时间；日成本熔断同用该自然日窗口；迟到补记按实际发生时间入账）。
 - **决策快照**：每次主动/沉默/回复记门控各级得分、级二裁决、注入条目、情感态、预算余量、命中意图；`/why` 拉最近一次进程侧解释；`/why_query` 给候选记忆分维度得分。
 - **可测性**：门控、情感方程、召回打分、节奏、静默设计为无 IO 纯函数；时钟/随机/存储可注入；录制回放；性质测试。
 - **可观测**：tracing/metrics/异常上报与快照同基建。
 
 ## 10. 存储
 
-- **Postgres 表**：`chat`、`event`、`event_participants`、`fact`、`relation`、`relationship_axes`、`alias`、`affect_fast`、`affect_slow`、`knowledge`、`skill`、`action`、`archive`、`archive_failure`、`callback`、`intent`、`sent`、`round`、`decision`、`audit`、`ingest_job`、`cost`、`scheduled_job`、`job_completion`、`job_recovery`、`silence_budget`、`chat_unlock`、`chat_activity`、`recall_state`、`typing_status`、`slow_interrupt`、`pull_consent`、`sticker_learning`、`learned_sticker`、`delegate_task`、`reflection_state`、`proactivity_offset`、`proactive_attempt`、`unanswered`、`guardian`、`trial_whitelist`、`chat_setting`。
+- **Postgres 表**：`chat`、`event`、`event_participants`、`fact`、`relation`、`relationship_axes`、`alias`、`affect_fast`、`affect_slow`、`knowledge`、`skill`、`action`、`archive`、`archive_failure`、`callback`、`intent`、`sent`、`round`、`decision`、`audit`、`ingest_job`、`cost`、`scheduled_job`、`job_completion`、`job_recovery`、`silence_budget`、`chat_unlock`、`chat_activity`、`recall_state`、`typing_status`、`slow_interrupt`、`pull_consent`、`sticker_learning`、`learned_sticker`、`delegate_task`、`pending_cost`、`reflection_state`、`proactivity_offset`、`proactive_attempt`、`unanswered`、`guardian`、`trial_whitelist`、`chat_setting`。
 - **Qdrant**：episodic 与 checkpoint 两 collection；维度建库冻结，换 embedding＝全量 re-index。
 - **迁移**：Alembic；schema 变更必须带 down。
 - **清理作业**：30 天非必要清理、审计同 30 天；embedding 补批量扫描。
