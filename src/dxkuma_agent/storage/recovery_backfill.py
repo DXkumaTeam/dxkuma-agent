@@ -458,9 +458,10 @@ def backfill_job_recovery(
                     {"target_audit_id": row_id, "target_audit_payload": summary}
                 )
             current_version = current_versions.get(chat_id, 0)
-            if has_chat_forget and _parsed_forget_version(payload) != current_version:
+            parsed_version = _parsed_forget_version(payload)
+            if has_chat_forget and (parsed_version or 0) != current_version:
                 # 有当前会话版本表时先严格筛出等于当前版本的记录，再参与排序；
-                # 缺版本或无法解析版本的旧审计不进入候选。
+                # 缺版本或无法解析版本的旧审计按版本 0 处理。
                 continue
             _merge_incoming(
                 entries,
