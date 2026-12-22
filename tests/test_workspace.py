@@ -465,3 +465,32 @@ async def test_prune_and_tombstone_count_only_successful_rmtree(
     monkeypatch.setattr(workspace_mod.shutil, "rmtree", original)
     assert prune(tmp_path, datetime.now(UTC) + timedelta(days=1)) == 1
     assert not tombstone.exists()
+
+
+def test_merge_tree_does_not_overwrite_racing_destination(
+    tmp_path, monkeypatch
+) -> None:
+    import pytest
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "work.txt").write_text("source", encoding="utf-8")
+    real_replace = workspace_mod.os.replace
+    raced = [False]
+
+    def racing_replace(src, dst):
+        if not raced[0]:
+            raced[0] = True
+            (target / "work.txt").write_text("new active contents", encoding="utf-8")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(workspace_mod.os, "replace", racing_replace)
+    with pytest.raises(FileExistsError, match="merge conflict"):
+        _merge_tree(source, target)
+    assert (target / "work.txt").read_text(encoding="utf-8") == "new active contents"
+    assert (source / "work.txt").read_text(encoding="utf-8") == "source"

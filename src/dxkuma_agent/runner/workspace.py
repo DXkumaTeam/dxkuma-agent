@@ -10,6 +10,7 @@ import os
 import shutil
 import uuid
 from collections.abc import Iterable
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -171,6 +172,66 @@ def _same_file(left: Path, right: Path) -> bool:
         return False
 
 
+def _place_without_overwrite(source: Path, destination: Path) -> None:
+    """原子创建目标，绝不覆盖合并期间活跃写入者刚生成的文件。"""
+    if source.is_symlink():
+        try:
+            os.symlink(
+                os.readlink(source),
+                destination,
+                target_is_directory=source.is_dir(),
+            )
+        except FileExistsError as exc:
+            raise FileExistsError(f"merge conflict: {destination}") from exc
+        os.replace(destination, destination)
+        if not _same_file(source, destination):
+            raise FileExistsError(f"merge conflict: {destination}")
+        source.unlink()
+        return
+    temp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.merge")
+    try:
+        try:
+            shutil.copy2(source, temp)
+            try:
+                os.link(temp, destination)
+            except FileExistsError as exc:
+                raise FileExistsError(f"merge conflict: {destination}") from exc
+            except OSError:
+                # 某些文件系统不支持硬链接；用独占创建保留“不覆盖”语义。
+                flags = (
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+                )
+                try:
+                    fd = os.open(destination, flags)
+                except FileExistsError as exc:
+                    raise FileExistsError(f"merge conflict: {destination}") from exc
+                try:
+                    with (
+                        os.fdopen(fd, "wb") as target_file,
+                        temp.open("rb") as src_file,
+                    ):
+                        shutil.copyfileobj(src_file, target_file)
+                    with suppress(OSError):
+                        shutil.copystat(temp, destination)
+                except BaseException:
+                    with suppress(OSError):
+                        destination.unlink()
+                    raise
+        finally:
+            with suppress(OSError):
+                temp.unlink()
+        # 目标已原子占位；在移走源文件前复核目标是否被活跃写入者替换，
+        # 冲突时两边内容都保留并报错。replace 目标自身不改变已创建文件。
+        os.replace(destination, destination)
+        if not _same_file(source, destination):
+            raise FileExistsError(f"merge conflict: {destination}")
+        source.unlink()
+    except BaseException:
+        with suppress(OSError):
+            temp.unlink()
+        raise
+
+
 def _merge_tree(source: Path, target: Path) -> None:
     if target.is_symlink():
         raise FileExistsError(f"merge target is a symlink: {target}")
@@ -191,7 +252,7 @@ def _merge_tree(source: Path, target: Path) -> None:
             if not _same_file(child, destination):
                 raise FileExistsError(f"merge conflict: {destination}")
         else:
-            os.replace(child, destination)
+            _place_without_overwrite(child, destination)
 
 
 def _finish_claimed(
