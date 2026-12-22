@@ -314,3 +314,17 @@ grill 时核实：本条与 [issue #180](https://code.srcz.one/ProjectKuma/arise
 - 模块：`presence/environment.py`, `adapters/postprocessor.py`
 - 测试：`tests/presence/test_environment.py`
 - 迁移门：4
+
+## 更新（2026-12-22，用户口令）：戳一戳统一改走环境路径
+
+用户当日口令：把 `to_me` poke 也算成环境而非唤醒。据此所有 poke（`target_is_self=True/False`、
+群聊/私聊）统一经 `environment_tick` 进入环境路径，不再走 reactive 唤醒；reaction 命中本人仍走
+reactive `submit`。
+
+- `InteractionEvent` 新增 `wakes: bool = True`；`to_interaction` 对 poke 设 `wakes=False`。入口
+  （`entry_reactive._on_notice`）仅 `target_is_self and wakes` 走 reactive `interaction()`，其余转
+  `environment_tick`。未注册 kind 的丢弃规则不变。
+- `onebot12.environment_signal` 兜底同步移除“戳本人返回 `None`”的特判，poke 分支一律返回
+  `EnvironmentSignal`（registry 命中时仍提前返回，兜底保持一致）。
+- 此前更新节中“命中本人 poke/reaction 走 interaction/reactive”的边界描述对 reaction 继续有效，
+  poke 部分由本节替代。

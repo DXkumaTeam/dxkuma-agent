@@ -175,3 +175,10 @@ tier-2 的优先级测试覆盖，避免实现时只按字面抓贴纸学习/插
 - 模块：`gating/pipeline.py`
 - 测试：`tests/gating/*`
 - 迁移门：1
+
+## 更新（2026-12-22，用户口令）：poke 改走环境触发源
+
+用户当日口令：把 `to_me` poke 也算成环境而非唤醒。所有 poke（含 `target_is_self=True`）现在经
+`environment_tick` 以 `TriggerKind.ENVIRONMENT` / `GateKind.ENVIRONMENT` 进入统一两级门与共享
+沉默预算，不再作为事件触发源；reaction 命中本人仍走事件触发。统一触发管线与全上下文注入不变，
+仅 poke 的触发源归类从“事件触发”改为“环境触发”。

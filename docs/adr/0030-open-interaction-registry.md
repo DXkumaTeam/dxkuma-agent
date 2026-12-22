@@ -176,3 +176,12 @@ poke 的 `target_id` 与 `self_id` 都在事件里，适配器直接判。这与
 - 模块：`adapters/interactions.py`, `tools/interactions.py`
 - 测试：`tests/adapters/test_interactions.py`
 - 迁移门：4
+
+## 更新（2026-12-22，用户口令）：poke 不计唤醒，统一走环境路径
+
+用户当日口令：把 `to_me` poke 也算成环境而非唤醒。`InteractionEvent` 新增 `wakes: bool = True`，
+`to_interaction` 对 poke 设 `wakes=False`；入口 `_on_notice` 改为仅 `target_is_self and wakes`
+走 reactive `interaction()`，其余（所有 poke、旁观 reaction、其他 `wakes=False` 交互）转
+`environment_tick`。reaction 命中本人（`sent_log.by_message` 覆写 `target_is_self=True`）因默认
+`wakes=True` 仍走 reactive。`onebot12.environment_signal` 的兼容兜底也不再排除戳本人。原决策中
+“`target_is_self=True` 走 reactive、旁观走环境”的表述对 reaction 保持有效，poke 按本节改走环境。

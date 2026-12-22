@@ -31,9 +31,9 @@ light context（人格+情感态+未决意图+近期摘要+距上次交互/时�
 - light context 组装顺序：情感态 → 时段 → 未决意图 → 距上次交互 → 近 1 天事件
   摘要；不注入画像/关系/召回/近期 sent/触发知识，也不带冷启动提示（ADR-0007）。
 - 时段与距上次交互是纯声明性文本，不驱动任何公式；距上次交互低于 30 分钟不提；时段只进 light。
-- 环境信号：群内旁观 poke（目标非本人）、群消息表情回应 → `EnvironmentSignal` 分型；级一固定
+- 环境信号：poke（含戳本人）、群消息表情回应 → `environment_tick` 环境路径分型；级一固定
   0.8 显著分，走独立低优先级预算池、全上下文事件回合；普通 notice 丢弃；不产生记忆（易逝）。
-  戳本人不走环境信号，直接进 reactive 主路径（ADR-0023/0029，级一满分、冷启动 floor 生效）。
+  reaction 命中本人仍走 reactive 主路径（级一满分、冷启动 floor 生效）；poke 不再走 reactive。
   入站 poke/reaction 均已由 `adapters/interactions.REGISTRY` 渲染；未注册 kind 在入口整条丢弃，
   不进环境信号。智能体源事件（`is_bot`）不进 tier-1 氛围，与消息共用连续计数：超过
   `DXKUMA_LOOP_BREAKER_THRESHOLD` 即丢弃，人源事件清零。
@@ -47,9 +47,9 @@ light context（人格+情感态+未决意图+近期摘要+距上次交互/时�
   成功发言会刷新能量窗（默认 120s，`slow_interrupt_energy_boost` 按 60s 半衰期叠加到 energy），
   窗内非 @ 群消息走 `trigger_kind=event` 的统一门与全上下文；未接话内容不落库。
 - `/setslowinterrupt` 的群管理员判定走 `get_group_member_info` 的 role（admin/owner），失败即拒绝。
-- reaction 命中本人（`sent` 有 `message_id`）与 poke 本人一样走 reactive；reaction 取
-  `is_add=True`，撤回表情不触发；旁观 reaction 走环境信号。命中判定在入口查 `sent_log`，
-  事件形状与渲染均来自开放 registry（ADR-0030）。
+- reaction 命中本人（`sent` 有 `message_id`）仍走 reactive；所有 poke（含戳本人）走环境路径；
+  reaction 取 `is_add=True`，撤回表情不触发；旁观 reaction 走环境信号。命中判定在入口查
+  `sent_log`，事件形状与渲染均来自开放 registry（ADR-0030）。
 - 实时状态（ADR-0026，私聊）：`typing`/`input_status` notice 记 10s TTL 的输入事实，注入快照
   “对方正在输入…”；`online`/`presence` notice 只把冷场计时缩短为基准的 0.2，仍走既有门。
   `DXKUMA_READ_STATUS=0` 整体关闭。
@@ -60,8 +60,8 @@ light context（人格+情感态+未决意图+近期摘要+距上次交互/时�
 
 ## 未完成
 
-- 平台信号入口：旁观 poke、群表情回应、tier-1 群消息/notice 速率 EMA 已接；命中本人的 reaction
-  已用 `sent.by_message` 判定；其他插件事件未接。**平行感知已裁定不做**（2026-12-08）。
+- 平台信号入口：poke（含戳本人）、群表情回应、tier-1 群消息/notice 速率 EMA 已接；命中本人的
+  reaction 已用 `sent.by_message` 判定；其他插件事件未接。**平行感知已裁定不做**（2026-12-08）。
 - 发侧交互已接：`reply` 的 `quote_message_id` 带本会话校验；`react` 经 OneBot
   `set_msg_emoji_like` 发表情回应（数字 id 或 unicode）；`poke` 经 `group_poke`/`friend_poke`
   戳人（默认当前发言人）。三者刹车第二层均放行，成功写 `reaction_sent`/`poke_sent` 审计；
