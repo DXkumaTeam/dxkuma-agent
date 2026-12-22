@@ -752,6 +752,7 @@ class RoundService:
             profiles=recovery.profiles,
             pending_outcome=recovery.pending_outcome,
             forget_version=forget_version_at,
+            observed_at=recovery.observed_at,
         )
         self._remember_pending(completion, forget_version=forget_version_at)
         failed = replace(
@@ -1527,6 +1528,11 @@ class RoundService:
             )
         if extra:
             preamble = preamble + "\n\n" + extra if preamble else extra
+        forgotten = False
+        if self._db is not None and forget_version_start is not None:
+            forgotten = (
+                await forget_version(self._db, rnd.chat_id) != forget_version_start
+            )
         pipeline.enter(Phase.SDK)
         if idempotency_scope is not None and self._job_outcomes is not None:
             try:
@@ -1561,17 +1567,22 @@ class RoundService:
                     persisted=False,
                 )
         executor_failed = False
-        try:
-            async with asyncio.timeout(self._wall_seconds):
-                await self._executor.execute(
-                    rnd, batch.events, tx, note, preamble, affect.energy, unlock
-                )
-        except TimeoutError:
-            executor_failed = True
-            await tx.degrade("wall_clock")
-        except Exception as exc:
-            executor_failed = True
-            await tx.degrade(f"executor:{type(exc).__name__}: {exc}"[:300])
+        if not forgotten and self._db is not None and forget_version_start is not None:
+            forgotten = (
+                await forget_version(self._db, rnd.chat_id) != forget_version_start
+            )
+        if not forgotten:
+            try:
+                async with asyncio.timeout(self._wall_seconds):
+                    await self._executor.execute(
+                        rnd, batch.events, tx, note, preamble, affect.energy, unlock
+                    )
+            except TimeoutError:
+                executor_failed = True
+                await tx.degrade("wall_clock")
+            except Exception as exc:
+                executor_failed = True
+                await tx.degrade(f"executor:{type(exc).__name__}: {exc}"[:300])
         executor_failed = executor_failed or tx.interrupted
         if rnd.tokens or rnd.cache_read or rnd.cache_creation:
             if self._cost is not None:
@@ -1645,7 +1656,6 @@ class RoundService:
         )
         recorded_completion = False
         ownership_lost = False
-        forgotten = False
         pending_recovery = (
             JobRecovery(
                 job_id=idempotency_scope,

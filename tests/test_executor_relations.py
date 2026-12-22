@@ -1519,3 +1519,530 @@ async def test_send_voice_after_forget_skips_synthesis_charge_and_send(
     assert hook.charged == []
     assert sender.calls == 0
     assert r.sends == 0
+
+
+async def test_note_pending_intent_after_forget_rejects_and_stores_nothing(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.drive import SqlDrive
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import intent as intent_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    captured = capture_tools(monkeypatch)
+    drive = SqlDrive(db)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        drive=drive,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    await forget_chat(db, NoopVectors(), str(CHAT))
+    result = await captured["tools"]["note_pending_intent"].handler(
+        {"content": "旧执行器记下的意图"}
+    )
+    async with db.session() as s:
+        rows = (await s.execute(select(intent_t))).all()
+    assert result.get("is_error")
+    assert rows == []
+
+
+async def test_forget_clears_pending_intents(db: Database) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.drive import SqlDrive
+    from dxkuma_agent.storage.tables import intent as intent_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    drive = SqlDrive(db)
+    await drive.note_intent(str(CHAT), "旧待办")
+    await forget_chat(db, NoopVectors(), str(CHAT))
+    async with db.session() as s:
+        rows = (await s.execute(select(intent_t))).all()
+    assert rows == []
+
+
+async def test_cancel_callback_after_forget_does_not_cancel_new_callback(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import callback as cb_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        callbacks=calls,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    await forget_chat(db, NoopVectors(), str(CHAT))
+    callback_id = await calls.add(
+        str(CHAT),
+        content="新回调",
+        fire_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    result = await captured["tools"]["cancel_callback"].handler(
+        {"callback_id": callback_id}
+    )
+    async with db.session() as s:
+        state = (
+            await s.execute(select(cb_t.c.state).where(cb_t.c.id == callback_id))
+        ).scalar_one()
+    assert result.get("is_error")
+    assert state == "pending"
+
+
+async def test_cancel_delegate_task_after_forget_keeps_new_task(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    captured = capture_tools(monkeypatch)
+    calls = SqlCallbacks(db)
+    store = SqlDelegate(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    delegator = Delegator(store, calls, run)
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        delegator=delegator,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    await forget_chat(db, NoopVectors(), str(CHAT))
+    task_id = await store.create(str(CHAT), "新委托")
+    result = await captured["tools"]["cancel_delegate_task"].handler({})
+    row = await store.by_id(task_id)
+    assert result.get("is_error")
+    assert row is not None and row["state"] == "running"
+    assert row["cancel_requested"] is False
+
+
+async def test_search_memory_after_forget_skips_embedding_cost_and_query(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class CountingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            return [[0.1] for _ in texts]
+
+    class CountingCost:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            self.calls += 1
+
+    class CountingMemory(SqlMemory):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.recalls = 0
+
+        async def recall(self, *args: Any, **kwargs: Any):
+            self.recalls += 1
+            return await super().recall(*args, **kwargs)
+
+        async def search_text(self, *args: Any, **kwargs: Any):
+            self.recalls += 1
+            return await super().search_text(*args, **kwargs)
+
+    captured = capture_tools(monkeypatch)
+    embedder = CountingEmbedder()
+    cost = CountingCost()
+    memory = CountingMemory(db, FakeVectors())
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        memory=memory,
+        embedder=embedder,
+        cost=cost,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=1.0)
+    await forget_chat(db, NoopVectors(), str(CHAT))
+    result = await captured["tools"]["search_memory"].handler({"query": "旧记忆"})
+    assert result.get("is_error")
+    assert embedder.calls == 0
+    assert cost.calls == 0
+    assert memory.recalls == 0
+
+
+async def test_search_memory_forget_during_embed_skips_cost_and_query(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class ForgettingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            await forget_chat(db, NoopVectors(), str(CHAT))
+            return [[0.1] for _ in texts]
+
+    class CountingCost:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            self.calls += 1
+
+    class CountingMemory(SqlMemory):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.recalls = 0
+
+        async def recall(self, *args: Any, **kwargs: Any):
+            self.recalls += 1
+            return await super().recall(*args, **kwargs)
+
+    captured = capture_tools(monkeypatch)
+    embedder = ForgettingEmbedder()
+    cost = CountingCost()
+    memory = CountingMemory(db, FakeVectors())
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        memory=memory,
+        embedder=embedder,
+        cost=cost,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=1.0)
+    result = await captured["tools"]["search_memory"].handler({"query": "旧记忆"})
+    assert result.get("is_error")
+    assert embedder.calls == 1
+    assert cost.calls == 0
+    assert memory.recalls == 0
+
+
+async def test_inject_skills_forget_during_embed_returns_error(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class ForgettingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            await forget_chat(db, NoopVectors(), str(CHAT))
+            return [[0.1] for _ in texts]
+
+    class VectorStore:
+        def __init__(self) -> None:
+            self.searches = 0
+
+        async def ensure_collections(self) -> None: ...
+
+        async def upsert(self, *args: Any, **kwargs: Any) -> None: ...
+
+        async def search(self, collection: str, vector: Any, *, limit: int = 0):
+            self.searches += 1
+            return []
+
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class SkillStore:
+        def __init__(self) -> None:
+            self.searches = 0
+
+        async def search(self, query: str, *, limit: int = 0):
+            self.searches += 1
+            return []
+
+        async def get(self, name: str) -> str | None:
+            return None
+
+        async def get_by_id(self, item_id: str) -> tuple[str, str] | None:
+            return None
+
+    class CountingCost:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            self.calls += 1
+
+    captured = capture_tools(monkeypatch)
+    embedder = ForgettingEmbedder()
+    vectors = VectorStore()
+    skills = SkillStore()
+    cost = CountingCost()
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        skills=skills,
+        embedder=embedder,
+        vectors=vectors,
+        cost=cost,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["inject_skills"].handler({"query": "旧技能"})
+    assert result.get("is_error")
+    assert embedder.calls == 1
+    assert cost.calls == 0
+    assert vectors.searches == 0
+    assert skills.searches == 0
+
+
+async def test_send_voice_forget_during_cost_write_skips_hook_and_send(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class CountingTts(FakeTts):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def synthesize(self, text: str, voice_id: str | None = None):
+            self.calls += 1
+            return b"x", len(text)
+
+    class CountingSender(VoiceSender):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def send_voice(
+            self, chat: ChatKey, audio: bytes, *, ext: str = "mp3"
+        ) -> str:
+            self.calls += 1
+            return "v1"
+
+    class Hook:
+        def __init__(self) -> None:
+            self.charged: list[tuple[str, str, int]] = []
+
+        async def charge(self, chat_id: str, *, reason: str, amount: int) -> None:
+            self.charged.append((chat_id, reason, amount))
+
+    class ForgettingCost:
+        def __init__(self) -> None:
+            self.adds = 0
+
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            self.adds += 1
+            await forget_chat(db, NoopVectors(), str(CHAT))
+
+    captured = capture_tools(monkeypatch)
+    sender = CountingSender()
+    tts = CountingTts()
+    hook = Hook()
+    cost = ForgettingCost()
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        tts=tts,
+        cost=cost,
+        economic_hook=hook,
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["send_voice"].handler({"text": "你好"})
+    async with db.session() as s:
+        rows = (await s.execute(select(sent_t))).all()
+    assert result.get("is_error")
+    assert tts.calls == 1
+    assert cost.adds == 1
+    assert hook.charged == []
+    assert sender.calls == 0
+    assert rows == []
+    assert r.sends == 0
+
+
+async def test_send_voice_cost_failure_releases_reservation(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class CountingTts(FakeTts):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def synthesize(self, text: str, voice_id: str | None = None):
+            self.calls += 1
+            return b"x", len(text)
+
+    class CountingSender(VoiceSender):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def send_voice(
+            self, chat: ChatKey, audio: bytes, *, ext: str = "mp3"
+        ) -> str:
+            self.calls += 1
+            return "v1"
+
+    class FailingCost:
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            raise RuntimeError("tts cost down")
+
+    captured = capture_tools(monkeypatch)
+    sender = CountingSender()
+    tts = CountingTts()
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        tts=tts,
+        cost=FailingCost(),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["send_voice"].handler({"text": "你好"})
+    async with db.session() as s:
+        rows = (await s.execute(select(sent_t))).all()
+    assert result.get("is_error")
+    assert tts.calls == 1
+    assert sender.calls == 0
+    assert rows == []
+    assert r.sends == 0
+
+
+async def test_send_voice_audit_failure_after_send_keeps_success(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class CountingTts(FakeTts):
+        async def synthesize(self, text: str, voice_id: str | None = None):
+            return b"x", len(text)
+
+    class CountingSender(VoiceSender):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def send_voice(
+            self, chat: ChatKey, audio: bytes, *, ext: str = "mp3"
+        ) -> str:
+            self.calls += 1
+            return "v1"
+
+    class FailingAudit:
+        async def write(self, kind: str, **fields: Any) -> None:
+            if kind == "tts_sent":
+                raise RuntimeError("audit down")
+
+    captured = capture_tools(monkeypatch)
+    sender = CountingSender()
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        tts=CountingTts(),
+        audit=FailingAudit(),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    result = await captured["tools"]["send_voice"].handler({"text": "你好"})
+    assert not result.get("is_error")
+    assert sender.calls == 1
+    assert r.sends == 1

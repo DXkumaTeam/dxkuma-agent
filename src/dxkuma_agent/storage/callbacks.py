@@ -219,8 +219,23 @@ class SqlCallbacks:
         *,
         chat_id: str | None = None,
         guard: Guard | None = None,
+        forget_version: int | None = None,
     ) -> bool:
         async with self._db.transaction() as s:
+            if forget_version is not None:
+                target_chat = chat_id
+                if target_chat is None:
+                    target_chat = (
+                        await s.execute(
+                            select(cb_t.c.chat_id).where(cb_t.c.id == callback_id)
+                        )
+                    ).scalar_one_or_none()
+                if target_chat is None:
+                    return False
+                check_forget_version(
+                    await lock_forget_version(self._db, s, target_chat),
+                    forget_version,
+                )
             await self._db.guard_write(s, guard)
             stmt = (
                 update(cb_t)

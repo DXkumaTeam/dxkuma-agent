@@ -6348,6 +6348,7 @@ async def test_old_journal_recovery_does_not_overwrite_newer_pending_completion(
             profiles=[],
             pending_outcome="sent",
             forget_version=0,
+            observed_at=datetime.now(UTC),
         )
         recovered = await svc._recover_job_memory(old_completion)
         async with db.session() as s:
@@ -8282,13 +8283,8 @@ async def test_record_rejects_unidentified_pending_with_explicit_started() -> No
 async def test_cache_writeback_rechecks_journal_created_after_read(
     monkeypatch,
 ) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from sqlalchemy import update
-
     from dxkuma_agent.storage.job_outcomes import JobCompletion, SqlJobOutcomes
     from dxkuma_agent.storage.sent_log import SqlSentLog
-    from dxkuma_agent.storage.tables import job_recovery as jr_t
 
     db = Database("sqlite+aiosqlite://")
     await db.create_all()
@@ -8311,12 +8307,6 @@ async def test_cache_writeback_rechecks_journal_created_after_read(
                 profiles=[],
                 forget_version=0,
             )
-            async with db.transaction() as s:
-                await s.execute(
-                    update(jr_t)
-                    .where(jr_t.c.job_id == job_id)
-                    .values(journal_at=datetime.now(UTC) + timedelta(hours=1))
-                )
         return await original_record(self, recovery, **kwargs)
 
     monkeypatch.setattr(SqlJobOutcomes, "record", racing_record)
@@ -8397,3 +8387,126 @@ async def test_uncertain_missing_round_ids_are_not_treated_as_same_round() -> No
     assert state.round_id is None
     assert state.present is True
     assert state.uncertain is False
+
+
+async def test_forget_during_ack_prevents_old_input_reaching_executor(
+    monkeypatch,
+) -> None:
+    from dxkuma_agent.runner.transaction import RoundTransaction
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    seen: list[list[str]] = []
+
+    class Recording(Committer):
+        async def execute(self, round, events, *a, **kw) -> None:
+            seen.append([item.message_id for item in events])
+            await super().execute(round, events, *a, **kw)
+
+    original_ack = RoundTransaction.ack
+
+    async def ack_then_forget(self) -> None:
+        await original_ack(self)
+        await forget_chat(db, FakeVectors(), str(event().chat))
+
+    monkeypatch.setattr(RoundTransaction, "ack", ack_then_forget)
+    svc, audit = service(Recording(), db=db, sent_log=SqlSentLog(db))
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).all()
+            archived = (await s.execute(select(archive_t))).all()
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert seen == []
+    assert events == []
+    assert archived == []
+    assert any(row["kind"] == "round_ack" for row in audit.rows)
+
+
+async def test_missing_observed_at_does_not_override_explicit_journal() -> None:
+    from dxkuma_agent.storage.job_outcomes import JobRecovery, SqlJobOutcomes
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-missing-observed-journal"
+    outcomes = SqlJobOutcomes(db)
+    try:
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-new",
+            pending_outcome="silent",
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        recorded = await outcomes.record(
+            JobRecovery(
+                job_id=job_id,
+                chat_id=chat_id,
+                round_id="round-old",
+                outcome="pending",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        selection = await outcomes.current_recovery(job_id)
+        stored = await outcomes.get(job_id)
+    finally:
+        await db.dispose()
+    assert recorded is False
+    assert stored is None
+    assert selection.source == "journal"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-new"
+
+
+async def test_memory_failure_without_observed_at_cannot_override_newer_journal() -> (
+    None
+):
+    from dxkuma_agent.storage.job_outcomes import JobRecovery, SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-memory-failure-missing-observed"
+    outcomes = SqlJobOutcomes(db)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-new",
+            pending_outcome="silent",
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        applied = await svc._record_memory_failure(
+            JobRecovery(
+                job_id=job_id,
+                chat_id=chat_id,
+                round_id="round-old",
+                outcome="pending",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        selection = await outcomes.current_recovery(job_id)
+        stored = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert applied is False
+    assert stored is None
+    assert selection.source == "journal"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-new"

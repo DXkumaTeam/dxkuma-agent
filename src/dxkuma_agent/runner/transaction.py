@@ -182,7 +182,7 @@ class RoundTransaction:
     async def commit(
         self, payload: CommitPayload, *, allow_empty: bool = False
     ) -> None:
-        await self.check_owner()
+        await self.ensure_active()
         ids = {
             r.message_id
             for r in await self.sent_log.by_round(self.round.id)

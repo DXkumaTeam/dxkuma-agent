@@ -10,6 +10,7 @@ from sqlalchemy import RowMapping, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import check_forget_version, lock_forget_version
 from dxkuma_agent.storage.tables import intent as intent_t
 from dxkuma_agent.storage.tables import proactive_attempt as att_t
 from dxkuma_agent.storage.tables import recall_state as st_t
@@ -170,9 +171,15 @@ class SqlDrive:
         fire_at: datetime | None = None,
         context_mode: bool = False,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        forget_version: int | None = None,
     ) -> str:
         intent_id = uuid.uuid4().hex
         async with self._db.transaction() as s:
+            if forget_version is not None:
+                check_forget_version(
+                    await lock_forget_version(self._db, s, chat_id),
+                    forget_version,
+                )
             await self._db.guard_write(s, guard)
             await s.execute(
                 intent_t.insert().values(

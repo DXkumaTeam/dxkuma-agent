@@ -515,6 +515,10 @@ class SdkRoundExecutor:
             handle = str(args.get("handle", "")).strip()
             if not handle:
                 return fail("handle 为空")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，不再撤回")
             rec = await owned(handle)
             if rec is None:
                 return fail("handle 不属于本会话")
@@ -734,6 +738,10 @@ class SdkRoundExecutor:
             nonlocal dirty
             if self._skills is None:
                 return fail("技能库未接")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未检索技能")
             name = str(args.get("name", "")).strip()
             if name:
                 content = await self._skills.get(name)
@@ -773,7 +781,13 @@ class SdkRoundExecutor:
                     + f"\n…（已截断，原文 {len(content)} 字）"
                 )
             query = str(args.get("query", "")).strip()
-            rows, vector_used = await self._skill_candidates(query, str(round.chat_id))
+            try:
+                rows, vector_used = await self._skill_candidates(
+                    query, str(round.chat_id), before_cost=tx.ensure_active
+                )
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未检索技能")
             if not rows:
                 return ok("没有匹配的技能")
             lines = [
@@ -807,7 +821,10 @@ class SdkRoundExecutor:
                 delay = max(0, int(args.get("delay_seconds", 0)))
             except TypeError, ValueError:
                 return fail("delay_seconds 应为整数")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，提醒未登记")
             guard = tx.check_owner_in if tx.has_owner else None
             try:
                 async with self._callbacks.transaction() as s:
@@ -848,12 +865,20 @@ class SdkRoundExecutor:
             callback_id = str(args.get("callback_id", "")).strip()
             if not callback_id:
                 return fail("callback_id 为空")
-            await tx.check_owner()
-            if not await self._callbacks.cancel(
-                callback_id,
-                chat_id=round.chat_id,
-                guard=tx.check_owner_in if tx.has_owner else None,
-            ):
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未取消提醒")
+            try:
+                cancelled = await self._callbacks.cancel(
+                    callback_id,
+                    chat_id=round.chat_id,
+                    guard=tx.check_owner_in if tx.has_owner else None,
+                    forget_version=tx.forget_version,
+                )
+            except ForgetVersionMismatch:
+                return fail("会话已遗忘，未取消提醒")
+            if not cancelled:
                 return fail("没有待送达的这条 callback")
             await tx.audit.write(
                 "callback_cancelled",
@@ -882,20 +907,27 @@ class SdkRoundExecutor:
             content = str(args.get("content", "")).strip()
             if not content:
                 return fail("content 为空")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，意图未记录")
             delay = args.get("delay_seconds")
             fire_at = (
                 datetime.now(UTC) + timedelta(seconds=max(0, int(delay)))
                 if delay is not None
                 else None
             )
-            intent_id = await self._drive.note_intent(
-                round.chat_id,
-                content,
-                fire_at=fire_at,
-                context_mode=bool(args.get("context_mode", True)),
-                guard=tx.check_owner_in if tx.has_owner else None,
-            )
+            try:
+                intent_id = await self._drive.note_intent(
+                    round.chat_id,
+                    content,
+                    fire_at=fire_at,
+                    context_mode=bool(args.get("context_mode", True)),
+                    guard=tx.check_owner_in if tx.has_owner else None,
+                    forget_version=tx.forget_version,
+                )
+            except ForgetVersionMismatch:
+                return fail("会话已遗忘，意图未记录")
             await tx.audit.write(
                 "intent_noted",
                 round_id=round.id,
@@ -1268,10 +1300,13 @@ class SdkRoundExecutor:
             except ValueError as exc:
                 return fail(str(exc))
             may_be_empty = bool(payload.knowledge)
-            if may_be_empty:
-                await self._screen_knowledge(round.chat_id, events, payload)
             try:
+                await tx.ensure_active()
+                if may_be_empty:
+                    await self._screen_knowledge(round.chat_id, events, payload)
                 await tx.commit(payload, allow_empty=may_be_empty)
+            except RoundForgotten:
+                return fail("会话已遗忘，commit 未生效")
             except ValueError as exc:
                 return fail(str(exc))
             await self._audit_anaphora(tx, round, payload, events)
@@ -1293,6 +1328,10 @@ class SdkRoundExecutor:
             query = sanitize_query(str(args.get("query", "")), self._cfg.search_chars)
             if not query:
                 return fail("query 不能为空")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，未检索记忆")
             if await self._over("embedding", self._cfg.embedding_cap):
                 rows = await self._memory.search_text(
                     events[-1].chat,
@@ -1312,6 +1351,10 @@ class SdkRoundExecutor:
                 try:
                     with embed_meter() as meter:
                         vector = (await self._embedder.embed([query]))[0]
+                    try:
+                        await tx.ensure_active()
+                    except RoundForgotten:
+                        return fail("会话已遗忘，未检索记忆")
                     if meter[0] and self._cost is not None:
                         await self._cost.add(
                             "embedding",
@@ -1319,6 +1362,10 @@ class SdkRoundExecutor:
                             tokens=meter[0],
                             chat_id=str(events[-1].chat),
                         )
+                    try:
+                        await tx.ensure_active()
+                    except RoundForgotten:
+                        return fail("会话已遗忘，未检索记忆")
                     recalled = await self._memory.recall(
                         events[-1].chat,
                         events[-1].sender_id,
@@ -1362,6 +1409,10 @@ class SdkRoundExecutor:
                 resolve_subject(user_id)
             except ValueError as exc:
                 return fail(str(exc))
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，画像未记下")
             tx.queue_profile(
                 user_id=user_id,
                 key=str(args.get("key", "")),
@@ -1394,6 +1445,10 @@ class SdkRoundExecutor:
                 return fail("user_id 为空")
             if user_id == events[-1].sender_id:
                 return fail("不能查聊天对象自己")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，关系未查")
             edges = await self._memory.edges_for(user_id)
             chat = events[-1].chat
             actor = events[-1].sender_id
@@ -1421,7 +1476,10 @@ class SdkRoundExecutor:
             prompt = str(args.get("prompt", "")).strip()
             if not prompt:
                 return fail("prompt 为空")
-            await tx.check_owner()
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，委托未启动")
             chat_id = str(events[-1].chat)
             if self._delegator.busy(chat_id):
                 return fail("之前那个还在弄，先等它跑完")
@@ -1467,11 +1525,18 @@ class SdkRoundExecutor:
                 return fail("委托暂时不可用")
             from dxkuma_agent.runner.delegator import CancelStatus
 
-            await tx.check_owner()
-            status = await self._delegator.cancel(
-                str(events[-1].chat),
-                guard=tx.check_owner_in if tx.has_owner else None,
-            )
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，委托未取消")
+            try:
+                status = await self._delegator.cancel(
+                    str(events[-1].chat),
+                    guard=tx.check_owner_in if tx.has_owner else None,
+                    forget_version=tx.forget_version,
+                )
+            except ForgetVersionMismatch:
+                return fail("会话已遗忘，委托未取消")
             if status is CancelStatus.CANCELLED:
                 return ok("已取消")
             if status is CancelStatus.COMPLETED:
@@ -1495,6 +1560,10 @@ class SdkRoundExecutor:
         async def search_stickers(args: dict[str, Any]) -> dict[str, Any]:
             if self._stickers is None:
                 return fail("贴纸库暂时不可用")
+            try:
+                await tx.ensure_active()
+            except RoundForgotten:
+                return fail("会话已遗忘，贴纸未检索")
             chat_id = str(events[-1].chat)
             if not await self._stickers.enabled(chat_id):
                 return fail("本会话没开贴纸学习")
@@ -1620,16 +1689,21 @@ class SdkRoundExecutor:
                 await tx.release_unsent(key)
                 return fail("会话已遗忘，语音未发")
             if self._cost is not None:
-                await self._cost.add(
-                    "tts", amount=0.0, tokens=chars, chat_id=str(events[0].chat)
-                )
-            if self._economic_hook is not None:
                 try:
-                    await self._economic_hook.charge(
-                        str(events[0].chat), reason="tts", amount=chars
+                    await self._cost.add(
+                        "tts", amount=0.0, tokens=chars, chat_id=str(events[0].chat)
                     )
                 except Exception as exc:
-                    logger.warning("economic hook 失败：%s", exc)
+                    await tx.release_unsent(key)
+                    return fail(f"计费失败：{type(exc).__name__}: {exc}")
+                try:
+                    await tx.ensure_active()
+                except RoundForgotten:
+                    await tx.release_unsent(key)
+                    return fail("会话已遗忘，语音未发")
+                except JobInvalidated:
+                    await tx.release_unsent(key)
+                    raise
             try:
                 await tx.ensure_active()
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
@@ -1642,13 +1716,24 @@ class SdkRoundExecutor:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])
                 return fail(f"发送失败：{type(exc).__name__}: {exc}")
             await tx.sent(key, message_id)
+            if self._economic_hook is not None:
+                # 经济扣费只在语音实际发出后发生，避免已遗忘或发送失败仍扣费。
+                try:
+                    await self._economic_hook.charge(
+                        str(events[0].chat), reason="tts", amount=chars
+                    )
+                except Exception as exc:
+                    logger.warning("economic hook 失败：%s", exc)
             if self._audit is not None:
-                await self._audit.write(
-                    "tts_sent",
-                    chat_id=str(events[0].chat),
-                    chars=chars,
-                    voice_id=voice_id or "",
-                )
+                try:
+                    await self._audit.write(
+                        "tts_sent",
+                        chat_id=str(events[0].chat),
+                        chars=chars,
+                        voice_id=voice_id or "",
+                    )
+                except Exception as exc:
+                    logger.warning("tts 审计写入失败：%s", type(exc).__name__)
             sent_ids[message_id] = label
             dirty = True
             return ok(f"已发送语音，message_id={message_id}")
@@ -1908,7 +1993,11 @@ class SdkRoundExecutor:
         return cap > 0 and self._cost is not None and await self._cost.over(pool, cap)
 
     async def _skill_candidates(
-        self, query: str, chat_id: str = ""
+        self,
+        query: str,
+        chat_id: str = "",
+        *,
+        before_cost: Callable[[], Any] | None = None,
     ) -> tuple[list[tuple[str, str]], bool]:
         """返回 (候选, 是否向量检索)。失败或无 query 退回字面。"""
         if not query:
@@ -1927,6 +2016,8 @@ class SdkRoundExecutor:
             try:
                 with embed_meter() as meter:
                     vector = (await self._embedder.embed([query]))[0]
+                if before_cost is not None:
+                    await before_cost()
                 if meter[0] and self._cost is not None:
                     await self._cost.add(
                         "embedding", amount=0.0, tokens=meter[0], chat_id=chat_id
@@ -1941,6 +2032,8 @@ class SdkRoundExecutor:
                         rows.append(got)
                 if rows:
                     return rows, True
+            except RoundForgotten:
+                raise
             except Exception:
                 pass
         rows = await self._skills.search(query, limit=self._cfg.skill_list_limit)

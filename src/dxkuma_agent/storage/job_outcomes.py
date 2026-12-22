@@ -952,11 +952,12 @@ class SqlJobOutcomes:
             version = _source_version(row["journal_forget_version"], current)
             if version is not None and row["journal_round_id"] != recovery.round_id:
                 observed = recovery.observed_at
-                journal_ts = _source_timestamp(row["journal_at"])
                 if observed is None:
-                    if _source_timestamp(datetime.now(UTC)) < journal_ts:
-                        return False
-                elif _source_timestamp(observed) <= journal_ts:
+                    # 缺少观察时点的恢复对象不能用当前时间冒充新事实；
+                    # 已有不同轮次的 journal 时视为旧来源，不得覆盖。
+                    return False
+                journal_ts = _source_timestamp(row["journal_at"])
+                if _source_timestamp(observed) <= journal_ts:
                     return False
         return True
 
