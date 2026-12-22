@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -236,7 +236,26 @@ class RoundService:
         return self._presence
 
     async def submit(self, event: InboundEvent) -> None:
+        if self._db is not None and event.forget_version is None:
+            # 在消息进入队列/防抖批次之前绑定遗忘版本；之后发生的 /forget
+            # 只能让这份旧输入整体失效，不能把它归到新版本名下。
+            event.forget_version = await forget_version(self._db, str(event.chat))
         await self._dispatcher.submit(event)
+
+    async def _bind_batch_forget(self, batch: Batch, chat: ChatKey) -> int | None:
+        """绑定/校验批次内事件的遗忘版本，并丢弃已过期的旧输入。"""
+        if self._db is None:
+            return None
+        current = await forget_version(self._db, str(chat))
+        kept: list[InboundEvent] = []
+        for event in batch.events:
+            if event.forget_version is None:
+                event.forget_version = current
+                kept.append(event)
+            elif event.forget_version == current:
+                kept.append(event)
+        batch.events[:] = kept
+        return current
 
     async def _assemble(
         self,
@@ -621,6 +640,15 @@ class RoundService:
             self._pop_pending(job_id)
             return completion
         pending = self._pending_completions.get(job_id)
+        if (
+            pending is not None
+            and selection.source == "started"
+            and selection.completion is not None
+            and pending.round_id != selection.completion.round_id
+        ):
+            # 旧轮次的本地缓存不能压过持久化中较新的执行开始标记。
+            self._pop_pending(job_id, expected=pending)
+            pending = None
         if pending is not None:
             cached_version = self._pending_versions.get(job_id, pending.forget_version)
 
@@ -671,8 +699,14 @@ class RoundService:
                     callback_state = await self._callbacks.state(job_id)
                     if callback_state in _TERMINAL_CALLBACK_STATES:
                         return None
+                latest_selection = await self._job_outcomes.current_recovery(job_id)
+                if latest_selection.completion is not None:
+                    return latest_selection.completion
                 latest = await self._job_outcomes.get(job_id)
-                return latest if latest is not None else pending
+                if latest is not None:
+                    return latest
+                started = await self._job_outcomes.started(job_id)
+                return started if started is not None else None
             self._pop_pending(job_id, expected=pending)
             return pending
         if self._callbacks is not None:
@@ -737,6 +771,15 @@ class RoundService:
             return False
         self._pop_pending(recovery.job_id)
         return applied is not False
+
+    @staticmethod
+    def _recovery_send_state(final: str | None, payload: dict[str, Any] | None) -> str:
+        if final is None:
+            return "memory_failed"
+        if payload is None:
+            # 无正文只能证明执行结论收敛，不能报告为记忆已恢复。
+            return final
+        return "memory_recovered"
 
     async def _recover_job_memory(self, completion, owner_guard=None) -> str | None:
         if self._db is None or self._job_outcomes is None:
@@ -911,8 +954,8 @@ class RoundService:
                             "callback_recovered",
                             chat_id=str(chat),
                             callback_id=job_id,
-                            send_state=(
-                                "memory_failed" if final is None else "memory_recovered"
+                            send_state=self._recovery_send_state(
+                                final, completion.payload
                             ),
                         )
                         if final in {"sent", "silent"}:
@@ -996,6 +1039,8 @@ class RoundService:
         """群内非 @ 消息在能量窗口内：作为 event 触发源过两级门。"""
         if self._slow is None:
             return False
+        if self._db is not None and event.forget_version is None:
+            event.forget_version = await forget_version(self._db, str(event.chat))
         async with self._dispatcher.exclusive(str(event.chat)) as admitted:
             if not admitted:
                 return False
@@ -1146,8 +1191,8 @@ class RoundService:
                             "linger_recovered",
                             chat_id=job["chat_id"],
                             job_id=job_id,
-                            send_state=(
-                                "memory_failed" if final is None else "memory_recovered"
+                            send_state=self._recovery_send_state(
+                                final, completion.payload
                             ),
                         )
                         if final is None:
@@ -1333,6 +1378,10 @@ class RoundService:
         owner_token: str | None = None,
         linger_claim: tuple[str, str] | None = None,
     ) -> RunOutcome:
+        if self._db is not None:
+            await self._bind_batch_forget(batch, chat)
+            if not batch.events:
+                return RunOutcome(committed=False)
         pipeline = Pipeline()
         pipeline.enter(Phase.GATE)
         unlock = await self._presence.unlock(str(chat)) if self._presence else 1.0
@@ -1406,6 +1455,12 @@ class RoundService:
                 if arrived:
                     batch.events.extend(arrived)
                     actor = arrived[-1].sender_id
+        if self._db is not None:
+            forget_version_start = await self._bind_batch_forget(batch, chat)
+            if not batch.events:
+                return RunOutcome(committed=False)
+        else:
+            forget_version_start = None
         pipeline.enter(Phase.ASSEMBLE)
         rnd = Round(chat_id=batch.chat_id, trigger=round_trigger)
 
@@ -1435,15 +1490,10 @@ class RoundService:
             owner_check=owner_check,
             owner_check_in=owner_check_in,
         )
+        tx.forget_version = forget_version_start
         if self._round_store:
             await self._round_store.create(rnd)
         await tx.ack()
-        forget_version_start = (
-            await forget_version(self._db, rnd.chat_id)
-            if self._db is not None
-            else None
-        )
-        tx.forget_version = forget_version_start
         rnd.start(self._wall_seconds)
         note = await self._note_for(batch.chat_id) if self._note_for else None
         if light:

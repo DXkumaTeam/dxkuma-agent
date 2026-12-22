@@ -2870,7 +2870,7 @@ async def test_linger_recovers_current_version_journal_without_payload() -> None
     assert sends == 0
     assert due == []
     assert completion is not None and completion.outcome == "silent"
-    assert recovered[-1]["send_state"] == "memory_recovered"
+    assert recovered[-1]["send_state"] == "silent"
 
 
 async def test_cleanup_keeps_evidence_of_active_scheduled_job(monkeypatch) -> None:
@@ -7948,3 +7948,232 @@ async def test_cleanup_journal_fill_keeps_consistent_execution_identity(
         assert completion.senders == [["u1", "u"]], mismatch
         assert completion.forget_version == journal_version, mismatch
         assert completion.pending_outcome == "uncertain", mismatch
+
+
+async def test_forget_during_read_delay_drops_queued_input() -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    seen: list[list[str]] = []
+
+    class Recording(Committer):
+        async def execute(self, round, events, *a, **kw) -> None:
+            seen.append([item.message_id for item in events])
+            await super().execute(round, events, *a, **kw)
+
+    svc, _ = service(Recording(), db=db, read_delay_base=0.2)
+    try:
+        await svc.submit(event())
+        await asyncio.sleep(0.05)
+        await forget_chat(db, FakeVectors(), str(event().chat))
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).all()
+            archived = (await s.execute(select(archive_t))).all()
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert seen == []
+    assert events == []
+    assert archived == []
+
+
+async def test_cleanup_uncertain_keeps_execution_time_below_newer_journal() -> None:
+    from datetime import UTC, timedelta
+
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.cleanup import _mark_job_uncertain
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import job_completion as jc_t
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-cleanup-old-completion"
+    outcomes = SqlJobOutcomes(db)
+    try:
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            round_id="round-old",
+            payload={"events": []},
+            senders=[],
+            profiles=[],
+            pending_outcome="silent",
+            forget_version=0,
+        )
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-new",
+            pending_outcome="silent",
+            payload={"events": []},
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        old_at = datetime.now(UTC) - timedelta(hours=2)
+        new_at = old_at + timedelta(hours=1)
+        async with db.session() as s:
+            await s.execute(
+                update(jc_t)
+                .where(jc_t.c.job_id == job_id)
+                .values(created_at=old_at, updated_at=old_at)
+            )
+            await s.execute(
+                update(jr_t)
+                .where(jr_t.c.job_id == job_id)
+                .values(journal_at=new_at, updated_at=new_at)
+            )
+        async with db.transaction() as s:
+            await _mark_job_uncertain(db, s, job_id, chat_id)
+        selection = await outcomes.current_recovery(job_id)
+        svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+        try:
+            loaded = await svc._load_completion(job_id)
+        finally:
+            await svc.close()
+    finally:
+        await db.dispose()
+    assert selection.source == "journal"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-new"
+    assert loaded is not None and loaded.round_id == "round-new"
+
+
+async def test_old_local_cache_does_not_override_newer_started_marker() -> None:
+    from dxkuma_agent.storage.job_outcomes import JobCompletion, SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-cache-vs-started"
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.mark_started(
+        job_id,
+        chat_id=chat_id,
+        round_id="round-new",
+        owner_token="tok",
+        forget_version=0,
+    )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        svc._remember_pending(
+            JobCompletion(
+                job_id=job_id,
+                chat_id=chat_id,
+                outcome="pending",
+                round_id="round-old",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        loaded = await svc._load_completion(job_id)
+        stale_recorded = await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            round_id="round-old",
+            pending_outcome="silent",
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        latest = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert loaded is not None
+    assert loaded.round_id == "round-new"
+    assert loaded.outcome == "uncertain"
+    assert stale_recorded is False
+    assert latest is None or latest.round_id != "round-old"
+
+
+async def test_invalid_version_uncertain_does_not_override_current_recovery() -> None:
+    from dxkuma_agent.storage.forget import bump_forget_version
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    chat_id = str(chat)
+    job_id = "job-invalid-version-uncertain"
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=chat_id,
+        round_id="round-old",
+        pending_outcome="uncertain",
+        senders=[],
+        profiles=[],
+        forget_version=0,
+    )
+    async with db.transaction() as s:
+        await bump_forget_version(db, s, chat_id)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="silent",
+        pending_outcome="silent",
+        round_id="round-new",
+        senders=[],
+        profiles=[],
+        forget_version=1,
+    )
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        completion = await svc._load_completion(job_id)
+        assert completion is not None
+        assert completion.round_id == "round-new"
+        recovered = await svc._recover_job_memory(completion)
+        stored = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert recovered == "silent"
+    assert stored is not None
+    assert stored.outcome == "silent"
+    assert stored.round_id == "round-new"
+
+
+async def test_callback_no_payload_recovery_reports_final_not_memory_recovered() -> (
+    None
+):
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat = event().chat
+    outcomes = SqlJobOutcomes(db)
+    job_id = "job-callback-no-payload"
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=str(chat),
+        round_id="round-journal",
+        pending_outcome="silent",
+        payload=None,
+        forget_version=0,
+    )
+    svc, audit = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        result = await svc.callback_tick(chat, "后台结果", job_id=job_id)
+        completion = await outcomes.get(job_id)
+        recovered = [row for row in audit.rows if row["kind"] == "callback_recovered"]
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert result
+    assert completion is not None and completion.outcome == "silent"
+    assert recovered[-1]["send_state"] == "silent"

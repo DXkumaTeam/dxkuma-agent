@@ -98,6 +98,18 @@ def _source_version(stored: Any, current: int) -> int | None:
     return parsed if parsed == current else None
 
 
+@dataclass(slots=True, frozen=True)
+class _RecoveryEvidence:
+    """同一套恢复身份证据：来源、执行时点、轮次、遗忘版本与不确定标记。"""
+
+    source: str
+    timestamp: Any
+    version: int
+    round_id: str | None
+    uncertain: bool
+    completion: JobCompletion
+
+
 def _latest_recovery_source(
     candidates: list[tuple[str, Any]],
 ) -> str | None:
@@ -110,6 +122,110 @@ def _latest_recovery_source(
             _RECOVERY_SOURCE_PRIORITY[item[0]],
         ),
     )[0]
+
+
+def _recovery_evidence(
+    completion_row: Any,
+    recovery_row: Any,
+    current_version: int,
+) -> list[_RecoveryEvidence]:
+    """把三处持久化来源归一成同一执行身份，版本无效的来源整体剔除。
+
+    completion 使用创建时点（代表该轮恢复事实的形成时间），而不是会被清理
+    或补写改动的 updated_at；journal/started 使用各自不可变的执行记录时点。
+    """
+    evidence: list[_RecoveryEvidence] = []
+    if completion_row is not None:
+        version = _source_version(completion_row.get("forget_version"), current_version)
+        if version is not None:
+            outcome = str(completion_row.get("outcome") or "")
+            pending = completion_row.get("pending_outcome")
+            completion = JobCompletion(
+                job_id=completion_row["job_id"],
+                chat_id=completion_row["chat_id"],
+                outcome=outcome,
+                round_id=completion_row.get("round_id"),
+                payload=completion_row.get("payload"),
+                senders=completion_row.get("senders"),
+                profiles=completion_row.get("profiles"),
+                pending_outcome=pending,
+                forget_version=version,
+            )
+            evidence.append(
+                _RecoveryEvidence(
+                    source="completion",
+                    timestamp=completion_row.get("created_at"),
+                    version=version,
+                    round_id=completion.round_id,
+                    uncertain=outcome == "uncertain" or pending == "uncertain",
+                    completion=completion,
+                )
+            )
+    if recovery_row is not None:
+        if recovery_row.get("journal_at") is not None:
+            version = _source_version(
+                recovery_row.get("journal_forget_version"), current_version
+            )
+            if version is not None:
+                pending = recovery_row.get("journal_pending_outcome")
+                completion = JobCompletion(
+                    job_id=recovery_row["job_id"],
+                    chat_id=recovery_row["chat_id"],
+                    outcome="pending",
+                    round_id=recovery_row.get("journal_round_id"),
+                    payload=recovery_row.get("journal_payload"),
+                    senders=recovery_row.get("journal_senders"),
+                    profiles=recovery_row.get("journal_profiles"),
+                    pending_outcome=pending,
+                    forget_version=version,
+                )
+                evidence.append(
+                    _RecoveryEvidence(
+                        source="journal",
+                        timestamp=recovery_row.get("journal_at"),
+                        version=version,
+                        round_id=completion.round_id,
+                        uncertain=pending == "uncertain",
+                        completion=completion,
+                    )
+                )
+        if recovery_row.get("started_at") is not None:
+            version = _source_version(
+                recovery_row.get("started_forget_version"), current_version
+            )
+            if version is not None:
+                completion = JobCompletion(
+                    job_id=recovery_row["job_id"],
+                    chat_id=recovery_row["chat_id"],
+                    outcome="uncertain",
+                    round_id=recovery_row.get("started_round_id"),
+                    forget_version=version,
+                )
+                evidence.append(
+                    _RecoveryEvidence(
+                        source="started",
+                        timestamp=recovery_row.get("started_at"),
+                        version=version,
+                        round_id=completion.round_id,
+                        uncertain=False,
+                        completion=completion,
+                    )
+                )
+    return evidence
+
+
+def _select_evidence(
+    evidence: list[_RecoveryEvidence],
+) -> _RecoveryEvidence | None:
+    if not evidence:
+        return None
+    return max(
+        evidence,
+        key=lambda item: (
+            _source_timestamp(item.timestamp),
+            _RECOVERY_SOURCE_PRIORITY[item.source],
+        ),
+    )
 
 
 class SqlJobOutcomes:
@@ -357,6 +473,11 @@ class SqlJobOutcomes:
             old_outcome = existing["outcome"]
             if old_outcome not in RECOVERABLE_OUTCOMES:
                 return False
+            now = datetime.now(UTC)
+            update_values = dict(values)
+            if existing["round_id"] != rec.round_id:
+                # 同一恢复行改用新执行轮次时，来源时点随身份一起更新。
+                update_values["created_at"] = now
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -364,7 +485,7 @@ class SqlJobOutcomes:
                     .where(jc_t.c.job_id == rec.job_id)
                     .where(jc_t.c.outcome == old_outcome)
                     .where(self._round_matches(existing["round_id"]))
-                    .values(**values, updated_at=datetime.now(UTC))
+                    .values(**update_values, updated_at=now)
                 ),
             )
             return bool(result.rowcount)
@@ -637,7 +758,7 @@ class SqlJobOutcomes:
         )
 
     async def current_recovery(self, job_id: str) -> RecoverySelection:
-        """返回有效恢复来源及其完整对象；时间较新的来源覆盖旧来源。"""
+        """返回有效恢复来源及其完整对象；执行时点较新的来源覆盖旧来源。"""
         current_version = func.coalesce(cf_t.c.version, 0)
         async with self._db.session() as s:
             completion_row = (
@@ -672,75 +793,38 @@ class SqlJobOutcomes:
                 .mappings()
                 .first()
             )
-        candidates: list[tuple[str, Any]] = []
-        completions: dict[str, JobCompletion] = {}
-        if completion_row is not None:
-            current = int(completion_row["current_forget_version"])
-            version = _source_version(completion_row.get("forget_version"), current)
-            if version is not None:
-                candidates.append(("completion", completion_row.get("updated_at")))
-                completions["completion"] = JobCompletion(
-                    job_id=completion_row["job_id"],
-                    chat_id=completion_row["chat_id"],
-                    outcome=completion_row["outcome"],
-                    round_id=completion_row.get("round_id"),
-                    payload=completion_row.get("payload"),
-                    senders=completion_row.get("senders"),
-                    profiles=completion_row.get("profiles"),
-                    pending_outcome=completion_row.get("pending_outcome"),
-                    forget_version=version,
-                )
-        if recovery_row is not None:
-            current = int(recovery_row["current_forget_version"])
-            if recovery_row.get("journal_at") is not None:
-                version = _source_version(
-                    recovery_row.get("journal_forget_version"), current
-                )
-                if version is not None:
-                    candidates.append(("journal", recovery_row.get("journal_at")))
-                    completions["journal"] = JobCompletion(
-                        job_id=job_id,
-                        chat_id=recovery_row["chat_id"],
-                        outcome="pending",
-                        round_id=recovery_row.get("journal_round_id"),
-                        payload=recovery_row.get("journal_payload"),
-                        senders=recovery_row.get("journal_senders"),
-                        profiles=recovery_row.get("journal_profiles"),
-                        pending_outcome=recovery_row.get("journal_pending_outcome"),
-                        forget_version=version,
-                    )
-            if recovery_row.get("started_at") is not None:
-                version = _source_version(
-                    recovery_row.get("started_forget_version"), current
-                )
-                if version is not None:
-                    candidates.append(("started", recovery_row.get("started_at")))
-                    completions["started"] = JobCompletion(
-                        job_id=job_id,
-                        chat_id=recovery_row["chat_id"],
-                        outcome="uncertain",
-                        round_id=recovery_row.get("started_round_id"),
-                        forget_version=version,
-                    )
-        source = _latest_recovery_source(candidates)
+        current = max(
+            int(completion_row["current_forget_version"])
+            if completion_row is not None
+            else 0,
+            int(recovery_row["current_forget_version"])
+            if recovery_row is not None
+            else 0,
+        )
+        evidence = _recovery_evidence(completion_row, recovery_row, current)
+        selected = _select_evidence(evidence)
         return RecoverySelection(
-            source=source,
-            completion=completions.get(source) if source is not None else None,
-            has_completion="completion" in completions,
+            source=selected.source if selected is not None else None,
+            completion=selected.completion if selected is not None else None,
+            has_completion=any(item.source == "completion" for item in evidence),
         )
 
     async def recovery_state(self, job_id: str, session: AsyncSession) -> RecoveryState:
-        """锁定并读取当前有效恢复身份及 uncertain 标记。"""
+        """锁定并读取当前有效恢复身份及同一执行身份的 uncertain 标记。"""
         completion = (
             (
                 await session.execute(
                     select(
+                        jc_t.c.job_id,
                         jc_t.c.chat_id,
                         jc_t.c.outcome,
                         jc_t.c.pending_outcome,
                         jc_t.c.round_id,
                         jc_t.c.forget_version,
-                        jc_t.c.updated_at,
+                        jc_t.c.created_at,
+                        jc_t.c.payload,
+                        jc_t.c.senders,
+                        jc_t.c.profiles,
                     )
                     .where(jc_t.c.job_id == job_id)
                     .with_for_update()
@@ -753,10 +837,14 @@ class SqlJobOutcomes:
             (
                 await session.execute(
                     select(
+                        jr_t.c.job_id,
                         jr_t.c.chat_id,
                         jr_t.c.journal_pending_outcome,
                         jr_t.c.journal_round_id,
                         jr_t.c.journal_forget_version,
+                        jr_t.c.journal_payload,
+                        jr_t.c.journal_senders,
+                        jr_t.c.journal_profiles,
                         jr_t.c.journal_at,
                         jr_t.c.started_round_id,
                         jr_t.c.started_forget_version,
@@ -782,54 +870,51 @@ class SqlJobOutcomes:
                 )
             ).scalar_one_or_none()
             current = int(stored_current or 0)
-        candidates: list[tuple[str, Any]] = []
-        if completion is not None:
-            version = _source_version(completion.get("forget_version"), current)
-            if version is not None:
-                candidates.append(("completion", completion.get("updated_at")))
-        if journal is not None:
-            if journal.get("journal_at") is not None:
-                version = _source_version(
-                    journal.get("journal_forget_version"), current
-                )
-                if version is not None:
-                    candidates.append(("journal", journal.get("journal_at")))
-            if journal.get("started_at") is not None:
-                version = _source_version(
-                    journal.get("started_forget_version"), current
-                )
-                if version is not None:
-                    candidates.append(("started", journal.get("started_at")))
-        source = _latest_recovery_source(candidates)
-        journal_uncertain = bool(
-            journal is not None and journal["journal_pending_outcome"] == "uncertain"
+        evidence = _recovery_evidence(completion, journal, current)
+        selected = _select_evidence(evidence)
+        if selected is None:
+            return RecoveryState(uncertain=False, present=False)
+        # uncertain 只来自当前有效版本、且属于选中执行轮次的来源；有效旧版本
+        # 或已被新轮次取代的来源不再污染当前最终结论。
+        uncertain = selected.uncertain or any(
+            item.uncertain and item.round_id == selected.round_id for item in evidence
         )
-        uncertain = (
-            bool(
-                completion is not None
-                and (
-                    completion["outcome"] == "uncertain"
-                    or completion["pending_outcome"] == "uncertain"
-                )
-            )
-            or journal_uncertain
+        return RecoveryState(
+            uncertain=uncertain,
+            present=True,
+            round_id=selected.round_id,
         )
-        if source is None:
-            return RecoveryState(uncertain=uncertain, present=False)
-        if source == "completion":
-            assert completion is not None
-            round_id = completion["round_id"]
-        else:
-            assert journal is not None
-            if source == "journal":
-                round_id = journal["journal_round_id"]
-            else:
-                round_id = journal["started_round_id"]
-        return RecoveryState(uncertain=uncertain, present=True, round_id=round_id)
 
     async def uncertain_marked(self, job_id: str, session: AsyncSession) -> bool:
         """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
         return (await self.recovery_state(job_id, session)).uncertain
+
+    async def _accept_recoverable_identity(
+        self, s: AsyncSession, recovery: JobRecovery
+    ) -> bool:
+        """可恢复写入必须服从同一版本下已持久化的较新执行开始标记。"""
+        if recovery.round_id is None:
+            return True
+        row = (
+            (
+                await s.execute(
+                    select(
+                        jr_t.c.started_round_id,
+                        jr_t.c.started_forget_version,
+                        jr_t.c.started_at,
+                    ).where(jr_t.c.job_id == recovery.job_id)
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if row is None or row["started_at"] is None:
+            return True
+        current = await read_forget_version_in(s, recovery.chat_id)
+        version = _source_version(row["started_forget_version"], current)
+        if version is None:
+            return True
+        return row["started_round_id"] == recovery.round_id
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:
@@ -868,6 +953,13 @@ class SqlJobOutcomes:
             .mappings()
             .first()
         )
+        if (
+            existing is None
+            and recovery.outcome in RECOVERABLE_OUTCOMES
+            and not await self._accept_recoverable_identity(s, recovery)
+        ):
+            # 尚无持久化 completion 时，较新的 started 轮次优先于旧本地缓存。
+            return False
         values = self._completion_values(recovery)
         if existing is None:
             now = datetime.now(UTC)
@@ -889,6 +981,11 @@ class SqlJobOutcomes:
                 return False
         elif recovery.outcome != old_outcome or not same_round:
             return False
+        now = datetime.now(UTC)
+        update_values = dict(values)
+        if old_round != recovery.round_id:
+            # 完成行从旧轮次改写到新轮次时，执行来源时点也必须前移。
+            update_values["created_at"] = now
         result = cast(
             "CursorResult[Any]",
             await s.execute(
@@ -896,7 +993,7 @@ class SqlJobOutcomes:
                 .where(jc_t.c.job_id == recovery.job_id)
                 .where(jc_t.c.outcome == old_outcome)
                 .where(self._round_matches(old_round))
-                .values(**values, updated_at=datetime.now(UTC))
+                .values(**update_values, updated_at=now)
             ),
         )
         return bool(result.rowcount)

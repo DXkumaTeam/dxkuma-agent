@@ -81,6 +81,8 @@ class InboundEvent:
     is_bot: bool = False
     # 定时/回调/平台信号等内部合成的触发事件，不是用户发来的消息。
     synthetic: bool = False
+    # 事件被服务接收时绑定的会话遗忘版本；旧输入不能随执行时点漂移。
+    forget_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -40,9 +40,14 @@ from dxkuma_agent.runner.sdk_text import RunText, collect_text, usage_split
 from dxkuma_agent.runner.self_control import RateBudget
 from dxkuma_agent.runner.speech import DISPLAY_MODES, SpeechFormatter
 from dxkuma_agent.runner.state import Round, TriggerKind
-from dxkuma_agent.runner.transaction import JobInvalidated, RoundTransaction
+from dxkuma_agent.runner.transaction import (
+    JobInvalidated,
+    RoundForgotten,
+    RoundTransaction,
+)
 from dxkuma_agent.runner.workspace import ensure as ensure_workspace
 from dxkuma_agent.segments import file_label
+from dxkuma_agent.storage.forget import ForgetVersionMismatch
 from dxkuma_agent.storage.memory_read import SqlMemory
 from dxkuma_agent.tools.port import ToolRegistry, wrap_tool
 
@@ -452,11 +457,14 @@ class SdkRoundExecutor:
             ):
                 # ADR-0012：不属于就丢，降级为不带引用的普通发送。
                 quote_id = None
-            key = await tx.send(
-                text,
-                expects_reply=bool(args.get("expects_reply", False)),
-                quote_message_id=quote_id,
-            )
+            try:
+                key = await tx.send(
+                    text,
+                    expects_reply=bool(args.get("expects_reply", False)),
+                    quote_message_id=quote_id,
+                )
+            except RoundForgotten:
+                return fail("会话已遗忘，本轮不再发送")
             typing = getattr(sender, "typing", None)
             delay_ms = segment_delay_ms(len(text), energy=energy)
             if delay_ms:
@@ -619,6 +627,8 @@ class SdkRoundExecutor:
                     expects_reply=rec.expects_reply,
                     quote_message_id=rec.quote_message_id,
                 )
+            except RoundForgotten:
+                return fail("旧消息已撤回，新消息未发：会话已遗忘")
             except JobInvalidated:
                 raise
             except Exception as exc:
@@ -708,7 +718,10 @@ class SdkRoundExecutor:
                     return ok(content)
                 file_send = getattr(sender, "send_file", None)
                 if file_send is not None:
-                    key = await tx.send(f"[技能] {name}")
+                    try:
+                        key = await tx.send(f"[技能] {name}")
+                    except RoundForgotten:
+                        return fail("会话已遗忘，技能文件未发")
                     filename = "".join(
                         c if c.isalnum() or c in "-_." else "_" for c in name
                     )[:60]
@@ -768,16 +781,20 @@ class SdkRoundExecutor:
                 return fail("delay_seconds 应为整数")
             await tx.check_owner()
             guard = tx.check_owner_in if tx.has_owner else None
-            async with self._callbacks.transaction() as s:
-                callback_id = await self._callbacks.add_capped(
-                    round.chat_id,
-                    content=content,
-                    max_pending=self._cfg.callback_max_pending,
-                    source="reminder",
-                    fire_at=datetime.now(UTC) + timedelta(seconds=delay),
-                    session=s,
-                    guard=guard,
-                )
+            try:
+                async with self._callbacks.transaction() as s:
+                    callback_id = await self._callbacks.add_capped(
+                        round.chat_id,
+                        content=content,
+                        max_pending=self._cfg.callback_max_pending,
+                        source="reminder",
+                        fire_at=datetime.now(UTC) + timedelta(seconds=delay),
+                        session=s,
+                        guard=guard,
+                        forget_version=tx.forget_version,
+                    )
+            except ForgetVersionMismatch:
+                return fail("会话已遗忘，提醒未登记")
             if callback_id is None:
                 return fail("待发送的 Callback 已达上限")
             await tx.audit.write(
@@ -1382,21 +1399,24 @@ class SdkRoundExecutor:
             ):
                 return fail("真人正说话，先让这轮，稍后再委托")
             preemptible = autonomous and self._cfg.delegate_preemptible
-            if tx.has_owner:
-                task_id = await self._delegator.start(
-                    chat_id,
-                    prompt,
-                    preemptible=preemptible,
-                    forget_version=tx.forget_version,
-                    owner_guard=tx.check_owner_in,
-                )
-            else:
-                task_id = await self._delegator.start(
-                    chat_id,
-                    prompt,
-                    preemptible=preemptible,
-                    forget_version=tx.forget_version,
-                )
+            try:
+                if tx.has_owner:
+                    task_id = await self._delegator.start(
+                        chat_id,
+                        prompt,
+                        preemptible=preemptible,
+                        forget_version=tx.forget_version,
+                        owner_guard=tx.check_owner_in,
+                    )
+                else:
+                    task_id = await self._delegator.start(
+                        chat_id,
+                        prompt,
+                        preemptible=preemptible,
+                        forget_version=tx.forget_version,
+                    )
+            except ForgetVersionMismatch:
+                return fail("会话已遗忘，委托未启动")
             if task_id is None:
                 return fail("之前那个还在弄，先等它跑完")
             if task_id == "over_budget":
@@ -1479,7 +1499,10 @@ class SdkRoundExecutor:
             sticker_send = getattr(sender, "send_sticker", None)
             if sticker_send is None:
                 return fail("当前平台不支持贴纸")
-            key = await tx.send(f"[贴纸] {ref}")
+            try:
+                key = await tx.send(f"[贴纸] {ref}")
+            except RoundForgotten:
+                return fail("会话已遗忘，贴纸未发")
             try:
                 await tx.check_owner()
                 message_id = await sticker_send(events[0].chat, ref)
@@ -1561,7 +1584,10 @@ class SdkRoundExecutor:
                     voice_id=voice_id or "",
                 )
             label = f"[语音] {text[:80]}"
-            key = await tx.send(label)
+            try:
+                key = await tx.send(label)
+            except RoundForgotten:
+                return fail("会话已遗忘，语音未发")
             try:
                 await tx.check_owner()
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)

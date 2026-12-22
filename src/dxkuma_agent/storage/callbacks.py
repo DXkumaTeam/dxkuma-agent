@@ -13,7 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.forget import lock_forget_version
+from dxkuma_agent.storage.forget import (
+    check_forget_version,
+    lock_forget_version,
+)
 from dxkuma_agent.storage.tables import callback as cb_t
 
 Guard = Callable[[AsyncSession], Awaitable[None]]
@@ -46,6 +49,7 @@ class SqlCallbacks:
         meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
+        forget_version: int | None = None,
     ) -> str:
         callback_id = uuid.uuid4().hex
         payload: dict[str, Any] = {"content": content}
@@ -59,10 +63,20 @@ class SqlCallbacks:
             fire_at=fire_at or datetime.now(UTC),
         )
         if session is not None:
+            if forget_version is not None:
+                check_forget_version(
+                    await lock_forget_version(self._db, session, chat_id),
+                    forget_version,
+                )
             await self._db.guard_write(session, guard)
             await session.execute(stmt)
             return callback_id
         async with self._db.transaction() as s:
+            if forget_version is not None:
+                check_forget_version(
+                    await lock_forget_version(self._db, s, chat_id),
+                    forget_version,
+                )
             await self._db.guard_write(s, guard)
             await s.execute(stmt)
         return callback_id
@@ -78,10 +92,16 @@ class SqlCallbacks:
         meta: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
+        forget_version: int | None = None,
     ) -> str | None:
         """按来源优先级与会话待发上限腾位并登记；无法腾位时返回 None。"""
 
         async def run(s: AsyncSession) -> str | None:
+            if forget_version is not None:
+                check_forget_version(
+                    await lock_forget_version(self._db, s, chat_id),
+                    forget_version,
+                )
             if max_pending > 0:
                 admitted = await self.trim(
                     chat_id,
@@ -115,6 +135,7 @@ class SqlCallbacks:
         incoming_source: str | None = None,
         session: AsyncSession | None = None,
         guard: Guard | None = None,
+        forget_version: int | None = None,
     ) -> bool:
         """按保留数裁剪待发；有 incoming_source 时按来源优先级腾位或拒绝。
 
@@ -182,7 +203,8 @@ class SqlCallbacks:
         async def locked(s: AsyncSession) -> bool:
             # 以会话遗忘版本行作为按 chat 的稳定操作锁，使裁剪和登记与并发的
             # 另一登记事务串行，最终待发数量不能越过配置上限。
-            await lock_forget_version(self._db, s, chat_id)
+            current = await lock_forget_version(self._db, s, chat_id)
+            check_forget_version(current, forget_version)
             await self._db.guard_write(s, guard)
             return await run(s)
 

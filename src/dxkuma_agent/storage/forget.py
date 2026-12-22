@@ -13,6 +13,15 @@ from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import chat_forget as cf_t
 
 
+class ForgetVersionMismatch(RuntimeError):
+    """旧输入的遗忘版本已过期，禁止再产生新的持久化副作用。"""
+
+
+def check_forget_version(current: int, expected: int | None) -> None:
+    if expected is not None and current != expected:
+        raise ForgetVersionMismatch(f"expected {expected}, current {current}")
+
+
 async def read_forget_version(db: Database, chat_id: str) -> int:
     async with db.session() as s:
         return await read_forget_version_in(s, chat_id)

@@ -12,6 +12,7 @@ from dxkuma_agent.memory.commit import CommitPayload
 from dxkuma_agent.memory.sent_log import SentLog, idempotency_key
 from dxkuma_agent.ops.audit import AuditSink
 from dxkuma_agent.runner.state import Round, RoundState
+from dxkuma_agent.storage.forget import ForgetVersionMismatch
 
 
 class TransactionError(RuntimeError):
@@ -20,6 +21,10 @@ class TransactionError(RuntimeError):
 
 class JobInvalidated(RuntimeError):
     """作业所有权已失效，禁止继续产生平台副作用。"""
+
+
+class RoundForgotten(JobInvalidated):
+    """本轮输入绑定的遗忘版本已过期，预留与后续发送都要终止。"""
 
 
 class RoundTransaction:
@@ -105,6 +110,10 @@ class RoundTransaction:
                     job_id=self._idempotency_scope,
                     forget_version=self.forget_version,
                 )
+            except ForgetVersionMismatch as exc:
+                self.round.sends = max(0, self.round.sends - 1)
+                self._index = max(0, self._index - 1)
+                raise RoundForgotten(self._idempotency_scope or self.round.id) from exc
             except BaseException:
                 self.round.sends = max(0, self.round.sends - 1)
                 raise

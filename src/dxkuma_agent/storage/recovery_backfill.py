@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 
 from dxkuma_agent.storage.tables import audit as audit_t
@@ -145,37 +146,53 @@ def _ts_key(ts: Any) -> float:
 
 
 def _current_forget_versions(conn: Connection, chat_ids: set[str]) -> dict[str, int]:
+    """读取并锁住本批会话的遗忘版本；缺行统一按版本 0 解释。
+
+    PostgreSQL 与运行时 lock_forget_version 使用同一行锁协议：缺行先补建
+    版本 0，再对行加 FOR UPDATE 锁，整个迁移事务内版本不会被并发遗忘推进。
+    """
     if not chat_ids or "chat_forget" not in sa.inspect(conn).get_table_names():
         return {}
+    ordered = sorted(chat_ids)
+    if conn.dialect.name == "postgresql":
+        for chunk in _chunks(ordered):
+            stmt = pg_insert(cf_t).values(
+                [{"chat_id": chat_id, "version": 0} for chat_id in chunk]
+            )
+            conn.execute(stmt.on_conflict_do_nothing(index_elements=[cf_t.c.chat_id]))
     versions: dict[str, int] = {}
-    for chunk in _chunks(sorted(chat_ids)):
-        for chat_id, version in conn.execute(
-            sa.select(cf_t.c.chat_id, cf_t.c.version).where(cf_t.c.chat_id.in_(chunk))
-        ).all():
+    for chunk in _chunks(ordered):
+        stmt = sa.select(cf_t.c.chat_id, cf_t.c.version).where(
+            cf_t.c.chat_id.in_(chunk)
+        )
+        if conn.dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        for chat_id, version in conn.execute(stmt).all():
             versions[chat_id] = int(version or 0)
     return versions
 
 
-def _parsed_forget_version(payload: dict[str, Any]) -> int | None:
+def _parsed_forget_version(payload: dict[str, Any]) -> int:
+    """把历史审计里的版本统一成合法的非负整数；缺失/坏值按 0 处理。"""
     version = payload.get("forget_version")
     if isinstance(version, bool):
-        return None
+        return 0
     if isinstance(version, int):
-        return version
+        return version if version >= 0 else 0
     if isinstance(version, str):
         try:
-            return int(version)
+            parsed = int(version)
         except ValueError:
-            return None
-    return None
+            return 0
+        return parsed if parsed >= 0 else 0
+    return 0
 
 
 def _version_rank(fields: dict[str, Any], current_version: int) -> tuple[int, int]:
-    parsed = _parsed_forget_version(fields)
-    if parsed is None:
-        # 缺/坏版本低于任何显式版本，仍保留旧数据之间按当前版本比较的顺序。
+    if "forget_version" not in fields or fields.get("forget_version") is None:
+        # 缺列/历史 NULL 由运行时解释为当前版本；排序时低于显式版本。
         return (0, current_version)
-    return (1, parsed)
+    return (1, _parsed_forget_version(fields))
 
 
 def _record_order(
@@ -232,9 +249,8 @@ def _merge_incoming(
     entry["updated_at"] = _later(entry["updated_at"], ts)
     fields = _field_view(spec, payload)
     if "forget_version" in fields:
-        parsed_version = _parsed_forget_version(fields)
-        if parsed_version is not None:
-            fields["forget_version"] = parsed_version
+        # 候选筛选、来源排序与落入整型列的字段使用同一份归一化结果。
+        fields["forget_version"] = _parsed_forget_version(fields)
     record = {
         "at": ts,
         "fields": fields,
@@ -412,7 +428,6 @@ def backfill_job_recovery(
 ) -> int:
     inserted = 0
     last_id: Any = None
-    current_versions: dict[str, int] = {}
     has_chat_forget: bool | None = None
     update_audit = (
         audit_t.update()
@@ -435,13 +450,14 @@ def backfill_job_recovery(
         last_id = rows[-1][0]
         if has_chat_forget is None:
             has_chat_forget = "chat_forget" in sa.inspect(conn).get_table_names()
+        current_versions: dict[str, int] = {}
         if has_chat_forget:
-            missing_chats = {
+            row_chats = {
                 chat_id
                 for _row_id, _kind, chat_id, _ts, _payload in rows
-                if chat_id is not None and chat_id not in current_versions
+                if chat_id is not None
             }
-            current_versions.update(_current_forget_versions(conn, missing_chats))
+            current_versions.update(_current_forget_versions(conn, row_chats))
         entries: dict[str, dict[str, Any]] = {}
         audit_updates: list[dict[str, Any]] = []
         for row_id, kind, chat_id, raw_ts, raw_payload in rows:
@@ -457,16 +473,11 @@ def backfill_job_recovery(
                 audit_updates.append(
                     {"target_audit_id": row_id, "target_audit_payload": summary}
                 )
-            known_version = current_versions.get(chat_id)
-            current_version = known_version if known_version is not None else 0
+            current_version = current_versions.get(chat_id, 0)
             parsed_version = _parsed_forget_version(payload)
-            if (
-                has_chat_forget
-                and known_version is not None
-                and (parsed_version or 0) != current_version
-            ):
-                # 会话存在当前版本记录时先严格筛出等于当前版本的记录，再参与
-                # 排序；缺版本或无法解析版本的旧审计按版本 0 处理。
+            if parsed_version != current_version:
+                # 回填与运行时一致：缺少 chat_forget 行也按版本 0 比较；缺版本
+                # 或坏版本的旧审计按 0 归一化后再参与筛选、排序与落库。
                 continue
             _merge_incoming(
                 entries,

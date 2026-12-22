@@ -9,7 +9,11 @@ from sqlalchemy.exc import IntegrityError
 
 from dxkuma_agent.memory.sent_log import DuplicateSend, SentMark, SentRecord
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.forget import lock_forget_version, read_forget_version_in
+from dxkuma_agent.storage.forget import (
+    check_forget_version,
+    lock_forget_version,
+    read_forget_version_in,
+)
 from dxkuma_agent.storage.tables import sent
 
 
@@ -40,21 +44,10 @@ class SqlSentLog:
         )
         try:
             async with self._db.session() as s:
-                if (
-                    forget_version is not None
-                    and await lock_forget_version(self._db, s, chat_id)
-                    != forget_version
-                ):
-                    return SentRecord(
-                        key=key,
-                        round_id=round_id,
-                        chat_id=chat_id,
-                        message_id=None,
-                        content=content,
-                        expects_reply=expects_reply,
-                        quote_message_id=quote_message_id,
-                        job_id=job_id,
-                    )
+                if forget_version is not None:
+                    current = await lock_forget_version(self._db, s, chat_id)
+                    # 预留失败必须显式失败，不能返回一个看似正常但未落库的记录。
+                    check_forget_version(current, forget_version)
                 await s.execute(row)
         except IntegrityError as exc:
             raise DuplicateSend(key) from exc
