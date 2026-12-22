@@ -534,3 +534,132 @@ async def test_sdk_runner_cancelled_reader_keeps_diagnostics_and_usage(
     assert getattr(exc, "interrupt_error", "missing") is None
     assert getattr(exc, "result_drained", None) is False
     assert getattr(exc, "result_error", None) is not None
+
+
+async def test_two_processes_sdk_runner_generation_dirs_and_shared_target(
+    tmp_path,
+) -> None:
+    import sys
+
+    script = tmp_path / "generation_runner.py"
+    script.write_text(
+        """
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from dxkuma_agent.runner import delegator as delegator_mod
+
+workspace, gen, shared, gate, marks = sys.argv[1:6]
+
+
+class FakeMessage:
+    def __init__(self, text: str) -> None:
+        self.usage = {"input_tokens": 1}
+        self.content = [SimpleNamespace(text=text)]
+
+
+class FakeClient:
+    def __init__(self, *, options) -> None:
+        self.options = options
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    async def query(self, prompt: str) -> None:
+        cwd = Path(self.options.cwd)
+        cwd.mkdir(parents=True, exist_ok=True)
+        (cwd / "relative.txt").write_text(gen, encoding="utf-8")
+        (Path(marks) / f"{gen}_entered").write_text("1", encoding="utf-8")
+        if gen == "old":
+            while not Path(gate).exists():
+                await asyncio.sleep(0.01)
+            with open(shared, "a", encoding="utf-8") as f:
+                f.write("old\\n")
+        else:
+            with open(shared, "a", encoding="utf-8") as f:
+                f.write("new\\n")
+            Path(gate).write_text("1", encoding="utf-8")
+
+    async def interrupt(self) -> None:
+        pass
+
+    def receive_response(self):
+        async def stream():
+            if False:
+                yield None
+            yield FakeMessage(f"done-{gen}")
+
+        return stream()
+
+
+delegator_mod.ClaudeSDKClient = FakeClient
+
+
+async def main() -> None:
+    runner = delegator_mod.sdk_runner(
+        cc_bin="claude", model=None, sandbox=None, workspace_root=workspace
+    )
+    print(await runner("任务", "onebot12:group:g1"))
+
+
+token = delegator_mod._current_generation.set(gen)
+try:
+    asyncio.run(main())
+finally:
+    delegator_mod._current_generation.reset(token)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "ws"
+    shared = tmp_path / "shared.txt"
+    gate = tmp_path / "gate"
+    marks = tmp_path / "marks"
+    marks.mkdir()
+
+    async def spawn(gen: str):
+        return await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(script),
+            str(workspace),
+            gen,
+            str(shared),
+            str(gate),
+            str(marks),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    old_proc = await spawn("old")
+    new_proc = None
+    try:
+        for _ in range(600):
+            if (marks / "old_entered").exists():
+                break
+            await asyncio.sleep(0.02)
+        else:
+            if old_proc.returncode is not None:
+                _out, err = await old_proc.communicate()
+                raise AssertionError(err.decode(errors="replace"))
+            raise AssertionError("old generation did not start")
+        new_proc = await spawn("new")
+        old_out, old_err = await asyncio.wait_for(old_proc.communicate(), timeout=20)
+        new_out, new_err = await asyncio.wait_for(new_proc.communicate(), timeout=20)
+        assert old_proc.returncode == 0, old_err.decode(errors="replace")
+        assert new_proc.returncode == 0, new_err.decode(errors="replace")
+    finally:
+        for proc in (old_proc, new_proc):
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.communicate()
+    chat = ChatKey("onebot12", Scope.GROUP, "g1")
+    base = path_for(workspace, chat) / "delegates"
+    assert (base / "old" / "relative.txt").read_text(encoding="utf-8") == "old"
+    assert (base / "new" / "relative.txt").read_text(encoding="utf-8") == "new"
+    assert shared.read_text(encoding="utf-8") == "new\nold\n"
+    assert old_out.decode().strip() == "done-old"
+    assert new_out.decode().strip() == "done-new"
