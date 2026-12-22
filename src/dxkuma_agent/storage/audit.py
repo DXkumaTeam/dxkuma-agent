@@ -11,17 +11,32 @@ from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import audit
 
 
+def sanitize_audit_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """持久化审计只保留结构化字段与异常类型，不落异常原文。"""
+    clean = dict(fields)
+    for key in ("reason", "error"):
+        value = clean.get(key)
+        if not isinstance(value, str) or ":" not in value:
+            continue
+        error_type = value.split(":", 1)[0].strip()
+        clean.pop(key, None)
+        if error_type.isidentifier():
+            clean.setdefault("error_type", error_type)
+    return clean
+
+
 class SqlAudit:
     def __init__(self, db: Database) -> None:
         self._db = db
 
     async def write(self, kind: str, **fields: Any) -> None:
+        payload = sanitize_audit_fields(fields)
         async with self._db.session() as s:
             await s.execute(
                 audit.insert().values(
                     kind=kind,
                     ts=dt.datetime.now(dt.UTC),
-                    payload=fields,
+                    payload=payload,
                 )
             )
 

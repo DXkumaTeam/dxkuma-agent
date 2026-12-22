@@ -56,7 +56,28 @@ MCP_SERVER = "agent"
 MAIN_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch"]
 logger = logging.getLogger(__name__)
 
+
 # 外部副作用工具：被 cancel 时等它跑完，避免半途中断（ADR-0019 #189）。
+async def _release_reserved(tx: Any, key: str) -> None:
+    """释放未发送预留；重复取消不得打断释放。"""
+    release = asyncio.create_task(tx.release_unsent(key))
+    while not release.done():
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            if release.done():
+                break
+            continue
+        except BaseException:
+            if release.done():
+                break
+    if release.done() and not release.cancelled():
+        try:
+            release.exception()
+        except BaseException:
+            pass
+
+
 SIDE_EFFECT_TOOLS = frozenset(
     {
         "reply",
@@ -1333,12 +1354,20 @@ class SdkRoundExecutor:
             except RoundForgotten:
                 return fail("会话已遗忘，未检索记忆")
             if await self._over("embedding", self._cfg.embedding_cap):
+                try:
+                    await tx.ensure_active()
+                except RoundForgotten:
+                    return fail("会话已遗忘，未检索记忆")
                 rows = await self._memory.search_text(
                     events[-1].chat,
                     events[-1].sender_id,
                     query,
                     pool=self._cfg.search_pool,
                 )
+                try:
+                    await tx.ensure_active()
+                except RoundForgotten:
+                    return fail("会话已遗忘，未检索记忆")
                 hits = [
                     {
                         "content": r["description"],
@@ -1374,6 +1403,10 @@ class SdkRoundExecutor:
                         pool=self._cfg.search_pool,
                         weights=self._weights,
                     )
+                    try:
+                        await tx.ensure_active()
+                    except RoundForgotten:
+                        return fail("会话已遗忘，未检索记忆")
                 except Exception:
                     return fail("记忆检索暂时不可用")
                 hits = [
@@ -1680,35 +1713,60 @@ class SdkRoundExecutor:
             spoken = self._speech.render(text)
             try:
                 audio, chars = await self._tts.synthesize(spoken, voice_id)
+            except asyncio.CancelledError:
+                await _release_reserved(tx, key)
+                raise
             except Exception as exc:
-                await tx.release_unsent(key)
+                await _release_reserved(tx, key)
                 return fail(f"合成失败：{type(exc).__name__}: {exc}")
             try:
                 await tx.ensure_active()
             except RoundForgotten:
-                await tx.release_unsent(key)
+                await _release_reserved(tx, key)
                 return fail("会话已遗忘，语音未发")
+            except asyncio.CancelledError:
+                await _release_reserved(tx, key)
+                raise
+            except JobInvalidated:
+                await _release_reserved(tx, key)
+                raise
             if self._cost is not None:
                 try:
                     await self._cost.add(
                         "tts", amount=0.0, tokens=chars, chat_id=str(events[0].chat)
                     )
+                except asyncio.CancelledError:
+                    await _release_reserved(tx, key)
+                    raise
                 except Exception as exc:
-                    await tx.release_unsent(key)
+                    await _release_reserved(tx, key)
                     return fail(f"计费失败：{type(exc).__name__}: {exc}")
                 try:
                     await tx.ensure_active()
                 except RoundForgotten:
-                    await tx.release_unsent(key)
+                    await _release_reserved(tx, key)
                     return fail("会话已遗忘，语音未发")
+                except asyncio.CancelledError:
+                    await _release_reserved(tx, key)
+                    raise
                 except JobInvalidated:
-                    await tx.release_unsent(key)
+                    await _release_reserved(tx, key)
                     raise
             try:
                 await tx.ensure_active()
+            except RoundForgotten:
+                await _release_reserved(tx, key)
+                return fail("会话已遗忘，语音未发")
+            except asyncio.CancelledError:
+                await _release_reserved(tx, key)
+                raise
+            except JobInvalidated:
+                await _release_reserved(tx, key)
+                raise
+            try:
                 message_id = await voice_send(events[0].chat, audio, ext=self._tts.ext)
             except RoundForgotten:
-                await tx.release_unsent(key)
+                await _release_reserved(tx, key)
                 return fail("会话已遗忘，语音未发")
             except JobInvalidated:
                 raise
@@ -2014,6 +2072,8 @@ class SdkRoundExecutor:
             and not await self._over("embedding", self._cfg.embedding_cap)
         ):
             try:
+                if before_cost is not None:
+                    await before_cost()
                 with embed_meter() as meter:
                     vector = (await self._embedder.embed([query]))[0]
                 if before_cost is not None:
@@ -2022,6 +2082,8 @@ class SdkRoundExecutor:
                     await self._cost.add(
                         "embedding", amount=0.0, tokens=meter[0], chat_id=chat_id
                     )
+                if before_cost is not None:
+                    await before_cost()
                 hits = await self._vectors.search(
                     self._cfg.skill_collection, vector, limit=self._cfg.skill_list_limit
                 )
@@ -2031,11 +2093,15 @@ class SdkRoundExecutor:
                     if got is not None:
                         rows.append(got)
                 if rows:
+                    if before_cost is not None:
+                        await before_cost()
                     return rows, True
             except RoundForgotten:
                 raise
             except Exception:
                 pass
+        if before_cost is not None:
+            await before_cost()
         rows = await self._skills.search(query, limit=self._cfg.skill_list_limit)
         return rows, False
 

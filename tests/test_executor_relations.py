@@ -2046,3 +2046,109 @@ async def test_send_voice_audit_failure_after_send_keeps_success(
     assert not result.get("is_error")
     assert sender.calls == 1
     assert r.sends == 1
+
+
+async def test_search_memory_forget_during_budget_wait_skips_text_search(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    class ForgettingCost:
+        def __init__(self) -> None:
+            self.over_calls = 0
+
+        async def over(self, pool: str, cap: int) -> bool:
+            self.over_calls += 1
+            await forget_chat(db, NoopVectors(), str(CHAT))
+            return True
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            pass
+
+    class DummyEmbedder:
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[0.1] for _ in texts]
+
+    class CountingMemory(SqlMemory):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.searches = 0
+
+        async def search_text(self, *args: Any, **kwargs: Any):
+            self.searches += 1
+            return [
+                {
+                    "description": "POST_FORGET",
+                    "occurred_at": datetime.now(UTC),
+                }
+            ]
+
+    captured = capture_tools(monkeypatch)
+    memory = CountingMemory(db, FakeVectors())
+    executor = SdkRoundExecutor(
+        lambda _t: FakeSender(),
+        config=ExecutorConfig(
+            cc_bin="claude",
+            model=None,
+            wall_seconds=5,
+            max_turns=2,
+            embedding_cap=10,
+        ),
+        memory=memory,
+        embedder=DummyEmbedder(),
+        cost=ForgettingCost(),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=1.0)
+    result = await captured["tools"]["search_memory"].handler({"query": "旧记忆"})
+    assert result.get("is_error")
+    assert memory.searches == 0
+
+
+async def test_send_voice_cost_cancelled_releases_reservation(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    class CancellingCost:
+        async def over(self, pool: str, cap: int) -> bool:
+            return False
+
+        async def add(self, pool: str, **kwargs: Any) -> None:
+            raise asyncio.CancelledError
+
+    sender = VoiceSender()
+    captured = capture_tools(monkeypatch)
+    executor = SdkRoundExecutor(
+        lambda _t: sender,
+        config=ExecutorConfig(cc_bin="claude", model=None, wall_seconds=5, max_turns=2),
+        tts=FakeTts(),
+        cost=CancellingCost(),
+    )
+    r = Round(chat_id=str(CHAT), trigger=TriggerKind.MESSAGE)
+    tx = RoundTransaction(r, SqlSentLog(db), MemoryAudit())
+    tx.forget_version = 0
+    e = InboundEvent(
+        message_id="m1", chat=CHAT, sender_id="u1", sender_name="u", text="hi"
+    )
+    await executor.execute(r, [e], tx, unlock=0.0)
+    with pytest.raises(asyncio.CancelledError):
+        await captured["tools"]["send_voice"].handler({"text": "你好"})
+    async with db.session() as s:
+        rows = (await s.execute(select(sent_t))).all()
+    assert rows == []
+    assert r.sends == 0

@@ -266,6 +266,7 @@ class RoundService:
         unlock: float,
         affect: AffectState,
         note: str | None = None,
+        forget_guard_version: int | None = None,
     ) -> tuple[str, _Injected]:
         memory = self._memory
         if memory is None:
@@ -348,41 +349,57 @@ class RoundService:
             limit=self._cfg.knowledge_limit,
             window_days=self._cfg.knowledge_date_window_days,
         )
+
+        async def is_forgotten() -> bool:
+            return (
+                forget_guard_version is not None
+                and self._db is not None
+                and await forget_version(self._db, str(chat)) != forget_guard_version
+            )
+
         if (
             self._embedder
             and recall_unlocked(unlock, self._cfg.recall_unlock_threshold)
+            and not await is_forgotten()
             and not await self._embed_over()
+            and not await is_forgotten()
         ):
             try:
                 query = "\n".join(e.text or "" for e in batch.events[-3:])[:400]
-                if query.strip():
+                if query.strip() and not await is_forgotten():
                     with embed_meter() as meter:
                         vector = (await self._embedder.embed([query]))[0]
-                    if meter[0] and self._cost is not None:
-                        await self._cost.add(
-                            "embedding",
-                            amount=0.0,
-                            tokens=meter[0],
-                            chat_id=str(chat),
-                        )
-                    data.recalled = await memory.recall(
-                        chat,
-                        actor_id,
-                        vector,
-                        limit=self._cfg.recall_top_k,
-                        pool=self._cfg.recall_pool,
-                        weights=self._cfg.recall_weights,
-                        current_mood=(affect.valence, affect.energy),
-                        exclude={e.id for e in data.recent_events},
-                    )
-                    data.archived = await memory.archive_recall(
-                        chat,
-                        actor_id,
-                        vector,
-                        limit=self._cfg.archive_recall_top_k,
-                        pool=self._cfg.recall_pool,
-                        weights=self._cfg.recall_weights,
-                    )
+                    if not await is_forgotten():
+                        if meter[0] and self._cost is not None:
+                            await self._cost.add(
+                                "embedding",
+                                amount=0.0,
+                                tokens=meter[0],
+                                chat_id=str(chat),
+                            )
+                        if not await is_forgotten():
+                            recalled = await memory.recall(
+                                chat,
+                                actor_id,
+                                vector,
+                                limit=self._cfg.recall_top_k,
+                                pool=self._cfg.recall_pool,
+                                weights=self._cfg.recall_weights,
+                                current_mood=(affect.valence, affect.energy),
+                                exclude={e.id for e in data.recent_events},
+                            )
+                            if not await is_forgotten():
+                                data.recalled = recalled
+                                archived = await memory.archive_recall(
+                                    chat,
+                                    actor_id,
+                                    vector,
+                                    limit=self._cfg.archive_recall_top_k,
+                                    pool=self._cfg.recall_pool,
+                                    weights=self._cfg.recall_weights,
+                                )
+                                if not await is_forgotten():
+                                    data.archived = archived
             except Exception as exc:
                 await self._audit.write(
                     "recall_failed", chat_id=str(chat), error=type(exc).__name__
@@ -689,7 +706,7 @@ class RoundService:
                         "job_recovery_failed",
                         chat_id=pending.chat_id,
                         job_id=job_id,
-                        reason=f"{type(exc).__name__}: {exc}"[:300],
+                        error_type=type(exc).__name__,
                     )
                 return pending
             if applied is False:
@@ -777,7 +794,7 @@ class RoundService:
                     "job_recovery_failed",
                     chat_id=recovery.chat_id,
                     job_id=recovery.job_id,
-                    reason=f"{type(exc).__name__}: {exc}"[:300],
+                    error_type=type(exc).__name__,
                 )
             return False
         self._pop_pending(recovery.job_id)
@@ -862,7 +879,7 @@ class RoundService:
                 "job_memory_recovery_failed",
                 chat_id=completion.chat_id,
                 job_id=completion.job_id,
-                reason=f"{type(exc).__name__}: {exc}"[:300],
+                error_type=type(exc).__name__,
             )
             return None
 
@@ -1507,14 +1524,30 @@ class RoundService:
         await tx.ack()
         rnd.start(self._wall_seconds)
         note = await self._note_for(batch.chat_id) if self._note_for else None
-        if light:
+        forgotten_after_ack = False
+        if self._db is not None and forget_version_start is not None:
+            forgotten_after_ack = (
+                await forget_version(self._db, rnd.chat_id) != forget_version_start
+            )
+        if forgotten_after_ack:
+            preamble = ""
+            injected = _Injected(
+                intents=[str(i["id"]) for i in intents or []] if light else []
+            )
+        elif light:
             preamble = await self._assemble_light(
                 chat, actor, unlock=unlock, affect=affect, intents=intents, note=note
             )
             injected = _Injected(intents=[str(i["id"]) for i in intents or []])
         else:
             preamble, injected = await self._assemble(
-                batch, chat, actor, unlock=unlock, affect=affect, note=note
+                batch,
+                chat,
+                actor,
+                unlock=unlock,
+                affect=affect,
+                note=note,
+                forget_guard_version=forget_version_start,
             )
         if decision_id is not None and self._decisions is not None:
             await self._decisions.merge_payload(
@@ -1553,7 +1586,7 @@ class RoundService:
                         "job_start_failed",
                         chat_id=rnd.chat_id,
                         job_id=idempotency_scope,
-                        reason=f"{type(exc).__name__}: {exc}"[:300],
+                        error_type=type(exc).__name__,
                     )
             if not started_ok:
                 with suppress(Exception):
@@ -1690,7 +1723,7 @@ class RoundService:
                             "job_recovery_failed",
                             chat_id=rnd.chat_id,
                             job_id=idempotency_scope,
-                            reason=f"{type(exc).__name__}: {exc}"[:300],
+                            error_type=type(exc).__name__,
                         )
                     try:
                         await self._job_outcomes.journal_pending(
@@ -1707,10 +1740,7 @@ class RoundService:
                                 "job_recovery_failed",
                                 chat_id=rnd.chat_id,
                                 job_id=idempotency_scope,
-                                reason=(
-                                    f"journal:{type(journal_exc).__name__}: "
-                                    f"{journal_exc}"
-                                )[:300],
+                                error_type=type(journal_exc).__name__,
                             )
             try:
                 async with self._db.transaction() as s:
