@@ -7,7 +7,6 @@ import gc
 import sqlite3
 import tempfile
 import threading
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -452,7 +451,7 @@ class _CandidateStore:
 
 
 async def _close_candidates_async(candidates: _CandidateStore) -> None:
-    """在工作线程关闭索引，即使外层已被取消也等关闭完成再传播取消。"""
+    """在工作线程关闭索引，即使外层已被取消也等关闭完成再传播结果。"""
     task = asyncio.create_task(asyncio.to_thread(candidates.close))
     interrupted: asyncio.CancelledError | None = None
     while not task.done():
@@ -461,11 +460,16 @@ async def _close_candidates_async(candidates: _CandidateStore) -> None:
         except asyncio.CancelledError as exc:
             interrupted = exc
             continue
-    if not task.cancelled():
-        with suppress(BaseException):
-            task.exception()
+    if task.cancelled():
+        error: BaseException | None = asyncio.CancelledError()
+    else:
+        error = task.exception()
     if interrupted is not None:
+        if error is not None:
+            raise interrupted from error
         raise interrupted
+    if error is not None:
+        raise error
 
 
 @dataclass(slots=True)
@@ -692,7 +696,6 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             await asyncio.sleep(0)
         await flush_active()
         await flush_delete()
-        await _close_candidates_async(candidates)
 
         async with db.transaction() as s:
             active_job_subq = select(scheduled_job_t.c.id).where(
