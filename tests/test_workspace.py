@@ -235,3 +235,109 @@ async def test_prune_active_does_not_delete_concurrently_started_delegate_dir(
     assert removed in {0, 1}
     assert old.is_dir()
     assert generation.is_dir()
+
+
+async def test_prune_active_merges_active_delegate_dir_after_rename_and_rebuild(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+    import threading
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import ensure_delegate, prune_active
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'workspace-race.db'}")
+    await db.create_all()
+    chat = ChatKey("onebot12", Scope.PRIVATE, "rename-rebuild-race")
+    old = ensure(tmp_path, chat)
+    stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(old, (stamp, stamp))
+    at_rename = threading.Event()
+    release_rename = threading.Event()
+    renamed = threading.Event()
+    release_after_rename = threading.Event()
+    state = {"paused": False}
+    original_replace = workspace_mod.os.replace
+
+    def paused_replace(src, dst):
+        if (
+            not state["paused"]
+            and os.fspath(src) == os.fspath(old)
+            and str(dst).endswith(".pruning")
+        ):
+            state["paused"] = True
+            at_rename.set()
+            release_rename.wait(timeout=5)
+            original_replace(src, dst)
+            renamed.set()
+            release_after_rename.wait(timeout=5)
+            return
+        original_replace(src, dst)
+
+    monkeypatch.setattr(workspace_mod.os, "replace", paused_replace)
+    try:
+        pruning = asyncio.create_task(
+            prune_active(db, tmp_path, datetime.now(UTC) - timedelta(days=30))
+        )
+        for _ in range(500):
+            if at_rename.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert at_rename.is_set()
+        task_id = await SqlDelegate(db).create(str(chat), "新委托")
+        generation = ensure_delegate(tmp_path, chat, task_id)
+        (generation / "work.txt").write_text("active", encoding="utf-8")
+        release_rename.set()
+        for _ in range(500):
+            if renamed.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert renamed.is_set()
+        assert not old.exists()
+        ensure(tmp_path, chat)
+        release_after_rename.set()
+        removed = await asyncio.wait_for(pruning, timeout=5)
+        restored_dir = path_for(tmp_path, chat) / "delegates" / task_id
+        row = await SqlDelegate(db).by_id(task_id)
+        tombstones = [
+            child for child in tmp_path.iterdir() if child.name.endswith(".pruning")
+        ]
+    finally:
+        release_rename.set()
+        release_after_rename.set()
+        await db.dispose()
+    assert removed == 0
+    assert row is not None and row["state"] == "running"
+    assert (restored_dir / "work.txt").read_text(encoding="utf-8") == "active"
+    assert (path_for(tmp_path, chat) / "chat").read_text(encoding="utf-8") == str(chat)
+    assert tombstones == []
+
+
+async def test_prune_active_reclaims_orphan_tombstone_and_remove_deletes_tombstone(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.workspace import prune_active
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'workspace-orphan.db'}")
+    await db.create_all()
+    chat = ChatKey("onebot12", Scope.PRIVATE, "orphan-tombstone")
+    try:
+        path = ensure(tmp_path, chat)
+        tombstone = tmp_path / f".{path.name}.deadbeef.pruning"
+        os.replace(path, tombstone)
+        assert (
+            await prune_active(db, tmp_path, datetime.now(UTC) + timedelta(days=1)) == 1
+        )
+        assert not tombstone.exists()
+
+        path = ensure(tmp_path, chat)
+        tombstone = tmp_path / f".{path.name}.cafebabe.pruning"
+        os.replace(path, tombstone)
+        remove(tmp_path, chat)
+        assert not tombstone.exists()
+        assert not path.exists()
+    finally:
+        await db.dispose()

@@ -42,8 +42,27 @@ def ensure_delegate(root: str | Path, chat: ChatKey, generation: str) -> Path:
     return path
 
 
+def _tombstone_original_name(name: str) -> str | None:
+    if not (name.startswith(".") and name.endswith(".pruning")):
+        return None
+    middle = name[1 : -len(".pruning")]
+    original, dot, marker = middle.rpartition(".")
+    if not original or not dot or not marker:
+        return None
+    return original
+
+
 def remove(root: str | Path, chat: ChatKey) -> None:
-    shutil.rmtree(path_for(root, chat), ignore_errors=True)
+    target = path_for(root, chat)
+    shutil.rmtree(target, ignore_errors=True)
+    base = Path(root)
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.is_dir() and _tombstone_original_name(child.name) == target.name:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def prune(
@@ -97,21 +116,64 @@ def _claim_expired(
     return claimed
 
 
+def _collect_tombstones(root: str | Path) -> list[tuple[Path, Path, str]]:
+    base = Path(root)
+    if not base.exists():
+        return []
+    found: list[tuple[Path, Path, str]] = []
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not child.is_dir():
+            continue
+        original_name = _tombstone_original_name(child.name)
+        if original_name is None:
+            continue
+        found.append((base / original_name, child, original_name))
+    return found
+
+
+def _merge_tree(source: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    for child in source.iterdir():
+        destination = target / child.name
+        if child.is_dir() and not child.is_symlink():
+            if destination.exists() and not destination.is_dir():
+                continue
+            _merge_tree(child, destination)
+        elif not destination.exists():
+            os.replace(child, destination)
+
+
 def _finish_claimed(
     claimed: list[tuple[Path, Path, str]],
-    active_names: set[str],
+    active_tasks: dict[str, set[str]],
 ) -> int:
     removed = 0
     for original, tombstone, name in claimed:
-        if name in active_names:
+        if not tombstone.exists():
+            continue
+        if name in active_tasks:
             try:
                 if not original.exists():
                     os.replace(tombstone, original)
                     continue
+                merged = True
+                for task_id in sorted(active_tasks.get(name, set())):
+                    source = tombstone / "delegates" / task_id
+                    if not source.exists():
+                        continue
+                    try:
+                        _merge_tree(source, original / "delegates" / task_id)
+                    except OSError:
+                        merged = False
+                if merged:
+                    shutil.rmtree(tombstone, ignore_errors=True)
+                continue
             except OSError:
-                pass
-            shutil.rmtree(tombstone, ignore_errors=True)
-            continue
+                continue
         shutil.rmtree(tombstone, ignore_errors=True)
         removed += 1
     return removed
@@ -122,11 +184,13 @@ async def prune_active(db: Database, root: str | Path, before: datetime) -> int:
     rows = await SqlDelegate(db).running()
     active = [ChatKey.parse(str(row["chat_id"])) for row in rows]
     protected = {path_for(root, chat) for chat in active}
+    orphans = await asyncio.to_thread(_collect_tombstones, root)
     claimed = await asyncio.to_thread(_claim_expired, root, before, protected)
-    if not claimed:
+    if not claimed and not orphans:
         return 0
     rows = await SqlDelegate(db).running()
-    active_names = {
-        path_for(root, ChatKey.parse(str(row["chat_id"]))).name for row in rows
-    }
-    return await asyncio.to_thread(_finish_claimed, claimed, active_names)
+    active_tasks: dict[str, set[str]] = {}
+    for row in rows:
+        name = path_for(root, ChatKey.parse(str(row["chat_id"]))).name
+        active_tasks.setdefault(name, set()).add(str(row["id"]))
+    return await asyncio.to_thread(_finish_claimed, [*orphans, *claimed], active_tasks)
