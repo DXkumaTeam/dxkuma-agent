@@ -864,3 +864,71 @@ async def test_sqlite_upgrade_rejects_bad_pending_index_and_defaults(
             await db.create_all()
     finally:
         await db.dispose()
+
+
+async def test_sqlite_upgrade_repairs_partial_event_and_rejects_extra_event_index(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import pending_cost_event as pce_t
+
+    path = tmp_path / "partial-event.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+        "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+        "VALUES ('t1', 'base', 'c1', 42, 0, 0, '2026-12-20 12:00:00', "
+        "'2026-12-20 12:00:00', '2026-12-20 12:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+        "chat_id, tokens, cache_read, cache_creation, incurred_at, created_at, "
+        "updated_at) VALUES ('t1', 'base', 'base', 'other', 1, 0, 0, "
+        "'2026-12-20 12:00:00', '2026-12-20 12:00:00', '2026-12-20 12:00:00')"
+    )
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    await db.create_all()
+    store = SqlDelegate(db)
+    cost = SqlCost(db)
+    try:
+        async with db.session() as s:
+            events = (await s.execute(pce_t.select())).mappings().all()
+        assert [(row["chat_id"], row["tokens"]) for row in events] == [("c1", 42)]
+
+        async def run(prompt: str, chat_id: str) -> str:
+            return RunText("ok", 0)
+
+        delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+        await delegator.flush_pending_callbacks("c1")
+        assert await cost.used_tokens("delegate", days=30) == 42
+        assert await store.pending_cost_entries() == []
+    finally:
+        await db.dispose()
+
+    bad_path = tmp_path / "extra-event-index.db"
+    bad_dsn = f"sqlite+aiosqlite:///{bad_path.as_posix()}"
+    db = Database(bad_dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(bad_path)
+    conn.execute("CREATE UNIQUE INDEX extra_unique ON pending_cost_event(task_id)")
+    conn.commit()
+    conn.close()
+    db = Database(bad_dsn)
+    try:
+        with pytest.raises(RuntimeError, match="pending_cost_event"):
+            await db.create_all()
+    finally:
+        await db.dispose()

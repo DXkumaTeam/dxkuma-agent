@@ -1764,3 +1764,97 @@ def test_0045_creates_events_for_orphan_ledger_rows() -> None:
             assert rows[0][1] == 9
             assert rows[0][2] == "c1"
     engine.dispose()
+
+
+_0045_EVENT_DDL = (
+    "CREATE TABLE pending_cost_event ("
+    "task_id VARCHAR(64) NOT NULL, charge_key VARCHAR(32) NOT NULL, "
+    "event_key VARCHAR(64) NOT NULL, chat_id VARCHAR(128) NOT NULL, "
+    "tokens INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0, "
+    "cache_creation INTEGER NOT NULL DEFAULT 0, incurred_at DATETIME, "
+    "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "PRIMARY KEY (task_id, charge_key, event_key))"
+)
+
+
+def test_0045_reconciles_partial_event_details() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        conn.exec_driver_sql(_0045_EVENT_DDL)
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                "('t1', 'base', 'c1', 42, 5, 3, '2026-12-20 12:00:00')"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at) VALUES "
+                "('t1', 'base', 'base', 'other', 1, 0, 0, '2026-12-20 12:00:00')"
+            )
+        )
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            rows = conn.execute(
+                sa.text(
+                    "SELECT event_key, chat_id, tokens, cache_read, cache_creation "
+                    "FROM pending_cost_event WHERE task_id = 't1'"
+                )
+            ).all()
+        assert [tuple(row) for row in rows] == [("base", "c1", 42, 5, 3)]
+    engine.dispose()
+
+
+def test_0046_creates_missing_event_table_and_validates_shape() -> None:
+    migration = _load("0046_pending_cost_event_repair")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                "tokens, cache_read, cache_creation, incurred_at, created_at, "
+                "updated_at) VALUES ('t1', 'base', 'c1', 9, 2, 1, "
+                "'2026-12-20 12:00:00', '2026-12-20 12:00:00', "
+                "'2026-12-20 12:00:00')"
+            )
+        )
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            assert "pending_cost_event" in sa.inspect(conn).get_table_names()
+            rows = conn.execute(
+                sa.text(
+                    "SELECT event_key, chat_id, tokens FROM pending_cost_event "
+                    "WHERE task_id = 't1'"
+                )
+            ).all()
+        assert [tuple(row) for row in rows] == [("base", "c1", 9)]
+    engine.dispose()
+
+    bad = sa.create_engine("sqlite://")
+    with bad.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(_0045_EVENT_DDL)
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX extra_unique ON pending_cost_event(task_id)"
+        )
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="pending_cost_event"),
+        ):
+            migration.upgrade()
+    bad.dispose()

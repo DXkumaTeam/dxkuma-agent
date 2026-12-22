@@ -979,3 +979,50 @@ async def test_sdk_runner_client_exited_false_when_exit_swallows_cancel(
     assert elapsed < 0.35
     assert client.exiting.is_set()
     assert getattr(exc, "client_exited", None) is False
+
+
+async def test_sdk_runner_cancel_after_query_done_drains_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dxkuma_agent.runner import delegator as delegator_mod
+
+    task_holder: dict[str, asyncio.Task[object]] = {}
+    readers = [0]
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {"input_tokens": 42}
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            task_holder["task"].cancel()
+
+        async def interrupt(self) -> None:
+            return None
+
+        def receive_response(self):
+            readers[0] += 1
+
+            async def stream():
+                yield FakeMessage()
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    task_holder["task"] = task
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    assert readers[0] == 1
+    assert getattr(caught.value, "tokens", 0) == 42

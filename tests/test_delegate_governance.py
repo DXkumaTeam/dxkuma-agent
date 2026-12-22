@@ -2674,7 +2674,8 @@ async def test_delegate_cost_write_failure_is_audited_and_recovered(tmp_path) ->
     assert failures[0]["tokens"] == 42
     assert failures[0]["cache_read"] == 5
     assert failures[0]["cache_creation"] == 3
-    assert "cost db down" in failures[0]["reason"]
+    assert failures[0]["error_type"] == "RuntimeError"
+    assert "cost db down" not in failures[0].values()
     assert delivered == 1
     assert recovered is not None and recovered["state"] == "done"
     assert recovered["pending_state"] is None
@@ -3982,3 +3983,231 @@ async def test_sdk_usage_time_survives_client_exit_across_midnight(
     if created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
     assert created == occurrence
+
+
+async def test_cancel_terminal_finish_failure_preserves_usage_and_compensates(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.delegator import CancelStatus
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'cancel-finish-fail.db'}")
+    await db.create_all()
+
+    class BlockingCost(SqlCost):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.fail_once = True
+
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens"):
+                self.started.set()
+                await self.release.wait()
+                if self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("cost exploded")
+            await super().add(pool, **kwargs)
+
+    class OneFinishFailStore(SqlDelegate):
+        failed = False
+
+        async def finish(self, task_id: str, **kwargs) -> bool:
+            if kwargs.get("cost_tokens") == 42 and not self.failed:
+                self.failed = True
+                raise RuntimeError("finish exploded")
+            return await super().finish(task_id, **kwargs)
+
+    cost = BlockingCost(db)
+    store = OneFinishFailStore(db)
+    audit = MemoryAudit()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42)
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost, audit=audit)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(cost.started.wait(), timeout=5)
+        assert await delegator.cancel("c") is CancelStatus.CANCELLED
+        row = await store.by_id(task_id)
+        entries = await store.pending_cost_entries(task_id=task_id)
+        assert row is not None and row["state"] == "cancelled"
+        assert row["cost_tokens"] == 42
+        assert [entry["tokens"] for entry in entries] == [42]
+        assert any(row_["kind"] == "delegate_finalize_failed" for row_ in audit.rows)
+        cost.release.set()
+        for _ in range(100):
+            if not cost.fail_once:
+                break
+            await asyncio.sleep(0.01)
+        await delegator.flush_pending_callbacks("c")
+        assert await cost.used_tokens("delegate") == 42
+        assert await store.pending_cost_entries(task_id=task_id) == []
+    finally:
+        cost.release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+
+
+async def test_settled_cost_event_identity_is_immutable(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'cost-identity.db'}")
+    await db.create_all()
+    cost = SqlCost(db)
+    store = SqlDelegate(db)
+    day1 = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    day2 = datetime(2026, 12, 22, 12, tzinfo=UTC)
+    try:
+        task_id = await store.create("c", "任务")
+        await cost.add(
+            "delegate",
+            amount=0.0,
+            tokens=9,
+            chat_id="c",
+            task_id=task_id,
+            cost_key="base",
+            occurred_at=day1,
+        )
+        await cost.add(
+            "delegate",
+            amount=0.0,
+            tokens=9,
+            chat_id="c",
+            task_id=task_id,
+            cost_key="base",
+            occurred_at=day1,
+        )
+        with pytest.raises(RuntimeError, match="identity conflict"):
+            await cost.add(
+                "delegate",
+                amount=0.0,
+                tokens=9,
+                chat_id="c",
+                task_id=task_id,
+                cost_key="base",
+                occurred_at=day2,
+            )
+        with pytest.raises(RuntimeError, match="identity conflict"):
+            await cost.add(
+                "delegate",
+                amount=0.0,
+                tokens=4,
+                chat_id="c",
+                task_id=task_id,
+                cost_key="base",
+                occurred_at=day2,
+            )
+        async with db.session() as s:
+            row = (
+                (await s.execute(select(cost_t).where(cost_t.c.task_id == task_id)))
+                .mappings()
+                .one()
+            )
+        assert row["tokens"] == 9
+        created = row["created_at"]
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        assert created == day1
+    finally:
+        await db.dispose()
+
+
+async def test_multiple_usage_occurrences_keep_cross_day_dates(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.runner.sdk_text import RunText, UsageOccurrence
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'multi-usage-day.db'}")
+    await db.create_all()
+    first = datetime(2026, 12, 21, 23, 59, 59, tzinfo=UTC)
+    second = datetime(2026, 12, 22, 0, 0, 1, tzinfo=UTC)
+    occurrences = (
+        UsageOccurrence(first, 6),
+        UsageOccurrence(second, 9),
+    )
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 15, occurred_at=second, occurrences=occurrences)
+
+    cost = SqlCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        async with db.session() as s:
+            rows = [
+                dict(row)
+                for row in (
+                    await s.execute(select(cost_t).where(cost_t.c.task_id == task_id))
+                )
+                .mappings()
+                .all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    usage = sorted(
+        (row for row in rows if row["tokens"]), key=lambda row: row["tokens"]
+    )
+    assert [row["tokens"] for row in usage] == [6, 9]
+    dates = [
+        row["created_at"]
+        if row["created_at"].tzinfo
+        else row["created_at"].replace(tzinfo=UTC)
+        for row in usage
+    ]
+    assert dates == [first, second]
+
+
+async def test_emit_audit_persists_sanitized_fields(tmp_path) -> None:
+    class RecordingAudit:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, object]] = []
+
+        async def write(self, kind: str, **fields: object) -> None:
+            self.rows.append({"kind": kind, **fields})
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'audit-sanitize.db'}")
+    await db.create_all()
+    audit = RecordingAudit()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return ""
+
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), run, audit=audit)
+    try:
+        assert await delegator._emit_audit(
+            "delegate_cost_failed",
+            chat_id="c",
+            task_id="t",
+            tokens=7,
+            reason="RuntimeError: postgres password=SECRET",
+        )
+    finally:
+        await db.dispose()
+    assert audit.rows == [
+        {
+            "kind": "delegate_cost_failed",
+            "chat_id": "c",
+            "task_id": "t",
+            "tokens": 7,
+            "error_type": "RuntimeError",
+        }
+    ]

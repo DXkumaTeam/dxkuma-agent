@@ -78,6 +78,7 @@ def _attach_usage(exc: BaseException, usage: Usage) -> None:
     target.tokens = usage.total
     target.cache_read = usage.cache_read
     target.cache_creation = usage.cache_creation
+    target.occurrences = tuple(usage.occurrences)
     target.usage = usage
     if usage.occurred_at is not None:
         target.occurred_at = usage.occurred_at
@@ -108,8 +109,8 @@ async def _wait_task_until(task: asyncio.Future[Any], limit: float) -> bool:
     return True
 
 
-async def _wait_task_uncancellable(task: asyncio.Task[Any]) -> None:
-    """等待任务自然结束；重复取消只记录请求，不打断已取得事实的落库。"""
+async def _wait_task_uncancellable(task: asyncio.Task[Any]) -> bool:
+    """等待任务自然结束；返回任务是否无异常完成，重复取消不打断落库。"""
     while not task.done():
         try:
             await asyncio.shield(task)
@@ -120,9 +121,12 @@ async def _wait_task_uncancellable(task: asyncio.Task[Any]) -> None:
         except BaseException:
             if task.done():
                 break
-    if task.done() and not task.cancelled():
-        with suppress(BaseException):
-            task.exception()
+    if not task.done() or task.cancelled():
+        return False
+    try:
+        return task.exception() is None
+    except BaseException:
+        return False
 
 
 async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
@@ -403,6 +407,26 @@ def sdk_runner(
                     await abandon_or_handoff(enter_task)
                 elif query_task is not None and not query_task.done():
                     await abandon_or_handoff(query_task)
+                if (
+                    reader is None
+                    and phase == "query"
+                    and query_task is not None
+                    and query_task.done()
+                    and not query_task.cancelled()
+                    and query_task.exception() is None
+                ):
+                    # query 已完成但取消恰好落在建立读取器之前：结果已经可取得，
+                    # 继续建立读取器消费最终 result，不能当作已经收束。
+                    try:
+                        reader = asyncio.create_task(
+                            collect_text(
+                                client.receive_response(),
+                                usage=usage,
+                                clock=lambda: datetime.now(UTC),
+                            )
+                        )
+                    except Exception:
+                        reader = None
                 await _cancel_sdk_call(client, reader, exc, usage)
                 _attach_usage(exc, usage)
                 usage_task = getattr(exc, "usage_task", None)
@@ -598,31 +622,48 @@ class Delegator:
                     or row.get("updated_at")
                     or row.get("created_at")
                 )
-                events = await self._db.pending_cost_events(
+                snapshot_chat = str(snapshot.get("chat_id") or chat_id)
+                raw_events = await self._db.pending_cost_events(
                     task_id, charge_key, session=session
                 )
-                if not events:
-                    events = [
-                        {
-                            "task_id": task_id,
-                            "charge_key": charge_key,
-                            "event_key": (
-                                "base"
-                                if charge_key == "base"
-                                else usage_event_key(*initial)
-                            ),
-                            "chat_id": snapshot.get("chat_id") or chat_id,
-                            "tokens": initial[0],
-                            "cache_read": initial[1],
-                            "cache_creation": initial[2],
-                            "incurred_at": fallback_at,
-                        }
-                    ]
+                canonical = {
+                    "task_id": task_id,
+                    "charge_key": charge_key,
+                    "event_key": (
+                        "base" if charge_key == "base" else usage_event_key(*initial)
+                    ),
+                    "chat_id": snapshot_chat,
+                    "tokens": initial[0],
+                    "cache_read": initial[1],
+                    "cache_creation": initial[2],
+                    "incurred_at": fallback_at,
+                }
+                events = [dict(event) for event in raw_events]
+                if events:
+                    totals = (
+                        sum(max(0, int(ev.get("tokens") or 0)) for ev in events),
+                        sum(max(0, int(ev.get("cache_read") or 0)) for ev in events),
+                        sum(
+                            max(0, int(ev.get("cache_creation") or 0)) for ev in events
+                        ),
+                    )
+                    if totals != initial:
+                        # 事件明细未完整覆盖聚合账时以聚合账为准，避免静默
+                        # 只付部分用量；旧明细键由 covered_keys 一并视为覆盖。
+                        events = [canonical]
+                    else:
+                        events = [{**ev, "chat_id": snapshot_chat} for ev in events]
+                else:
+                    events = [canonical]
+                covered_keys: set[str] = {
+                    str(event["event_key"]) for event in raw_events
+                }
 
                 async def pay(
                     event: dict[str, Any],
                     charge_key: str = charge_key,
                     fallback_at: datetime | None = fallback_at,
+                    snapshot_chat: str = snapshot_chat,
                 ) -> bool:
                     values = self._pending_cost_values(event) or (0, 0, 0)
                     if not any(values):
@@ -636,7 +677,7 @@ class Delegator:
                         tokens=values[0],
                         cache_read=values[1],
                         cache_creation=values[2],
-                        chat_id=str(event.get("chat_id") or chat_id),
+                        chat_id=str(event.get("chat_id") or snapshot_chat),
                         task_id=task_id,
                         cost_key=ledger_cost_key(charge_key, event_key),
                         occurred_at=event.get("incurred_at") or fallback_at,
@@ -644,11 +685,10 @@ class Delegator:
                     )
                     return True
 
-                settled_keys: set[str] = set()
                 for event in events:
                     if not await pay(event):
                         return False
-                    settled_keys.add(str(event["event_key"]))
+                    covered_keys.add(str(event["event_key"]))
                 # 成本写入可能阻塞；写完后锁住聚合行并吸收等待期间追加的
                 # 增量事件，逐事件用稳定成本键再次写入后再清账。
                 latest = await self._db.lock_pending_entry(
@@ -660,11 +700,11 @@ class Delegator:
                     )
                     for event in latest_events:
                         event_key = str(event["event_key"])
-                        if event_key in settled_keys:
+                        if event_key in covered_keys:
                             continue
                         if not await pay(event):
                             return False
-                        settled_keys.add(event_key)
+                        covered_keys.add(event_key)
                 await self._db.clear_pending_charge(
                     task_id, charge_key, session=session
                 )
@@ -1043,7 +1083,7 @@ class Delegator:
         except Exception as exc:
             if self._audit is not None:
                 with suppress(Exception):
-                    await self._audit.write(
+                    await self._emit_audit(
                         "delegate_stop_request_failed",
                         task_id=task_id,
                         reason=f"{type(exc).__name__}: {exc}"[:300],
@@ -1151,6 +1191,7 @@ class Delegator:
         force_cancel: bool = False,
         stop_decided: asyncio.Event | None = None,
         cost_pending: tuple[int, int, int] | None = None,
+        cost_events: list[dict[str, Any]] | None = None,
         cost_incurred_at: datetime | None = None,
     ) -> None:
         finalizing.set()
@@ -1178,6 +1219,7 @@ class Delegator:
                             chat_id=chat_id,
                             session=session,
                             cost_incurred_at=cost_incurred_at,
+                            cost_events=cost_events,
                             **cost_fields,
                         )
                     elif (
@@ -1198,6 +1240,7 @@ class Delegator:
                             pending_state=state,
                             session=session,
                             cost_incurred_at=cost_incurred_at,
+                            cost_events=cost_events,
                             **cost_fields,
                         )
                         if not changed:
@@ -1209,6 +1252,7 @@ class Delegator:
                                 chat_id=chat_id,
                                 session=session,
                                 cost_incurred_at=cost_incurred_at,
+                                cost_events=cost_events,
                                 **cost_fields,
                             )
                     else:
@@ -1224,6 +1268,7 @@ class Delegator:
                                 require_no_cancel=True,
                                 session=session,
                                 cost_incurred_at=cost_incurred_at,
+                                cost_events=cost_events,
                                 **cost_fields,
                             )
                         if changed:
@@ -1246,6 +1291,7 @@ class Delegator:
                                 chat_id=chat_id,
                                 session=session,
                                 cost_incurred_at=cost_incurred_at,
+                                cost_events=cost_events,
                                 **cost_fields,
                             )
             except Exception:
@@ -1259,8 +1305,8 @@ class Delegator:
                             chat_id=chat_id,
                             task_id=task_id,
                         )
+                compensated = False
                 try:
-                    compensated = False
                     if not cancel_now and not forgotten:
                         compensated = await self._db.finish(
                             task_id,
@@ -1272,6 +1318,7 @@ class Delegator:
                             require_no_cancel=True,
                             pending_state=state,
                             cost_incurred_at=cost_incurred_at,
+                            cost_events=cost_events,
                             **cost_fields,
                         )
                     if not compensated:
@@ -1282,6 +1329,7 @@ class Delegator:
                             owner_id=self._instance_id,
                             chat_id=chat_id,
                             cost_incurred_at=cost_incurred_at,
+                            cost_events=cost_events,
                             **cost_fields,
                         )
                     if not compensated and self._audit is not None:
@@ -1299,6 +1347,28 @@ class Delegator:
                                 chat_id=chat_id,
                                 task_id=task_id,
                             )
+                if cost_pending and not compensated:
+                    events = cost_events or [
+                        {
+                            "event_key": "base",
+                            "tokens": cost_pending[0],
+                            "cache_read": cost_pending[1],
+                            "cache_creation": cost_pending[2],
+                            "incurred_at": cost_incurred_at,
+                        }
+                    ]
+                    persisted = await self._persist_pending_usage(
+                        chat_id, task_id, events, cost_incurred_at
+                    )
+                    if not persisted:
+                        await self._emit_audit(
+                            "delegate_cost_lost",
+                            chat_id=chat_id,
+                            task_id=task_id,
+                            tokens=cost_pending[0],
+                            cache_read=cost_pending[1],
+                            cache_creation=cost_pending[2],
+                        )
 
     async def _emit_audit(self, kind: str, **fields: Any) -> bool:
         audit_fields = {
@@ -1313,13 +1383,13 @@ class Delegator:
             if name in fields
         }
         reason = fields.get("reason")
-        if isinstance(reason, str) and ":" in reason:
+        if isinstance(reason, str):
             error_type = reason.split(":", 1)[0].strip()
             if error_type.isidentifier():
                 audit_fields["error_type"] = error_type
         if self._audit is not None:
             try:
-                await self._audit.write(kind, **fields)
+                await self._audit.write(kind, **audit_fields)
                 return True
             except Exception as exc:
                 # 只记录稳定身份/用量字段与异常类型，避免把底层异常参数
@@ -1366,6 +1436,120 @@ class Delegator:
         cache_read = int(getattr(source, "cache_read", 0) or 0)
         cache_creation = int(getattr(source, "cache_creation", 0) or 0)
         return tokens, cache_read, cache_creation
+
+    @staticmethod
+    def _billing_events(
+        source: Any,
+        values: tuple[int, int, int],
+        occurred_at: datetime | None,
+    ) -> list[dict[str, Any]]:
+        """把用量事实拆成逐事件账单；每条 usage 保留自己的发生时间。"""
+        normalized = tuple(max(0, int(value or 0)) for value in values)
+        raw = getattr(source, "occurrences", None)
+        if not raw:
+            usage = getattr(source, "usage", None)
+            raw = getattr(usage, "occurrences", None)
+        candidates: list[tuple[int, int, int, datetime | None]] = []
+        for item in raw or ():
+            tokens = max(0, int(getattr(item, "tokens", 0) or 0))
+            cache_read = max(0, int(getattr(item, "cache_read", 0) or 0))
+            cache_creation = max(0, int(getattr(item, "cache_creation", 0) or 0))
+            if tokens or cache_read or cache_creation:
+                candidates.append(
+                    (
+                        tokens,
+                        cache_read,
+                        cache_creation,
+                        getattr(item, "occurred_at", None),
+                    )
+                )
+        sums = (
+            sum(item[0] for item in candidates),
+            sum(item[1] for item in candidates),
+            sum(item[2] for item in candidates),
+        )
+        if candidates and sums == normalized:
+            selected = candidates
+        elif any(normalized):
+            selected = [(*normalized, occurred_at)]
+        else:
+            return []
+        fallback = occurred_at or datetime.now(UTC)
+        events: list[dict[str, Any]] = []
+        for index, (tokens, cache_read, cache_creation, at) in enumerate(selected):
+            events.append(
+                {
+                    "event_key": "base" if len(selected) == 1 else f"base:{index}",
+                    "tokens": tokens,
+                    "cache_read": cache_read,
+                    "cache_creation": cache_creation,
+                    "incurred_at": at or fallback,
+                }
+            )
+        return events
+
+    async def _persist_pending_usage(
+        self,
+        chat_id: str,
+        task_id: str,
+        events: list[dict[str, Any]],
+        fallback_at: datetime | None = None,
+    ) -> bool:
+        if not events:
+            return False
+        at = fallback_at or datetime.now(UTC)
+
+        async def persist() -> bool:
+            if len(events) == 1:
+                event = events[0]
+                return bool(
+                    await self._db.add_pending_cost(
+                        task_id,
+                        tokens=int(event.get("tokens") or 0),
+                        cache_read=int(event.get("cache_read") or 0),
+                        cache_creation=int(event.get("cache_creation") or 0),
+                        chat_id=chat_id,
+                        cost_key="base",
+                        incurred_at=event.get("incurred_at") or at,
+                        event_key=str(event.get("event_key") or "base"),
+                    )
+                )
+            add_many = getattr(self._db, "add_pending_events", None)
+            if add_many is not None:
+                normalized = [
+                    {
+                        **event,
+                        "incurred_at": event.get("incurred_at") or at,
+                    }
+                    for event in events
+                ]
+                return bool(
+                    await add_many(
+                        task_id, normalized, chat_id=chat_id, cost_key="base"
+                    )
+                )
+            ok = True
+            for event in events:
+                result = await self._db.add_pending_cost(
+                    task_id,
+                    tokens=int(event.get("tokens") or 0),
+                    cache_read=int(event.get("cache_read") or 0),
+                    cache_creation=int(event.get("cache_creation") or 0),
+                    chat_id=chat_id,
+                    cost_key="base",
+                    incurred_at=event.get("incurred_at") or at,
+                    event_key=str(event.get("event_key") or "base"),
+                )
+                ok = ok and bool(result)
+            return ok
+
+        task = asyncio.create_task(persist())
+        if not await _wait_task_uncancellable(task):
+            return False
+        try:
+            return bool(task.result())
+        except BaseException:
+            return False
 
     def _schedule_late_usage(
         self,
@@ -1417,33 +1601,121 @@ class Delegator:
         cache_creation = max(0, final_creation - base_creation)
         if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
             return
-        event_key = uuid.uuid4().hex
         event_at = getattr(exc, "occurred_at", None) or occurred_at
+        residual = (tokens, cache_read, cache_creation)
+        selected: list[tuple[int, int, int, datetime | None]] = []
+        raw = getattr(exc, "occurrences", None)
+        if not raw:
+            usage = getattr(exc, "usage", None)
+            raw = getattr(usage, "occurrences", None)
+        candidates: list[tuple[int, int, int, datetime | None]] = []
+        for item in raw or ():
+            occ_tokens = max(0, int(getattr(item, "tokens", 0) or 0))
+            occ_read = max(0, int(getattr(item, "cache_read", 0) or 0))
+            occ_creation = max(0, int(getattr(item, "cache_creation", 0) or 0))
+            if occ_tokens or occ_read or occ_creation:
+                candidates.append(
+                    (
+                        occ_tokens,
+                        occ_read,
+                        occ_creation,
+                        getattr(item, "occurred_at", None),
+                    )
+                )
+        final_values = (final_tokens, final_read, final_creation)
+        candidate_sums = (
+            sum(item[0] for item in candidates),
+            sum(item[1] for item in candidates),
+            sum(item[2] for item in candidates),
+        )
+        if candidates and candidate_sums == final_values:
+            if charged == (0, 0, 0):
+                selected = candidates
+            else:
+                running = [0, 0, 0]
+                prefix: int | None = None
+                for index, item in enumerate(candidates):
+                    running[0] += item[0]
+                    running[1] += item[1]
+                    running[2] += item[2]
+                    if tuple(running) == charged:
+                        prefix = index + 1
+                        break
+                if prefix is not None:
+                    selected = candidates[prefix:]
+        selected_sums = (
+            sum(item[0] for item in selected),
+            sum(item[1] for item in selected),
+            sum(item[2] for item in selected),
+        )
+        if selected_sums != residual:
+            selected = [(*residual, event_at)]
+        late_base = uuid.uuid4().hex
+        events: list[dict[str, Any]] = [
+            {
+                "event_key": late_base
+                if len(selected) == 1
+                else f"{late_base}:{index}",
+                "tokens": item[0],
+                "cache_read": item[1],
+                "cache_creation": item[2],
+                "incurred_at": item[3] or event_at,
+            }
+            for index, item in enumerate(selected)
+        ]
         try:
-            await self._cost.add(
-                "delegate",
-                amount=0.0,
-                tokens=tokens,
-                cache_read=cache_read,
-                cache_creation=cache_creation,
-                chat_id=chat_id,
-                task_id=task_id,
-                cost_key=ledger_cost_key("late", event_key),
-                occurred_at=event_at,
-            )
+            for event in events:
+                await self._cost.add(
+                    "delegate",
+                    amount=0.0,
+                    tokens=int(event["tokens"]),
+                    cache_read=int(event["cache_read"]),
+                    cache_creation=int(event["cache_creation"]),
+                    chat_id=chat_id,
+                    task_id=task_id,
+                    cost_key=ledger_cost_key("late", str(event["event_key"])),
+                    occurred_at=event["incurred_at"],
+                )
         except Exception as err:
             persisted = False
             try:
-                persisted = await self._db.add_pending_cost(
-                    task_id,
-                    tokens=tokens,
-                    cache_read=cache_read,
-                    cache_creation=cache_creation,
-                    chat_id=chat_id,
-                    cost_key="late",
-                    incurred_at=event_at,
-                    event_key=event_key,
-                )
+                if len(events) == 1:
+                    event = events[0]
+                    persisted = bool(
+                        await self._db.add_pending_cost(
+                            task_id,
+                            tokens=int(event["tokens"]),
+                            cache_read=int(event["cache_read"]),
+                            cache_creation=int(event["cache_creation"]),
+                            chat_id=chat_id,
+                            cost_key="late",
+                            incurred_at=event["incurred_at"],
+                            event_key=str(event["event_key"]),
+                        )
+                    )
+                else:
+                    add_many = getattr(self._db, "add_pending_events", None)
+                    if add_many is not None:
+                        persisted = bool(
+                            await add_many(
+                                task_id, events, chat_id=chat_id, cost_key="late"
+                            )
+                        )
+                    else:
+                        ok = True
+                        for event in events:
+                            result = await self._db.add_pending_cost(
+                                task_id,
+                                tokens=int(event["tokens"]),
+                                cache_read=int(event["cache_read"]),
+                                cache_creation=int(event["cache_creation"]),
+                                chat_id=chat_id,
+                                cost_key="late",
+                                incurred_at=event["incurred_at"],
+                                event_key=str(event["event_key"]),
+                            )
+                            ok = ok and bool(result)
+                        persisted = ok
             except Exception as pending_err:
                 await self._emit_audit(
                     "delegate_cost_pending_failed",
@@ -1489,19 +1761,27 @@ class Delegator:
             tokens, cache_read, cache_creation = values
         if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
             return True
-        operation = asyncio.create_task(
-            self._cost.add(
-                "delegate",
-                amount=0.0,
-                tokens=tokens,
-                cache_read=cache_read,
-                cache_creation=cache_creation,
-                chat_id=chat_id,
-                task_id=task_id,
-                cost_key="base",
-                occurred_at=occurred_at,
-            )
+        events = self._billing_events(
+            source, (tokens, cache_read, cache_creation), occurred_at
         )
+
+        async def charge_all() -> None:
+            if self._cost is None:
+                return
+            for event in events:
+                await self._cost.add(
+                    "delegate",
+                    amount=0.0,
+                    tokens=int(event["tokens"]),
+                    cache_read=int(event["cache_read"]),
+                    cache_creation=int(event["cache_creation"]),
+                    chat_id=chat_id,
+                    task_id=task_id,
+                    cost_key=ledger_cost_key("base", str(event["event_key"])),
+                    occurred_at=event["incurred_at"],
+                )
+
+        operation = asyncio.create_task(charge_all())
         try:
             await asyncio.shield(operation)
             return True
@@ -1554,6 +1834,8 @@ class Delegator:
         # 的字段；跨过记账阶段或取消阶段时仍可用同一份事实落台账。
         usage: tuple[int, int, int] = (0, 0, 0)
         occurred_at: datetime | None = None
+        usage_source: Any = None
+        usage_events: list[dict[str, Any]] | None = None
         charge_attempted = False
         charged = False
         try:
@@ -1571,6 +1853,8 @@ class Delegator:
                 except Exception as exc:
                     occurred_at = getattr(exc, "occurred_at", None) or datetime.now(UTC)
                     usage = self._usage_values(exc)
+                    usage_source = exc
+                    usage_events = self._billing_events(exc, usage, occurred_at)
                     charge_attempted = True
                     with suppress(Exception):
                         charged = await self._charge_tokens(
@@ -1580,6 +1864,7 @@ class Delegator:
                             values=usage,
                             occurred_at=occurred_at,
                         )
+                    cost_pending = usage if not charged and any(usage) else None
                     await self._finalize(
                         chat_id,
                         task_id,
@@ -1589,12 +1874,15 @@ class Delegator:
                         finalizing=finalizing,
                         force_cancel=stop_decided.is_set(),
                         stop_decided=stop_decided,
-                        cost_pending=(usage if not charged and any(usage) else None),
+                        cost_pending=cost_pending,
+                        cost_events=usage_events if cost_pending else None,
                         cost_incurred_at=occurred_at,
                     )
                     return
                 occurred_at = getattr(result, "occurred_at", None) or datetime.now(UTC)
                 usage = self._usage_values(result)
+                usage_source = result
+                usage_events = self._billing_events(result, usage, occurred_at)
                 charge_attempted = True
                 with suppress(Exception):
                     charged = await self._charge_tokens(
@@ -1616,6 +1904,7 @@ class Delegator:
                         force_cancel=True,
                         stop_decided=stop_decided,
                         cost_pending=cost_pending,
+                        cost_events=usage_events if cost_pending else None,
                         cost_incurred_at=occurred_at,
                     )
                     return
@@ -1629,11 +1918,13 @@ class Delegator:
                     finalizing=finalizing,
                     stop_decided=stop_decided,
                     cost_pending=cost_pending,
+                    cost_events=usage_events if cost_pending else None,
                     cost_incurred_at=occurred_at,
                 )
         except asyncio.CancelledError as exc:
             if not any(usage):
                 usage = self._usage_values(exc)
+                usage_source = exc
             at = occurred_at or getattr(exc, "occurred_at", None) or datetime.now(UTC)
             occurred_at = at
             if not charge_attempted:
@@ -1642,25 +1933,73 @@ class Delegator:
                     charged = await self._charge_tokens(
                         chat_id,
                         task_id,
-                        exc,
+                        usage_source or exc,
                         values=usage,
                         occurred_at=at,
                     )
                 except asyncio.CancelledError:
                     charged = False
+            usage_events = self._billing_events(usage_source or exc, usage, at)
             self._schedule_late_usage(chat_id, task_id, exc, usage, occurred_at=at)
             cost_pending = usage if not charged and any(usage) else None
-            await _wait_task_uncancellable(
-                asyncio.create_task(
-                    self._db.finish(
-                        task_id,
-                        state="cancelled",
-                        result=None,
-                        owner_id=self._instance_id,
-                        chat_id=chat_id,
-                        cost_incurred_at=at,
-                        **_cost_columns(cost_pending),
-                    )
+            cost_events = usage_events if cost_pending else None
+            finish_kwargs: dict[str, Any] = {
+                "cost_incurred_at": at,
+                **_cost_columns(cost_pending),
+            }
+            if cost_events:
+                finish_kwargs["cost_events"] = cost_events
+            finish_task = asyncio.create_task(
+                self._db.finish(
+                    task_id,
+                    state="cancelled",
+                    result=None,
+                    owner_id=self._instance_id,
+                    chat_id=chat_id,
+                    **finish_kwargs,
                 )
             )
+            finish_ok = await _wait_task_uncancellable(finish_task)
+            changed = False
+            error: BaseException | None = None
+            if finish_ok and not finish_task.cancelled():
+                try:
+                    changed = bool(finish_task.result())
+                except BaseException as result_error:
+                    error = result_error
+            elif finish_task.done() and not finish_task.cancelled():
+                try:
+                    error = finish_task.exception()
+                except BaseException as inspect_error:
+                    error = inspect_error
+            if cost_pending and not changed:
+                if error is not None:
+                    reason = f"{type(error).__name__}: {error}"[:300]
+                elif finish_ok:
+                    reason = "FinishNotApplied"
+                else:
+                    reason = "FinishCancelled"
+                await self._emit_audit(
+                    "delegate_finalize_failed",
+                    chat_id=chat_id,
+                    task_id=task_id,
+                    reason=reason,
+                )
+                logger.warning(
+                    "delegate terminal finish failed: task_id=%s error_type=%s",
+                    task_id,
+                    reason.split(":", 1)[0].strip(),
+                )
+                persisted = await self._persist_pending_usage(
+                    chat_id, task_id, cost_events or [], at
+                )
+                if not persisted:
+                    await self._emit_audit(
+                        "delegate_cost_lost",
+                        chat_id=chat_id,
+                        task_id=task_id,
+                        tokens=usage[0],
+                        cache_read=usage[1],
+                        cache_creation=usage[2],
+                    )
             raise

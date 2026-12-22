@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +15,16 @@ USAGE_KEYS = (
 )
 
 
+@dataclass(slots=True, frozen=True)
+class UsageOccurrence:
+    """单条消息携带的用量及发生时间，保留跨日归属。"""
+
+    occurred_at: datetime | None
+    tokens: int
+    cache_read: int = 0
+    cache_creation: int = 0
+
+
 @dataclass(slots=True)
 class Usage:
     input: int = 0
@@ -22,6 +32,7 @@ class Usage:
     cache_creation: int = 0
     cache_read: int = 0
     occurred_at: datetime | None = None
+    occurrences: list[UsageOccurrence] = field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -32,6 +43,17 @@ class Usage:
         self.output += other.output
         self.cache_creation += other.cache_creation
         self.cache_read += other.cache_read
+        if other.occurrences:
+            self.occurrences.extend(other.occurrences)
+        elif other.total or other.cache_read or other.cache_creation:
+            self.occurrences.append(
+                UsageOccurrence(
+                    occurred_at=other.occurred_at,
+                    tokens=other.total,
+                    cache_read=other.cache_read,
+                    cache_creation=other.cache_creation,
+                )
+            )
 
 
 class RunText(str):
@@ -41,6 +63,7 @@ class RunText(str):
     cache_read: int
     cache_creation: int
     occurred_at: datetime | None
+    occurrences: tuple[UsageOccurrence, ...]
 
     def __new__(
         cls,
@@ -50,12 +73,14 @@ class RunText(str):
         cache_read: int = 0,
         cache_creation: int = 0,
         occurred_at: datetime | None = None,
+        occurrences: tuple[UsageOccurrence, ...] | list[UsageOccurrence] = (),
     ) -> RunText:
         obj = super().__new__(cls, text)
         obj.tokens = tokens
         obj.cache_read = cache_read
         obj.cache_creation = cache_creation
         obj.occurred_at = occurred_at
+        obj.occurrences = tuple(occurrences)
         return obj
 
 
@@ -87,10 +112,18 @@ async def collect_text(
     totals = usage if usage is not None else Usage()
     async for message in messages:
         split = usage_split(message)
-        if clock is not None and (
-            split.total or split.cache_read or split.cache_creation
-        ):
-            totals.occurred_at = clock()
+        if split.total or split.cache_read or split.cache_creation:
+            if clock is not None:
+                split.occurred_at = clock()
+                totals.occurred_at = split.occurred_at
+            split.occurrences.append(
+                UsageOccurrence(
+                    occurred_at=split.occurred_at,
+                    tokens=split.total,
+                    cache_read=split.cache_read,
+                    cache_creation=split.cache_creation,
+                )
+            )
         totals.add(split)
         for block in getattr(message, "content", None) or []:
             text = getattr(block, "text", None)
@@ -102,4 +135,5 @@ async def collect_text(
         cache_read=totals.cache_read,
         cache_creation=totals.cache_creation,
         occurred_at=totals.occurred_at,
+        occurrences=totals.occurrences,
     )

@@ -112,33 +112,69 @@ class SqlCost:
         occurred_at: datetime | None = None,
         session: AsyncSession | None = None,
     ) -> None:
+        token_count = max(0, tokens)
+        input_count = max(0, input_tokens)
+        cache_read_count = max(0, cache_read)
+        cache_creation_count = max(0, cache_creation)
         values = {
             "id": _cost_id(task_id, cost_key),
             "pool": pool,
             "amount": amount,
-            "tokens": max(0, tokens),
-            "input_tokens": max(0, input_tokens),
-            "cache_read_tokens": max(0, cache_read),
-            "cache_creation_tokens": max(0, cache_creation),
+            "tokens": token_count,
+            "input_tokens": input_count,
+            "cache_read_tokens": cache_read_count,
+            "cache_creation_tokens": cache_creation_count,
             "chat_id": chat_id,
             "task_id": task_id,
         }
         if occurred_at is not None:
             values["created_at"] = _utc(occurred_at)
         stmt = cost_t.insert().values(**values)
-        if task_id and cost_key:
+        deterministic = bool(task_id and cost_key)
+        if deterministic:
             insert_cls = sqlite_insert if self._db.dialect == "sqlite" else pg_insert
-            update_values = {key: value for key, value in values.items() if key != "id"}
+            # 已入账的事件身份不可变：冲突时保留首条记录，并校验重放负载。
             stmt = (
                 insert_cls(cost_t)
                 .values(**values)
-                .on_conflict_do_update(index_elements=[cost_t.c.id], set_=update_values)
+                .on_conflict_do_nothing(index_elements=[cost_t.c.id])
             )
+
+        async def apply(s: AsyncSession) -> None:
+            await s.execute(stmt)
+            if not deterministic:
+                return
+            row = (
+                (await s.execute(select(cost_t).where(cost_t.c.id == values["id"])))
+                .mappings()
+                .one()
+            )
+            expected_amount = float(amount)
+            expected_date = _utc(occurred_at) if occurred_at is not None else None
+            mismatch = (
+                row["pool"] != pool
+                or float(row["amount"]) != expected_amount
+                or int(row["tokens"]) != token_count
+                or int(row["input_tokens"]) != input_count
+                or int(row["cache_read_tokens"]) != cache_read_count
+                or int(row["cache_creation_tokens"]) != cache_creation_count
+                or row["chat_id"] != chat_id
+                or row["task_id"] != task_id
+            )
+            if not mismatch and expected_date is not None:
+                stored = row["created_at"]
+                if not isinstance(stored, datetime) or _utc(stored) != expected_date:
+                    mismatch = True
+            if mismatch:
+                raise RuntimeError(
+                    f"cost event identity conflict: {task_id}/{cost_key}"
+                )
+
         if session is not None:
-            await session.execute(stmt)
+            await apply(session)
             return
         async with self._db.session() as s:
-            await s.execute(stmt)
+            await apply(s)
 
     async def used(self, pool: str, *, days: float = 1.0) -> float:
         since, until = _window_bounds(days)

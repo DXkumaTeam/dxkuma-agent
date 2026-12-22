@@ -371,6 +371,10 @@ def _validate_pending_cost_event_shape() -> None:
             "pending_cost_event 主键不兼容："
             f"期望 (task_id, charge_key, event_key)，实际 {pk_columns!r}"
         )
+    indexes = inspector.get_indexes("pending_cost_event") or []
+    constraints = inspector.get_unique_constraints("pending_cost_event") or []
+    if indexes or constraints:
+        raise RuntimeError("pending_cost_event 索引/唯一约束形状不兼容")
 
 
 def _row_time(value: object, fallback: datetime) -> datetime:
@@ -528,7 +532,7 @@ def _backfill() -> None:
 
 
 def _backfill_events(bind: Any, now: datetime) -> None:
-    """为旧台账聚合行补齐增量事件身份，孤立未结算任务也保留。"""
+    """补齐并校正台账明细：事件总和/会话必须完整解释聚合行。"""
     last_task: str | None = None
     last_key: str | None = None
     while True:
@@ -536,54 +540,107 @@ def _backfill_events(bind: Any, now: datetime) -> None:
         params: dict[str, Any] = {"limit": _BATCH_SIZE}
         if last_task is not None and last_key is not None:
             order_filter = (
-                "AND (p.task_id > :last_task OR "
-                "(p.task_id = :last_task AND p.charge_key > :last_key)) "
+                "AND (task_id > :last_task OR "
+                "(task_id = :last_task AND charge_key > :last_key)) "
             )
             params["last_task"] = last_task
             params["last_key"] = last_key
-        rows = bind.execute(
-            sa.text(
-                "SELECT p.task_id, p.charge_key, p.chat_id, p.tokens, "
-                "p.cache_read, p.cache_creation, p.incurred_at, p.created_at "
-                "FROM pending_cost p "
-                "WHERE NOT EXISTS ("
-                "SELECT 1 FROM pending_cost_event e "
-                "WHERE e.task_id = p.task_id AND e.charge_key = p.charge_key"
-                ") "
-                f"{order_filter}"
-                "ORDER BY p.task_id, p.charge_key LIMIT :limit"
-            ),
-            params,
-        ).all()
+        rows = (
+            bind.execute(
+                sa.text(
+                    "SELECT task_id, charge_key, chat_id, tokens, cache_read, "
+                    "cache_creation, incurred_at, created_at "
+                    "FROM pending_cost "
+                    f"WHERE 1 = 1 {order_filter}"
+                    "ORDER BY task_id, charge_key LIMIT :limit"
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
         if not rows:
             return
-        events: list[dict[str, Any]] = []
+        task_ids = list({str(row["task_id"]) for row in rows})
+        existing: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for start_index in range(0, len(task_ids), 500):
+            chunk = task_ids[start_index : start_index + 500]
+            placeholders = ", ".join(f":task_{index}" for index in range(len(chunk)))
+            chunk_params = {f"task_{index}": value for index, value in enumerate(chunk)}
+            found = (
+                bind.execute(
+                    sa.text(
+                        "SELECT task_id, charge_key, event_key, chat_id, tokens, "
+                        "cache_read, cache_creation FROM pending_cost_event "
+                        f"WHERE task_id IN ({placeholders})"
+                    ),
+                    chunk_params,
+                )
+                .mappings()
+                .all()
+            )
+            for item in found:
+                existing.setdefault(
+                    (str(item["task_id"]), str(item["charge_key"])), []
+                ).append(dict(item))
+        inserts: list[dict[str, Any]] = []
+        updates: list[tuple[str, str, str]] = []
+        deletes: list[tuple[str, str]] = []
         for row in rows:
-            task_id = str(row[0])
-            charge_key = str(row[1])
-            tokens = max(0, int(row[3] or 0))
-            cache_read = max(0, int(row[4] or 0))
-            cache_creation = max(0, int(row[5] or 0))
-            created_at = _row_time(row[7], now)
-            events.append(
+            task_id = str(row["task_id"])
+            charge_key = str(row["charge_key"])
+            chat_id = str(row["chat_id"])
+            expected = (
+                max(0, int(row["tokens"] or 0)),
+                max(0, int(row["cache_read"] or 0)),
+                max(0, int(row["cache_creation"] or 0)),
+            )
+            created_at = _row_time(row["created_at"], now)
+            event_rows = existing.get((task_id, charge_key), [])
+            if event_rows:
+                totals = (
+                    sum(max(0, int(ev["tokens"] or 0)) for ev in event_rows),
+                    sum(max(0, int(ev["cache_read"] or 0)) for ev in event_rows),
+                    sum(max(0, int(ev["cache_creation"] or 0)) for ev in event_rows),
+                )
+                if totals == expected:
+                    if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                        updates.append((task_id, charge_key, chat_id))
+                    continue
+                deletes.append((task_id, charge_key))
+            inserts.append(
                 {
                     "task_id": task_id,
                     "charge_key": charge_key,
                     "event_key": _event_key(
-                        charge_key, tokens, cache_read, cache_creation
+                        charge_key, expected[0], expected[1], expected[2]
                     ),
-                    "chat_id": str(row[2]),
-                    "tokens": tokens,
-                    "cache_read": cache_read,
-                    "cache_creation": cache_creation,
-                    "incurred_at": _row_time(row[6], created_at),
+                    "chat_id": chat_id,
+                    "tokens": expected[0],
+                    "cache_read": expected[1],
+                    "cache_creation": expected[2],
+                    "incurred_at": _row_time(row["incurred_at"], created_at),
                     "created_at": created_at,
                     "updated_at": now,
                 }
             )
-            last_task = task_id
-            last_key = charge_key
-        bind.execute(_PENDING_COST_EVENT.insert(), events)
+        for task_id, charge_key in deletes:
+            bind.execute(
+                _PENDING_COST_EVENT.delete()
+                .where(_PENDING_COST_EVENT.c.task_id == task_id)
+                .where(_PENDING_COST_EVENT.c.charge_key == charge_key)
+            )
+        for task_id, charge_key, chat_id in updates:
+            bind.execute(
+                _PENDING_COST_EVENT.update()
+                .where(_PENDING_COST_EVENT.c.task_id == task_id)
+                .where(_PENDING_COST_EVENT.c.charge_key == charge_key)
+                .values(chat_id=chat_id)
+            )
+        if inserts:
+            bind.execute(_PENDING_COST_EVENT.insert(), inserts)
+        last_task = str(rows[-1]["task_id"])
+        last_key = str(rows[-1]["charge_key"])
 
 
 def upgrade() -> None:

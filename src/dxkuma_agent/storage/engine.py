@@ -413,6 +413,10 @@ def _validate_sqlite_pending_cost_event_shape(conn: Connection) -> None:
             "SQLite 表 pending_cost_event 主键不兼容："
             f"期望 (task_id, charge_key, event_key)，实际 {pk_columns!r}"
         )
+    indexes = inspector.get_indexes("pending_cost_event") or []
+    constraints = inspector.get_unique_constraints("pending_cost_event") or []
+    if indexes or constraints:
+        raise RuntimeError("SQLite 表 pending_cost_event 索引/唯一约束形状不兼容")
 
 
 def _pending_row_time(value: Any, fallback: datetime) -> datetime:
@@ -461,6 +465,7 @@ def backfill_pending_cost(conn: Connection) -> None:
                         pending.c.tokens,
                         pending.c.cache_read,
                         pending.c.cache_creation,
+                        pending.c.incurred_at,
                     ).where(pending.c.task_id.in_(chunk))
                 )
                 .mappings()
@@ -508,6 +513,22 @@ def backfill_pending_cost(conn: Connection) -> None:
                         "pending_cost 台账与 delegate_task 不一致："
                         f"{task_id} 期望 {expected_base}，实际 {actual}"
                     )
+                if base["incurred_at"] is None:
+                    raise RuntimeError(
+                        "pending_cost 台账与 delegate_task 不一致："
+                        f"{task_id} incurred_at 缺失"
+                    )
+                base_time = _pending_row_time(base["incurred_at"], now)
+                delegate_time = _pending_row_time(row["updated_at"], now)
+                if base_time.tzinfo is None:
+                    base_time = base_time.replace(tzinfo=UTC)
+                if delegate_time.tzinfo is None:
+                    delegate_time = delegate_time.replace(tzinfo=UTC)
+                if base_time.astimezone(UTC) != delegate_time.astimezone(UTC):
+                    raise RuntimeError(
+                        "pending_cost 台账与 delegate_task 不一致："
+                        f"{task_id} incurred_at 不一致"
+                    )
                 continue
             inserts.append(
                 {
@@ -530,58 +551,91 @@ def backfill_pending_cost(conn: Connection) -> None:
 
 def _backfill_sqlite_pending_events(conn: Connection) -> None:
     event = metadata.tables["pending_cost_event"]
+    pending = metadata.tables["pending_cost"]
     now = datetime.now(UTC)
     last_task: str | None = None
     last_key: str | None = None
     while True:
-        order_filter = ""
-        params: dict[str, Any] = {"limit": 1000}
+        query = select(
+            pending.c.task_id,
+            pending.c.charge_key,
+            pending.c.chat_id,
+            pending.c.tokens,
+            pending.c.cache_read,
+            pending.c.cache_creation,
+            pending.c.incurred_at,
+            pending.c.created_at,
+        )
         if last_task is not None and last_key is not None:
-            order_filter = (
-                "AND (p.task_id > :last_task OR "
-                "(p.task_id = :last_task AND p.charge_key > :last_key)) "
+            query = query.where(
+                (pending.c.task_id > last_task)
+                | ((pending.c.task_id == last_task) & (pending.c.charge_key > last_key))
             )
-            params["last_task"] = last_task
-            params["last_key"] = last_key
         rows = (
             conn.execute(
-                text(
-                    "SELECT p.task_id, p.charge_key, p.chat_id, p.tokens, "
-                    "p.cache_read, p.cache_creation, p.incurred_at, p.created_at "
-                    "FROM pending_cost p "
-                    "WHERE NOT EXISTS ("
-                    "SELECT 1 FROM pending_cost_event e "
-                    "WHERE e.task_id = p.task_id AND e.charge_key = p.charge_key"
-                    ") "
-                    + order_filter
-                    + "ORDER BY p.task_id, p.charge_key LIMIT :limit"
-                ),
-                params,
+                query.order_by(pending.c.task_id, pending.c.charge_key).limit(1000)
             )
             .mappings()
             .all()
         )
         if not rows:
             return
-        events: list[dict[str, Any]] = []
+        task_ids = list({str(row["task_id"]) for row in rows})
+        existing: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for start in range(0, len(task_ids), 500):
+            chunk = task_ids[start : start + 500]
+            found = (
+                conn.execute(select(event).where(event.c.task_id.in_(chunk)))
+                .mappings()
+                .all()
+            )
+            for item in found:
+                existing.setdefault(
+                    (str(item["task_id"]), str(item["charge_key"])), []
+                ).append(dict(item))
+        inserts: list[dict[str, Any]] = []
         for row in rows:
             task_id = str(row["task_id"])
             charge_key = str(row["charge_key"])
-            tokens = max(0, int(row["tokens"] or 0))
-            cache_read = max(0, int(row["cache_read"] or 0))
-            cache_creation = max(0, int(row["cache_creation"] or 0))
+            chat_id = str(row["chat_id"])
+            expected = (
+                max(0, int(row["tokens"] or 0)),
+                max(0, int(row["cache_read"] or 0)),
+                max(0, int(row["cache_creation"] or 0)),
+            )
             created_at = _pending_row_time(row["created_at"], now)
-            events.append(
+            event_rows = existing.get((task_id, charge_key), [])
+            if event_rows:
+                totals = (
+                    sum(max(0, int(ev["tokens"] or 0)) for ev in event_rows),
+                    sum(max(0, int(ev["cache_read"] or 0)) for ev in event_rows),
+                    sum(max(0, int(ev["cache_creation"] or 0)) for ev in event_rows),
+                )
+                if totals == expected:
+                    if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                        conn.execute(
+                            event.update()
+                            .where(event.c.task_id == task_id)
+                            .where(event.c.charge_key == charge_key)
+                            .values(chat_id=chat_id)
+                        )
+                    continue
+                conn.execute(
+                    event.delete()
+                    .where(event.c.task_id == task_id)
+                    .where(event.c.charge_key == charge_key)
+                )
+            inserts.append(
                 {
                     "task_id": task_id,
                     "charge_key": charge_key,
                     "event_key": _pending_event_key(
-                        charge_key, tokens, cache_read, cache_creation
+                        charge_key, expected[0], expected[1], expected[2]
                     ),
-                    "chat_id": str(row["chat_id"]),
-                    "tokens": tokens,
-                    "cache_read": cache_read,
-                    "cache_creation": cache_creation,
+                    "chat_id": chat_id,
+                    "tokens": expected[0],
+                    "cache_read": expected[1],
+                    "cache_creation": expected[2],
                     "incurred_at": _pending_row_time(row["incurred_at"], created_at),
                     "created_at": created_at,
                     "updated_at": now,
@@ -589,7 +643,10 @@ def _backfill_sqlite_pending_events(conn: Connection) -> None:
             )
             last_task = task_id
             last_key = charge_key
-        conn.execute(event.insert(), events)
+        if inserts:
+            conn.execute(event.insert(), inserts)
+        last_task = str(rows[-1]["task_id"])
+        last_key = str(rows[-1]["charge_key"])
 
 
 def _create_and_upgrade_sqlite(conn: Connection) -> None:

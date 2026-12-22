@@ -269,6 +269,7 @@ class SqlDelegate:
         cost_tokens: int | None = None,
         cost_cache_read: int | None = None,
         cost_cache_creation: int | None = None,
+        cost_events: list[dict[str, Any]] | None = None,
         cost_key: str = "base",
         cost_incurred_at: datetime | None = None,
         now: datetime | None = None,
@@ -300,8 +301,24 @@ class SqlDelegate:
             "cancel_requested": False,
             "updated_at": at,
         }
-        if cost_tokens is not None:
-            changes["cost_tokens"] = max(0, cost_tokens)
+        has_cost = cost_tokens is not None or bool(cost_events)
+        if cost_events:
+            total_tokens = sum(max(0, int(ev.get("tokens") or 0)) for ev in cost_events)
+            total_read = sum(
+                max(0, int(ev.get("cache_read") or 0)) for ev in cost_events
+            )
+            total_creation = sum(
+                max(0, int(ev.get("cache_creation") or 0)) for ev in cost_events
+            )
+            cost_tokens = (
+                max(0, cost_tokens) if cost_tokens is not None else total_tokens
+            )
+            cost_cache_read = total_read if cost_cache_read is None else cost_cache_read
+            cost_cache_creation = (
+                total_creation if cost_cache_creation is None else cost_cache_creation
+            )
+        if has_cost:
+            changes["cost_tokens"] = max(0, cost_tokens or 0)
             changes["cost_cache_read"] = max(0, cost_cache_read or 0)
             changes["cost_cache_creation"] = max(0, cost_cache_creation or 0)
         values = stmt.values(**changes)
@@ -310,7 +327,7 @@ class SqlDelegate:
             await self._db.guard_write(s, guard)
             result_row = cast("CursorResult[Any]", await s.execute(values))
             changed = bool(result_row.rowcount)
-            if cost_tokens is not None:
+            if has_cost:
                 pending_chat = (
                     (
                         await s.execute(select(t.c.chat_id).where(t.c.id == task_id))
@@ -325,11 +342,12 @@ class SqlDelegate:
                         task_id=task_id,
                         charge_key=cost_key,
                         chat_id=str(resolved_chat),
-                        tokens=max(0, cost_tokens),
+                        tokens=max(0, cost_tokens or 0),
                         cache_read=max(0, cost_cache_read or 0),
                         cache_creation=max(0, cost_cache_creation or 0),
                         incurred_at=cost_incurred_at or at,
                         now=at,
+                        events=cost_events,
                     )
             return changed
 
@@ -579,6 +597,7 @@ class SqlDelegate:
         cache_creation: int,
         incurred_at: datetime | None = None,
         now: datetime | None = None,
+        events: list[dict[str, Any]] | None = None,
     ) -> None:
         at = now or datetime.now(UTC)
         incurred = incurred_at or at
@@ -589,37 +608,61 @@ class SqlDelegate:
             chat_id=chat_id,
             now=at,
         )
-        await self._ensure_legacy_events(session, row, now=at)
-        event_key = "base"
-        values = {
-            "task_id": task_id,
-            "charge_key": charge_key,
-            "event_key": event_key,
-            "chat_id": chat_id,
-            "tokens": max(0, tokens),
-            "cache_read": max(0, cache_read),
-            "cache_creation": max(0, cache_creation),
-            "incurred_at": incurred,
-            "created_at": at,
-            "updated_at": at,
-        }
-        stmt = self._insert_cls(self._db.dialect)(pce_t).values(**values)
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[
-                pce_t.c.task_id,
-                pce_t.c.charge_key,
-                pce_t.c.event_key,
-            ],
-            set_={
-                "chat_id": values["chat_id"],
-                "tokens": values["tokens"],
-                "cache_read": values["cache_read"],
-                "cache_creation": values["cache_creation"],
+        if events:
+            await session.execute(
+                pce_t.delete()
+                .where(pce_t.c.task_id == task_id)
+                .where(pce_t.c.charge_key == charge_key)
+            )
+            rows = []
+            for index, event in enumerate(events):
+                rows.append(
+                    {
+                        "task_id": task_id,
+                        "charge_key": charge_key,
+                        "event_key": str(event.get("event_key") or f"base:{index}"),
+                        "chat_id": chat_id,
+                        "tokens": max(0, int(event.get("tokens") or 0)),
+                        "cache_read": max(0, int(event.get("cache_read") or 0)),
+                        "cache_creation": max(0, int(event.get("cache_creation") or 0)),
+                        "incurred_at": event.get("incurred_at") or incurred,
+                        "created_at": at,
+                        "updated_at": at,
+                    }
+                )
+            await session.execute(pce_t.insert(), rows)
+        else:
+            await self._ensure_legacy_events(session, row, now=at)
+            event_key = "base"
+            values = {
+                "task_id": task_id,
+                "charge_key": charge_key,
+                "event_key": event_key,
+                "chat_id": chat_id,
+                "tokens": max(0, tokens),
+                "cache_read": max(0, cache_read),
+                "cache_creation": max(0, cache_creation),
                 "incurred_at": incurred,
+                "created_at": at,
                 "updated_at": at,
-            },
-        )
-        await session.execute(stmt)
+            }
+            stmt = self._insert_cls(self._db.dialect)(pce_t).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    pce_t.c.task_id,
+                    pce_t.c.charge_key,
+                    pce_t.c.event_key,
+                ],
+                set_={
+                    "chat_id": values["chat_id"],
+                    "tokens": values["tokens"],
+                    "cache_read": values["cache_read"],
+                    "cache_creation": values["cache_creation"],
+                    "incurred_at": incurred,
+                    "updated_at": at,
+                },
+            )
+            await session.execute(stmt)
         await self._recompute_pending_row(
             session,
             task_id=task_id,
@@ -841,6 +884,128 @@ class SqlDelegate:
                     updated_at=now,
                 )
             )
+            await self._recompute_pending_row(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                chat_id=str(pending_row["chat_id"]),
+                now=now,
+            )
+            await self._sync_pending_mirror(s, task_id, now=now)
+            return True
+
+    async def add_pending_events(
+        self,
+        task_id: str,
+        events: list[dict[str, Any]],
+        *,
+        chat_id: str | None = None,
+        cost_key: str = "base",
+    ) -> bool:
+        """批量追加台账增量事件（结算前保持幂等且负载不可冲突）。"""
+        if not events:
+            return False
+        normalized: list[dict[str, Any]] = []
+        for index, event in enumerate(events):
+            tokens = max(0, int(event.get("tokens") or 0))
+            cache_read = max(0, int(event.get("cache_read") or 0))
+            cache_creation = max(0, int(event.get("cache_creation") or 0))
+            if tokens <= 0 and cache_read <= 0 and cache_creation <= 0:
+                continue
+            normalized.append(
+                {
+                    "event_key": str(event.get("event_key") or f"base:{index}"),
+                    "tokens": tokens,
+                    "cache_read": cache_read,
+                    "cache_creation": cache_creation,
+                    "incurred_at": event.get("incurred_at"),
+                }
+            )
+        if not normalized:
+            return False
+        now = datetime.now(UTC)
+        async with self._db.transaction() as s:
+            if self._db.dialect == "sqlite":
+                await self._db.acquire_write_lock(s)
+            row = (
+                (
+                    await s.execute(
+                        select(t.c.chat_id).where(t.c.id == task_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            delegate_chat = str(row["chat_id"]) if row is not None else None
+            existing = await self.lock_pending_entry(task_id, cost_key, session=s)
+            if existing is not None:
+                pending_row: dict[str, Any] | None = existing
+                resolved_chat = (
+                    delegate_chat
+                    if delegate_chat is not None
+                    else chat_id
+                    if chat_id is not None
+                    else str(existing["chat_id"])
+                )
+            else:
+                pending_row = None
+                resolved_chat = delegate_chat if delegate_chat is not None else chat_id
+            if resolved_chat is None:
+                return False
+            if pending_row is None:
+                pending_row = await self._ensure_pending_row(
+                    s,
+                    task_id=task_id,
+                    charge_key=cost_key,
+                    chat_id=str(resolved_chat),
+                    now=now,
+                )
+            else:
+                await self._ensure_legacy_events(s, pending_row, now=now)
+            for event in normalized:
+                stored = (
+                    (
+                        await s.execute(
+                            select(pce_t)
+                            .where(pce_t.c.task_id == task_id)
+                            .where(pce_t.c.charge_key == cost_key)
+                            .where(pce_t.c.event_key == event["event_key"])
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if stored is not None:
+                    existing_values = (
+                        int(stored["tokens"] or 0),
+                        int(stored["cache_read"] or 0),
+                        int(stored["cache_creation"] or 0),
+                    )
+                    requested = (
+                        event["tokens"],
+                        event["cache_read"],
+                        event["cache_creation"],
+                    )
+                    if existing_values != requested:
+                        raise RuntimeError(
+                            "pending_cost 增量事件身份冲突："
+                            f"{task_id}/{cost_key}/{event['event_key']}"
+                        )
+                    continue
+                await s.execute(
+                    self._insert_cls(self._db.dialect)(pce_t).values(
+                        task_id=task_id,
+                        charge_key=cost_key,
+                        event_key=event["event_key"],
+                        chat_id=str(resolved_chat),
+                        tokens=event["tokens"],
+                        cache_read=event["cache_read"],
+                        cache_creation=event["cache_creation"],
+                        incurred_at=event["incurred_at"] or now,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
             await self._recompute_pending_row(
                 s,
                 task_id=task_id,
