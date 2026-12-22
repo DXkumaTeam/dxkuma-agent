@@ -952,7 +952,7 @@ async def _on_notice(bot: Bot, event: Event) -> None:
         if ev.kind == "reaction" and ev.target_id:
             own = await _service.sent_log.by_message(ev.target_id)
             ev.target_is_self = own is not None and own.chat_id == str(ev.chat)
-        if ev.target_is_self:
+        if ev.target_is_self and ev.wakes:
             if _note_source(str(ev.chat), ev.is_bot):
                 return
             await interaction(ev, text)

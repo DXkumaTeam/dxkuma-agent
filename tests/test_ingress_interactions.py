@@ -33,6 +33,7 @@ def test_poke_self_reports_target_is_self() -> None:
     assert ev is not None
     assert ev.kind == "poke"
     assert ev.target_is_self
+    assert not ev.wakes
     assert str(ev.chat) == "onebot12:group:g1"
     assert REGISTRY.render(ev.kind, ev.payload) == "[戳一戳]"
 

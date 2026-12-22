@@ -138,8 +138,14 @@ async def test_bot_loop_breaker_covers_interactions(monkeypatch) -> None:
     got = []
     ticks = []
 
+    class Log:
+        async def by_message(self, message_id: str):
+            if message_id != "own1":
+                return None
+            return type("Rec", (), {"chat_id": "onebot12:group:g1"})()
+
     class Service:
-        sent_log = None
+        sent_log = Log()
         presence = None
 
         async def submit(self, inbound) -> None:
@@ -156,22 +162,53 @@ async def test_bot_loop_breaker_covers_interactions(monkeypatch) -> None:
         replace(SETTINGS, loop_breaker_threshold=1),
     )
     bot = {"nickname": "bot", "is_bot": True}
+    reaction = {
+        "notice_type": "group_msg_emoji_like",
+        "group_id": "g1",
+        "user_id": "u1",
+        "data": {"message_id": "own1", "is_add": True},
+    }
     for _ in range(2):
-        await _on_notice(
-            FakeBot(),
-            FakeEvent(
-                {
-                    "notice_type": "notify",
-                    "group_id": "g1",
-                    "user_id": "u1",
-                    "sender": bot,
-                    "data": {"sub_type": "poke", "target_id": "10000"},
-                }
-            ),
-        )
+        await _on_notice(FakeBot(), FakeEvent({**reaction, "sender": bot}))
     assert len(got) == 1
+    await _on_notice(FakeBot(), FakeEvent(reaction))  # 人源清零
+    assert len(got) == 2
+    poke = {
+        "notice_type": "notify",
+        "group_id": "g1",
+        "user_id": "u1",
+        "data": {"sub_type": "poke", "target_id": "10000"},
+    }
+    for _ in range(2):
+        await _on_notice(FakeBot(), FakeEvent({**poke, "sender": bot}))
+    assert len(ticks) == 1
+    await _on_notice(FakeBot(), FakeEvent(poke))  # 人源清零
+    await _on_notice(FakeBot(), FakeEvent({**poke, "sender": bot}))
+    assert len(ticks) == 3
+    for chat_id, text, _kwargs in ticks:
+        assert (chat_id, text) == ("onebot12:group:g1", "[戳一戳]")
+    assert ticks[0][2]["is_bot"] is True
+    assert isinstance(ticks[0][2]["transport"], FakeBot)
+
+
+async def test_self_poke_goes_environment(monkeypatch) -> None:
+    got = []
+
+    class Service:
+        sent_log = None
+        presence = None
+
+        async def submit(self, inbound) -> None:
+            raise AssertionError("self poke 不应走唤醒")
+
+        async def environment_tick(self, chat, actor, text, **kwargs) -> None:
+            got.append((str(chat), actor, text, kwargs))
+
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._service", Service())
+    monkeypatch.setattr("dxkuma_agent.entry_reactive._ambient", None)
+    bot = FakeBot()
     await _on_notice(
-        FakeBot(),
+        bot,
         FakeEvent(
             {
                 "notice_type": "notify",
@@ -180,54 +217,23 @@ async def test_bot_loop_breaker_covers_interactions(monkeypatch) -> None:
                 "data": {"sub_type": "poke", "target_id": "10000"},
             }
         ),
-    )  # 人源清零
-    assert len(got) == 2
-    for _ in range(2):
-        await _on_notice(
-            FakeBot(),
-            FakeEvent(
-                {
-                    "notice_type": "notify",
-                    "group_id": "g1",
-                    "user_id": "u1",
-                    "sender": bot,
-                    "data": {"sub_type": "poke", "target_id": "u2"},
-                }
-            ),
-        )
-    assert len(ticks) == 1
-    chat_id, text, kwargs = ticks[0]
-    assert (chat_id, text) == ("onebot12:group:g1", "[戳一戳]")
-    assert kwargs["is_bot"] is True
-    assert isinstance(kwargs["transport"], FakeBot)
-
-
-async def test_self_poke_goes_reactive(monkeypatch) -> None:
-    got = []
-
-    class Service:
-        sent_log = None
-        presence = None
-
-        async def submit(self, inbound) -> None:
-            got.append(inbound)
-
-        async def environment_tick(self, *args, **kwargs) -> None:
-            raise AssertionError("self poke 不应走环境回合")
-
-    monkeypatch.setattr("dxkuma_agent.entry_reactive._service", Service())
-    monkeypatch.setattr("dxkuma_agent.entry_reactive._ambient", None)
-    raw = {
-        "notice_type": "notify",
-        "group_id": "g1",
-        "user_id": "u1",
-        "data": {"sub_type": "poke", "target_id": "10000"},
-    }
-    bot = FakeBot()
-    await _on_notice(bot, FakeEvent(raw))
-    assert got and got[0].text == "[戳一戳]"
-    assert str(got[0].chat) == "onebot12:group:g1"
-    assert got[0].transport is bot
+    )
+    await _on_notice(
+        bot,
+        FakeEvent(
+            {
+                "notice_type": "notify",
+                "user_id": "u1",
+                "data": {"sub_type": "poke", "target_id": "10000"},
+            }
+        ),
+    )
+    assert [(c, actor, text) for c, actor, text, _ in got] == [
+        ("onebot12:group:g1", "u1", "[戳一戳]"),
+        ("onebot12:private:u1", "u1", "[戳一戳]"),
+    ]
+    assert all(kwargs["is_bot"] is False for _, _, _, kwargs in got)
+    assert all(kwargs["transport"] is bot for _, _, _, kwargs in got)
 
 
 async def test_reaction_on_own_message_goes_reactive(monkeypatch) -> None:

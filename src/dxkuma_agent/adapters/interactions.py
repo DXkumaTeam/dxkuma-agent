@@ -26,6 +26,7 @@ class InteractionEvent:
     target_is_self: bool
     payload: dict[str, Any] = field(default_factory=dict)
     is_bot: bool = False
+    wakes: bool = True
 
 
 class InteractionRegistry:
@@ -68,6 +69,7 @@ def to_interaction(raw: dict[str, Any], self_id: str) -> InteractionEvent | None
             target_is_self=target == str(self_id),
             payload={"target_id": target},
             is_bot=is_bot(raw),
+            wakes=False,
         )
     if notice == "group_msg_emoji_like":
         message_id = str(data.get("message_id") or "")

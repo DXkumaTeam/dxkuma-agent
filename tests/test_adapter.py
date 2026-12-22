@@ -282,12 +282,10 @@ def test_environment_signal_poke_and_reaction() -> None:
     assert (
         sig is not None and sig.kind == "poke" and str(sig.chat) == "onebot12:group:g"
     )
-    assert (
-        environment_signal(
-            {**poke, "data": {"sub_type": "poke", "target_id": "bot"}}, "bot"
-        )
-        is None
+    sig_self = environment_signal(
+        {**poke, "data": {"sub_type": "poke", "target_id": "bot"}}, "bot"
     )
+    assert sig_self is not None and sig_self.kind == "poke"
     reaction = {"notice_type": "group_msg_emoji_like", "group_id": "g", "user_id": "u"}
     sig2 = environment_signal(reaction, "bot")
     assert sig2 is not None and sig2.kind == "reaction"
