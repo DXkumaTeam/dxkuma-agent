@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -81,7 +82,12 @@ def _is_sqlite_memory(dsn: str) -> bool:
     database = url.database
     if database in (None, "", ":memory:"):
         return True
-    if database.startswith("file:"):
+    name = database.lstrip("/")
+    if name == ":memory:":
+        return True
+    if name.startswith("file:"):
+        if name in ("file::memory:", "file:memory:"):
+            return True
         mode = url.query.get("mode")
         return mode == "memory" or (isinstance(mode, tuple) and "memory" in mode)
     return False
@@ -637,6 +643,90 @@ def _backfill_sqlite_pending_events(conn: Connection) -> None:
                             .values(chat_id=chat_id)
                         )
                     continue
+                canonical_key = _pending_event_key(
+                    charge_key, expected[0], expected[1], expected[2]
+                )
+                canonical_row = next(
+                    (ev for ev in event_rows if str(ev["event_key"]) == canonical_key),
+                    None,
+                )
+                if canonical_row is not None:
+                    others = [ev for ev in event_rows if ev is not canonical_row]
+                    other_totals = (
+                        sum(max(0, int(ev["tokens"] or 0)) for ev in others),
+                        sum(max(0, int(ev["cache_read"] or 0)) for ev in others),
+                        sum(max(0, int(ev["cache_creation"] or 0)) for ev in others),
+                    )
+                    if all(
+                        expected[index] >= other_totals[index] for index in range(3)
+                    ):
+                        target = tuple(
+                            expected[index] - other_totals[index] for index in range(3)
+                        )
+                        current = (
+                            max(0, int(canonical_row["tokens"] or 0)),
+                            max(0, int(canonical_row["cache_read"] or 0)),
+                            max(0, int(canonical_row["cache_creation"] or 0)),
+                        )
+                        if current != target:
+                            conn.execute(
+                                event.update()
+                                .where(event.c.task_id == task_id)
+                                .where(event.c.charge_key == charge_key)
+                                .where(event.c.event_key == canonical_key)
+                                .values(
+                                    tokens=target[0],
+                                    cache_read=target[1],
+                                    cache_creation=target[2],
+                                    updated_at=now,
+                                )
+                            )
+                        if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                            conn.execute(
+                                event.update()
+                                .where(event.c.task_id == task_id)
+                                .where(event.c.charge_key == charge_key)
+                                .values(chat_id=chat_id)
+                            )
+                        continue
+                if all(totals[index] <= expected[index] for index in range(3)):
+                    if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                        conn.execute(
+                            event.update()
+                            .where(event.c.task_id == task_id)
+                            .where(event.c.charge_key == charge_key)
+                            .values(chat_id=chat_id)
+                        )
+                    residual = tuple(
+                        expected[index] - totals[index] for index in range(3)
+                    )
+                    existing_keys = {str(ev["event_key"]) for ev in event_rows}
+                    residual_key = (
+                        "base"
+                        if charge_key == "base"
+                        else _pending_event_key(
+                            charge_key, residual[0], residual[1], residual[2]
+                        )
+                    )
+                    if residual_key in existing_keys:
+                        residual_key = canonical_key
+                    inserts.append(
+                        {
+                            "task_id": task_id,
+                            "charge_key": charge_key,
+                            "event_key": residual_key,
+                            "chat_id": chat_id,
+                            "tokens": residual[0],
+                            "cache_read": residual[1],
+                            "cache_creation": residual[2],
+                            "incurred_at": _pending_row_time(
+                                row["incurred_at"], created_at
+                            ),
+                            "created_at": created_at,
+                            "updated_at": now,
+                        }
+                    )
+                    continue
                 conn.execute(
                     event.delete()
                     .where(event.c.task_id == task_id)
@@ -658,8 +748,6 @@ def _backfill_sqlite_pending_events(conn: Connection) -> None:
                     "updated_at": now,
                 }
             )
-            last_task = task_id
-            last_key = charge_key
         if inserts:
             conn.execute(event.insert(), inserts)
         last_task = str(rows[-1]["task_id"])
@@ -732,10 +820,14 @@ class Database:
             "pool_pre_ping": True,
             "json_serializer": json_strict,
         }
-        if _is_sqlite_memory(dsn):
+        self._sqlite_memory = _is_sqlite_memory(dsn)
+        if self._sqlite_memory:
             engine_kwargs["poolclass"] = StaticPool
         self._engine = create_async_engine(dsn, **engine_kwargs)
         self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
+        self._session_lock = asyncio.Lock()
+        self._session_lock_owner: asyncio.Task[Any] | None = None
+        self._session_lock_depth = 0
         if self._engine.dialect.name == "sqlite":
             event.listen(self._engine.sync_engine, "connect", _sqlite_pragmas)
         self._listener_key = _listener_key(dsn, id(self))
@@ -801,9 +893,33 @@ class Database:
         await self._engine.dispose()
 
     @asynccontextmanager
+    async def _serialized_session(self) -> AsyncGenerator[None]:
+        if not self._sqlite_memory:
+            yield
+            return
+        task = asyncio.current_task()
+        if task is not None and self._session_lock_owner is task:
+            self._session_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._session_lock_depth -= 1
+            return
+        await self._session_lock.acquire()
+        self._session_lock_owner = task
+        self._session_lock_depth = 1
+        try:
+            yield
+        finally:
+            self._session_lock_depth = 0
+            self._session_lock_owner = None
+            self._session_lock.release()
+
+    @asynccontextmanager
     async def session(self) -> AsyncGenerator[AsyncSession]:
-        async with self._sessions() as session, session.begin():
-            yield session
+        async with self._serialized_session():
+            async with self._sessions() as session, session.begin():
+                yield session
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[AsyncSession]:

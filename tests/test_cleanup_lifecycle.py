@@ -111,3 +111,84 @@ async def test_cleanup_keeps_body_error_when_close_also_fails(
         )
     finally:
         await db.dispose()
+
+
+async def test_cleanup_body_error_waits_for_close_thread(monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    from dxkuma_agent.storage import cleanup as cleanup_mod
+    from dxkuma_agent.storage.engine import Database
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    def blocking_close(self) -> None:
+        entered.set()
+        release.wait(timeout=5)
+        closed.set()
+
+    async def failing_page(*args, **kwargs):
+        raise RuntimeError("cleanup body failed")
+
+    monkeypatch.setattr(cleanup_mod, "_legacy_sent_page", failing_page)
+    monkeypatch.setattr(cleanup_mod._CandidateStore, "close", blocking_close)
+    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    try:
+        task = asyncio.create_task(cleanup_mod.cleanup(db, NoopVectors()))
+        await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), timeout=3)
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(RuntimeError, match="cleanup body failed"):
+            await task
+        assert closed.is_set()
+    finally:
+        release.set()
+        await db.dispose()
+
+
+async def test_close_candidates_cancellation_waits_for_worker_thread(
+    monkeypatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from dxkuma_agent.storage import cleanup as cleanup_mod
+    from dxkuma_agent.storage.engine import Database
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    def blocking_close(self) -> None:
+        entered.set()
+        release.wait(timeout=5)
+        closed.set()
+
+    monkeypatch.setattr(cleanup_mod._CandidateStore, "close", blocking_close)
+    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    try:
+        task = asyncio.create_task(cleanup_mod.cleanup(db, NoopVectors()))
+        await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), timeout=3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+    finally:
+        release.set()
+        await db.dispose()

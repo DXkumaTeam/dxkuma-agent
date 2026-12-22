@@ -43,6 +43,11 @@ def _cost_id(task_id: str | None, cost_key: str | None) -> str:
     return uuid.uuid4().hex
 
 
+def cost_event_id(task_id: str | None, cost_key: str | None) -> str:
+    """确定性成本行主键；台账与追加入口共用同一身份。"""
+    return _cost_id(task_id, cost_key)
+
+
 def ledger_cost_key(charge_key: str, event_key: str) -> str:
     """台账增量事件映射到稳定的成本行键；base 保留旧确定性键。"""
     if charge_key == "base" and event_key == "base":

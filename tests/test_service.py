@@ -6387,7 +6387,7 @@ async def test_old_journal_recovery_does_not_overwrite_newer_pending_completion(
 
 
 async def test_old_completion_recovery_does_not_overwrite_newer_journal() -> None:
-    from datetime import UTC
+    from datetime import UTC, timedelta
 
     from dxkuma_agent.memory.commit import CommitPayload, EventEntry, payload_to_json
     from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
@@ -6440,6 +6440,7 @@ async def test_old_completion_recovery_does_not_overwrite_newer_journal() -> Non
             senders=[["u1", "u"]],
             profiles=[],
             forget_version=0,
+            observed_at=now + timedelta(seconds=1),
         )
         recovered = await svc._recover_job_memory(old_completion)
         async with db.session() as s:
@@ -7937,6 +7938,7 @@ async def test_cleanup_journal_fill_keeps_consistent_execution_identity(
             senders=[["u1", "u"]],
             profiles=None,
             forget_version=journal_version,
+            observed_at=now + timedelta(seconds=1),
         )
         try:
             await cleanup(db, FakeVectors(), days=30)
@@ -8019,6 +8021,7 @@ async def test_cleanup_uncertain_keeps_execution_time_below_newer_journal() -> N
             senders=[],
             profiles=[],
             forget_version=0,
+            observed_at=datetime.now(UTC) + timedelta(seconds=1),
         )
         old_at = datetime.now(UTC) - timedelta(hours=2)
         new_at = old_at + timedelta(hours=1)

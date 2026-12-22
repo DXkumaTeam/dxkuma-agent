@@ -480,17 +480,76 @@ def test_merge_tree_does_not_overwrite_racing_destination(
     source.mkdir()
     target.mkdir()
     (source / "work.txt").write_text("source", encoding="utf-8")
-    real_replace = workspace_mod.os.replace
+    real_link = workspace_mod.os.link
     raced = [False]
 
-    def racing_replace(src, dst):
+    def racing_link(src, dst):
         if not raced[0]:
             raced[0] = True
             (target / "work.txt").write_text("new active contents", encoding="utf-8")
-        return real_replace(src, dst)
+        return real_link(src, dst)
 
-    monkeypatch.setattr(workspace_mod.os, "replace", racing_replace)
+    monkeypatch.setattr(workspace_mod.os, "link", racing_link)
     with pytest.raises(FileExistsError, match="merge conflict"):
         _merge_tree(source, target)
     assert (target / "work.txt").read_text(encoding="utf-8") == "new active contents"
     assert (source / "work.txt").read_text(encoding="utf-8") == "source"
+
+
+def test_merge_tree_keeps_source_write_racing_final_compare(
+    tmp_path, monkeypatch
+) -> None:
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "work.txt").write_text("initial", encoding="utf-8")
+    real_same = workspace_mod._same_file
+    raced = [False]
+
+    def racing_same(left, right):
+        matched = real_same(left, right)
+        if matched and not raced[0]:
+            raced[0] = True
+            left.write_text("active later", encoding="utf-8")
+        return matched
+
+    monkeypatch.setattr(workspace_mod, "_same_file", racing_same)
+    _merge_tree(source, target)
+    assert raced[0] is True
+    assert (target / "work.txt").read_text(encoding="utf-8") == "active later"
+
+
+def test_merge_tree_keeps_source_write_racing_final_compare_without_hardlink(
+    tmp_path, monkeypatch
+) -> None:
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "work.txt").write_text("initial", encoding="utf-8")
+    real_same = workspace_mod._same_file
+    raced = [False]
+
+    def racing_same(left, right):
+        matched = real_same(left, right)
+        if matched and not raced[0]:
+            raced[0] = True
+            left.write_text("active later", encoding="utf-8")
+        return matched
+
+    def no_link(src, dst):
+        raise OSError("hardlink unsupported")
+
+    monkeypatch.setattr(workspace_mod.os, "link", no_link)
+    monkeypatch.setattr(workspace_mod, "_same_file", racing_same)
+    _merge_tree(source, target)
+    assert raced[0] is True
+    assert (target / "work.txt").read_text(encoding="utf-8") == "active later"
+    assert not any(source.iterdir())

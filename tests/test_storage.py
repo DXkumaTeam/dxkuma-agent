@@ -185,3 +185,74 @@ async def test_sqlite_file_dsn_still_persists(tmp_path) -> None:
             assert (await s.execute(select(round_t.c.id))).scalar_one() == "r1"
     finally:
         await reopened.dispose()
+
+
+async def test_sqlite_memory_session_rolls_back_without_leaking_uncommitted() -> None:
+    import asyncio
+
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite:///:memory:")
+    await db.create_all()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def writer() -> None:
+        with pytest.raises(RuntimeError):
+            async with db.session() as s:
+                await s.execute(
+                    round_t.insert().values(
+                        id="r1", chat_id="c", trigger="message", state="done"
+                    )
+                )
+                entered.set()
+                await release.wait()
+                raise RuntimeError("rollback")
+
+    async def reader() -> list[str]:
+        async with db.session() as s:
+            return list((await s.execute(select(round_t.c.id))).scalars().all())
+
+    try:
+        writing = asyncio.create_task(writer())
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        reading = asyncio.create_task(reader())
+        await asyncio.sleep(0)
+        assert not reading.done()
+        release.set()
+        await asyncio.wait_for(writing, timeout=5)
+        assert await asyncio.wait_for(reading, timeout=5) == []
+    finally:
+        release.set()
+        await db.dispose()
+
+
+async def test_audit_sanitizes_exception_text_without_colon(db: Database) -> None:
+    import json
+
+    audit_sink = SqlAudit(db)
+    await audit_sink.write(
+        "reflection_error",
+        chat_id="c",
+        error=str(RuntimeError("TEST_SECRET_ARG")),
+    )
+    await audit_sink.write(
+        "reflection_error",
+        chat_id="c",
+        error=RuntimeError("SECRET_OBJECT"),
+    )
+    await audit_sink.write(
+        "reflection_error",
+        chat_id="c",
+        reason=str(RuntimeError("REASON_SECRET_ARG")),
+    )
+    await audit_sink.write("ingest_degraded", chat_id="c", reason="no_commit")
+    rows = await audit_sink.recent(10)
+    payloads = [dict(row["payload"]) for row in rows]
+    encoded = json.dumps(payloads, ensure_ascii=False)
+    assert "TEST_SECRET_ARG" not in encoded
+    assert "SECRET_OBJECT" not in encoded
+    assert "REASON_SECRET_ARG" not in encoded
+    assert {"chat_id": "c"} in payloads
+    assert {"chat_id": "c", "error_type": "RuntimeError"} in payloads
+    assert {"chat_id": "c", "reason": "no_commit"} in payloads

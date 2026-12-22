@@ -15,13 +15,38 @@ def sanitize_audit_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """持久化审计只保留结构化字段与异常类型，不落异常原文。"""
     clean = dict(fields)
     for key in ("reason", "error"):
-        value = clean.get(key)
-        if not isinstance(value, str) or ":" not in value:
+        if key not in clean:
             continue
-        error_type = value.split(":", 1)[0].strip()
-        clean.pop(key, None)
-        if error_type.isidentifier():
-            clean.setdefault("error_type", error_type)
+        value = clean[key]
+        if isinstance(value, BaseException):
+            clean.pop(key, None)
+            clean.setdefault("error_type", type(value).__name__)
+            continue
+        if not isinstance(value, str):
+            if key == "error" and value is not None:
+                clean.pop(key, None)
+            continue
+        if ":" in value:
+            error_type = value.split(":", 1)[0].strip()
+            clean.pop(key, None)
+            if error_type.isidentifier():
+                clean.setdefault("error_type", error_type)
+            continue
+        stripped = value.strip()
+        exception_like = stripped.isidentifier() and stripped.endswith(
+            ("Error", "Exception", "Invalidated")
+        )
+        safe_tag = stripped.isidentifier() and stripped.islower()
+        if key == "error":
+            clean.pop(key, None)
+            if exception_like:
+                clean.setdefault("error_type", stripped)
+        elif exception_like:
+            clean.pop(key, None)
+            clean.setdefault("error_type", stripped)
+        elif not safe_tag:
+            # 无法确认是固定原因标签的字符串同样可能是异常原文。
+            clean.pop(key, None)
     return clean
 
 

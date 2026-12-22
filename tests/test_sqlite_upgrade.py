@@ -869,6 +869,8 @@ async def test_sqlite_upgrade_rejects_bad_pending_index_and_defaults(
 async def test_sqlite_upgrade_repairs_partial_event_and_rejects_extra_event_index(
     tmp_path: Path,
 ) -> None:
+    from datetime import UTC, datetime
+
     import pytest
 
     from dxkuma_agent.runner.delegator import Delegator
@@ -883,18 +885,19 @@ async def test_sqlite_upgrade_repairs_partial_event_and_rejects_extra_event_inde
     db = Database(dsn)
     await db.create_all()
     await db.dispose()
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
         "cache_read, cache_creation, incurred_at, created_at, updated_at) "
-        "VALUES ('t1', 'base', 'c1', 42, 0, 0, '2026-12-20 12:00:00', "
-        "'2026-12-20 12:00:00', '2026-12-20 12:00:00')"
+        "VALUES ('t1', 'base', 'c1', 42, 0, 0, ?, ?, ?)",
+        (now, now, now),
     )
     conn.execute(
         "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
         "chat_id, tokens, cache_read, cache_creation, incurred_at, created_at, "
-        "updated_at) VALUES ('t1', 'base', 'base', 'other', 1, 0, 0, "
-        "'2026-12-20 12:00:00', '2026-12-20 12:00:00', '2026-12-20 12:00:00')"
+        "updated_at) VALUES ('t1', 'base', 'base', 'other', 1, 0, 0, ?, ?, ?)",
+        (now, now, now),
     )
     conn.commit()
     conn.close()

@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import asyncpg
@@ -755,6 +755,7 @@ async def test_postgres_job_recovery_roundtrip() -> None:
             forget_version=0,
         )
         payload = {"events": [{"description": "负载"}]}
+        observed = datetime.now(UTC)
         assert await outcomes.journal_pending(
             job_id,
             chat_id=chat_id,
@@ -765,6 +766,7 @@ async def test_postgres_job_recovery_roundtrip() -> None:
             profiles=[{"key": "k", "value": "v"}],
             owner_token="token-2",
             forget_version=0,
+            observed_at=observed + timedelta(seconds=1),
         )
         assert await outcomes.journal_pending(
             job_id,
@@ -776,6 +778,7 @@ async def test_postgres_job_recovery_roundtrip() -> None:
             profiles=[{"key": "k2", "value": "v2"}],
             owner_token="token-3",
             forget_version=0,
+            observed_at=observed + timedelta(seconds=2),
         )
         marker = await outcomes.started(job_id)
         journal = await outcomes.journaled_pending(job_id)
@@ -890,6 +893,7 @@ async def test_postgres_job_recovery_downgrade_roundtrip_preserves_payload() -> 
             profiles=[{"key": "k", "value": "v"}],
             owner_token="token-journal",
             forget_version=0,
+            observed_at=datetime.now(UTC) + timedelta(seconds=1),
         )
     finally:
         await db.dispose()

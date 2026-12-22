@@ -402,7 +402,7 @@ class RoundService:
                                     data.archived = archived
             except Exception as exc:
                 await self._audit.write(
-                    "recall_failed", chat_id=str(chat), error=type(exc).__name__
+                    "recall_failed", chat_id=str(chat), error_type=type(exc).__name__
                 )
         meta.recalled = [r.id for r in data.recalled]
         meta.archived = [a.id for a in data.archived]
@@ -1576,6 +1576,7 @@ class RoundService:
                         round_id=rnd.id,
                         owner_token=owner_token,
                         forget_version=forget_version_start,
+                        observed_at=datetime.now(UTC),
                     ),
                     guard=owner_guard.check_in if owner_guard is not None else None,
                 )
@@ -1701,6 +1702,7 @@ class RoundService:
                 profiles=profiles_to_json(tx.profiles),
                 owner_token=owner_token,
                 forget_version=forget_version_start,
+                observed_at=datetime.now(UTC),
             )
             if completion_needed and idempotency_scope is not None and tx.payload
             else None

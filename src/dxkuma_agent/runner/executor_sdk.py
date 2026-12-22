@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -59,23 +60,58 @@ logger = logging.getLogger(__name__)
 
 # 外部副作用工具：被 cancel 时等它跑完，避免半途中断（ADR-0019 #189）。
 async def _release_reserved(tx: Any, key: str) -> None:
-    """释放未发送预留；重复取消不得打断释放。"""
+    """释放未发送预留；重复取消不得打断释放，失败必须记录并传播。"""
+
+    async def wait_task(task: asyncio.Task[Any]) -> None:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    break
+                continue
+            except BaseException:
+                if task.done():
+                    break
+
     release = asyncio.create_task(tx.release_unsent(key))
-    while not release.done():
+    await wait_task(release)
+    if not release.done():
+        return
+    if release.cancelled():
+        error: BaseException | None = asyncio.CancelledError(
+            "reserved send release cancelled"
+        )
+    else:
         try:
-            await asyncio.shield(release)
-        except asyncio.CancelledError:
-            if release.done():
-                break
-            continue
-        except BaseException:
-            if release.done():
-                break
-    if release.done() and not release.cancelled():
+            error = release.exception()
+        except BaseException as exc:
+            error = exc
+    if error is None:
+        return
+    audit = getattr(tx, "audit", None)
+    if audit is not None:
         try:
-            release.exception()
-        except BaseException:
+            record = asyncio.create_task(
+                audit.write(
+                    "send_release_failed",
+                    round_id=getattr(getattr(tx, "round", None), "id", None),
+                    key=key,
+                    error_type=type(error).__name__,
+                )
+            )
+            await wait_task(record)
+            if record.done() and not record.cancelled():
+                with suppress(BaseException):
+                    record.exception()
+        except Exception:
             pass
+    logger.warning(
+        "reserved send release failed: key=%s error_type=%s",
+        key,
+        type(error).__name__,
+    )
+    raise error
 
 
 SIDE_EFFECT_TOOLS = frozenset(
@@ -1377,6 +1413,10 @@ class SdkRoundExecutor:
                     for r in rows
                 ]
             else:
+                try:
+                    await tx.ensure_active()
+                except RoundForgotten:
+                    return fail("会话已遗忘，未检索记忆")
                 try:
                     with embed_meter() as meter:
                         vector = (await self._embedder.embed([query]))[0]

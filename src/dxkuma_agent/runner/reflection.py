@@ -183,10 +183,12 @@ class ReflectionLoop:
                 await self._decisions.write(
                     chat_id,
                     kind="reflection_error",
-                    payload={"error": str(exc)},
+                    payload={"error": type(exc).__name__},
                 )
                 await self._audit_write(
-                    "reflection_error", chat_id=chat_id, error=str(exc)
+                    "reflection_error",
+                    chat_id=chat_id,
+                    error_type=type(exc).__name__,
                 )
                 continue
             except Exception as exc:
@@ -196,7 +198,9 @@ class ReflectionLoop:
                     payload={"error": type(exc).__name__},
                 )
                 await self._audit_write(
-                    "reflection_error", chat_id=chat_id, error=type(exc).__name__
+                    "reflection_error",
+                    chat_id=chat_id,
+                    error_type=type(exc).__name__,
                 )
                 continue
             judged = [x for x in lessons if x.kind != "offset"]

@@ -1814,6 +1814,48 @@ def test_0045_reconciles_partial_event_details() -> None:
     engine.dispose()
 
 
+def test_0045_and_0046_preserve_partial_event_identity() -> None:
+    for name in ("0045_pending_cost_ledger", "0046_pending_cost_event_repair"):
+        migration = _load(name)
+        engine = sa.create_engine("sqlite://")
+        with engine.connect() as conn:
+            conn.exec_driver_sql(_0045_delegate_ddl())
+            conn.exec_driver_sql(_0045_PENDING_DDL)
+            conn.exec_driver_sql(
+                "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+            )
+            conn.exec_driver_sql(_0045_EVENT_DDL)
+            conn.execute(
+                sa.text(
+                    "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                    "tokens, cache_read, cache_creation, incurred_at) VALUES "
+                    "('t1', 'base', 'c1', 42, 0, 0, '2026-12-20 12:00:00')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO pending_cost_event (task_id, charge_key, "
+                    "event_key, chat_id, tokens, cache_read, cache_creation, "
+                    "incurred_at) VALUES ('t1', 'base', 'known', 'other', 1, "
+                    "0, 0, '2026-12-20 12:00:00')"
+                )
+            )
+            with Operations.context(MigrationContext.configure(conn)):
+                migration.upgrade()
+                rows = conn.execute(
+                    sa.text(
+                        "SELECT event_key, chat_id, tokens FROM "
+                        "pending_cost_event WHERE task_id = 't1' "
+                        "ORDER BY event_key"
+                    )
+                ).all()
+            assert [tuple(row) for row in rows] == [
+                ("base", "c1", 41),
+                ("known", "c1", 1),
+            ], name
+        engine.dispose()
+
+
 def test_0046_creates_missing_event_table_and_validates_shape() -> None:
     migration = _load("0046_pending_cost_event_repair")
     engine = sa.create_engine("sqlite://")

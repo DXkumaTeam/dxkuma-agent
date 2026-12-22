@@ -101,22 +101,10 @@ _GC_COLLECT_BATCHES = 8
 logger = logging.getLogger(__name__)
 
 CANDIDATE_CLOSE_TIMEOUT_SECONDS = 10.0
-_DEFAULT_CANDIDATE_CLOSE_TIMEOUT = CANDIDATE_CLOSE_TIMEOUT_SECONDS
-# 兼容不同调用方对关闭总时限常量的命名；实际生效值在运行时读取。
-CANDIDATE_CLOSE_TIMEOUT = CANDIDATE_CLOSE_TIMEOUT_SECONDS
-CLEANUP_CANDIDATE_CLOSE_TIMEOUT_SECONDS = CANDIDATE_CLOSE_TIMEOUT_SECONDS
 
 
 def _candidate_close_timeout() -> float:
-    timeout = CANDIDATE_CLOSE_TIMEOUT_SECONDS
-    for name in (
-        "CANDIDATE_CLOSE_TIMEOUT",
-        "CLEANUP_CANDIDATE_CLOSE_TIMEOUT_SECONDS",
-    ):
-        value = globals().get(name)
-        if value is not None and value != _DEFAULT_CANDIDATE_CLOSE_TIMEOUT:
-            timeout = float(value)
-    return max(0.01, float(timeout))
+    return max(0.01, float(CANDIDATE_CLOSE_TIMEOUT_SECONDS))
 
 
 SHORT_TABLES = (
@@ -484,8 +472,12 @@ def _consume_task_error(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
-async def _close_candidates_async(candidates: _CandidateStore) -> None:
-    """在工作线程关闭索引，等待有总时限，外层取消后也不无限等待。"""
+async def _close_candidates_async(
+    candidates: _CandidateStore,
+    *,
+    wait_for_thread: bool = False,
+) -> None:
+    """在工作线程关闭索引，正常路径有总时限，取消/异常时等工作线程关闭。"""
     task = asyncio.create_task(asyncio.to_thread(candidates.close))
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _candidate_close_timeout()
@@ -493,19 +485,20 @@ async def _close_candidates_async(candidates: _CandidateStore) -> None:
     timed_out = False
     while not task.done():
         remaining = deadline - loop.time()
-        if remaining <= 0:
+        if remaining <= 0 and interrupted is None and not wait_for_thread:
             timed_out = True
             break
+        wait_for = min(remaining, 5.0) if remaining > 0 else 5.0
         try:
-            await asyncio.wait({task}, timeout=min(remaining, 5.0))
+            await asyncio.wait({task}, timeout=wait_for)
         except asyncio.CancelledError as exc:
             interrupted = exc
             continue
     if timed_out:
         error: BaseException | None = TimeoutError("candidate index close timed out")
         if not task.done():
-            task.cancel()
-        task.add_done_callback(_consume_task_error)
+            # 不取消包装任务：同步关闭线程无法被 asyncio 取消，让它自然完成。
+            task.add_done_callback(_consume_task_error)
     elif task.cancelled():
         error = asyncio.CancelledError()
     else:
@@ -814,7 +807,9 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         raise
     finally:
         try:
-            await _close_candidates_async(candidates)
+            await _close_candidates_async(
+                candidates, wait_for_thread=primary_error is not None
+            )
         except BaseException as close_error:
             if primary_error is not None:
                 note = (

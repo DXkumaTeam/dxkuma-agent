@@ -454,6 +454,7 @@ class SqlJobOutcomes:
         senders: list[list[str]] | None = None,
         profiles: list[dict[str, Any]] | None = None,
         guard: OwnerCheck | None = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """在主事务之前持久化待恢复来源，供跨实例恢复载荷与最终结果。"""
         rec = self._coerce(
@@ -465,13 +466,14 @@ class SqlJobOutcomes:
             payload=payload,
             senders=senders,
             profiles=profiles,
+            observed_at=observed_at,
         )
         if rec.round_id is None or rec.pending_outcome is None:
             raise TypeError("stage requires round_id and pending_outcome")
         async with self._db.transaction() as s:
             if not await self._guard_write(s, guard):
                 return False
-            if not await self._accept_recoverable_identity(s, rec, check_started=False):
+            if not await self._accept_recoverable_identity(s, rec):
                 return False
             existing = (
                 (
@@ -547,6 +549,7 @@ class SqlJobOutcomes:
         owner_token: str | None = None,
         guard: OwnerCheck | None = None,
         forget_version: int | None = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """执行器开始前的耐久标记，用于所有后续写入失败时仍证明已执行过。"""
         rec = self._coerce(
@@ -556,6 +559,7 @@ class SqlJobOutcomes:
             round_id=round_id,
             owner_token=owner_token,
             forget_version=forget_version,
+            observed_at=observed_at,
         )
         if rec.round_id is None:
             raise TypeError("mark_started requires round_id")
@@ -574,6 +578,8 @@ class SqlJobOutcomes:
                 )
                 != "ok"
             ):
+                return False
+            if not await self._accept_recoverable_identity(s, rec):
                 return False
             now = datetime.now(UTC)
             await s.execute(
@@ -662,6 +668,7 @@ class SqlJobOutcomes:
         owner_token: str | None = None,
         guard: OwnerCheck | None = None,
         forget_version: int | None = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """job_completion 预写失败时的持久化恢复记录。"""
         rec = self._coerce(
@@ -675,6 +682,7 @@ class SqlJobOutcomes:
             profiles=profiles,
             owner_token=owner_token,
             forget_version=forget_version,
+            observed_at=observed_at,
         )
         if rec.round_id is None or rec.pending_outcome is None:
             raise TypeError("journal_pending requires round_id and pending_outcome")
@@ -694,6 +702,8 @@ class SqlJobOutcomes:
                 )
                 != "ok"
             ):
+                return False
+            if not await self._accept_recoverable_identity(s, rec):
                 return False
             now = datetime.now(UTC)
             await s.execute(
@@ -923,49 +933,56 @@ class SqlJobOutcomes:
         self,
         s: AsyncSession,
         recovery: JobRecovery,
-        *,
-        check_started: bool = True,
     ) -> bool:
-        """可恢复写入必须在写入事务内核对待持久化 started/journal 身份。
+        """所有恢复写入口共用同一套身份裁决。
 
-        读来源与写回之间的新 journal 不能因写回时间更晚而被旧缓存压过；
-        身份缺失（round_id=None）也不能越过已有明确轮次的证据。
+        以事务内锁定的 completion、journal、started 证据选出当前权威轮次；
+        不同轮次的写入必须带严格更新的观察时点，旧对象缺观察时点一律不能
+        覆盖当前来源。
         """
-        row = (
+        completion_row = (
             (
                 await s.execute(
-                    select(
-                        jr_t.c.started_round_id,
-                        jr_t.c.started_forget_version,
-                        jr_t.c.started_at,
-                        jr_t.c.journal_round_id,
-                        jr_t.c.journal_forget_version,
-                        jr_t.c.journal_at,
-                    ).where(jr_t.c.job_id == recovery.job_id)
+                    select(jc_t)
+                    .where(jc_t.c.job_id == recovery.job_id)
+                    .with_for_update()
                 )
             )
             .mappings()
             .first()
         )
-        if row is None:
+        recovery_row = (
+            (
+                await s.execute(
+                    select(jr_t)
+                    .where(jr_t.c.job_id == recovery.job_id)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if completion_row is None and recovery_row is None:
             return True
         current = await read_forget_version_in(s, recovery.chat_id)
-        if check_started and row["started_at"] is not None:
-            version = _source_version(row["started_forget_version"], current)
-            if version is not None and row["started_round_id"] != recovery.round_id:
-                return False
-        if row["journal_at"] is not None:
-            version = _source_version(row["journal_forget_version"], current)
-            if version is not None and row["journal_round_id"] != recovery.round_id:
-                observed = recovery.observed_at
-                if observed is None:
-                    # 缺少观察时点的恢复对象不能用当前时间冒充新事实；
-                    # 已有不同轮次的 journal 时视为旧来源，不得覆盖。
-                    return False
-                journal_ts = _source_timestamp(row["journal_at"])
-                if _source_timestamp(observed) <= journal_ts:
-                    return False
-        return True
+        evidence = _recovery_evidence(
+            dict(completion_row) if completion_row is not None else None,
+            dict(recovery_row) if recovery_row is not None else None,
+            current,
+        )
+        selected = _select_evidence(evidence)
+        if selected is None:
+            return True
+        if selected.round_id == recovery.round_id:
+            return True
+        if selected.round_id is None and recovery.round_id is not None:
+            # 明确轮次可以取代尚未标识的旧来源。
+            return True
+        if recovery.observed_at is None:
+            return False
+        observed = _source_timestamp(recovery.observed_at)
+        latest = max(_source_timestamp(item.timestamp) for item in evidence)
+        return observed > latest
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:

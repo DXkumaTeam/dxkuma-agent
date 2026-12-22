@@ -13,13 +13,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dxkuma_agent.storage.cost import usage_event_key
+from dxkuma_agent.storage.cost import (
+    cost_event_id,
+    ledger_cost_key,
+    usage_event_key,
+)
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import (
     check_forget_version,
     lock_forget_version,
     read_forget_version,
 )
+from dxkuma_agent.storage.tables import cost as cost_t
 from dxkuma_agent.storage.tables import delegate_task as t
 from dxkuma_agent.storage.tables import pending_cost as pc_t
 from dxkuma_agent.storage.tables import pending_cost_clause
@@ -786,6 +791,63 @@ class SqlDelegate:
         ).scalar_one()
         return int(remaining)
 
+    async def _settled_event_state(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: str,
+        charge_key: str,
+        event_key: str,
+        tokens: int,
+        cache_read: int,
+        cache_creation: int,
+        chat_id: str,
+        incurred_at: datetime | None,
+    ) -> bool:
+        """核对同身份成本是否已结算；相同重放幂等，冲突显式报错。"""
+        cost_key = ledger_cost_key(charge_key, event_key)
+        cost_id = cost_event_id(task_id, cost_key)
+        row = (
+            (await session.execute(select(cost_t).where(cost_t.c.id == cost_id)))
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return False
+        mismatch = (
+            row["pool"] != "delegate"
+            or float(row["amount"]) != 0.0
+            or int(row["tokens"] or 0) != tokens
+            or int(row["input_tokens"] or 0) != 0
+            or int(row["cache_read_tokens"] or 0) != cache_read
+            or int(row["cache_creation_tokens"] or 0) != cache_creation
+            or row["chat_id"] != chat_id
+            or row["task_id"] != task_id
+        )
+        if not mismatch and incurred_at is not None:
+            stored = row["created_at"]
+            if isinstance(stored, datetime):
+                stored_utc = (
+                    stored.replace(tzinfo=UTC)
+                    if stored.tzinfo is None
+                    else stored.astimezone(UTC)
+                )
+            else:
+                stored_utc = None
+            expected = (
+                incurred_at.replace(tzinfo=UTC)
+                if incurred_at.tzinfo is None
+                else incurred_at.astimezone(UTC)
+            )
+            if stored_utc != expected:
+                mismatch = True
+        if mismatch:
+            raise RuntimeError(
+                "settled cost event identity conflict: "
+                f"{task_id}/{charge_key}/{event_key}"
+            )
+        return True
+
     async def add_pending_cost(
         self,
         task_id: str,
@@ -836,6 +898,43 @@ class SqlDelegate:
                 resolved_chat = delegate_chat if delegate_chat is not None else chat_id
             if resolved_chat is None:
                 return False
+            settled = await self._settled_event_state(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                event_key=resolved_event,
+                tokens=tokens,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                chat_id=str(resolved_chat),
+                incurred_at=incurred_at,
+            )
+            if settled:
+                if pending_row is not None:
+                    stored = (
+                        (
+                            await s.execute(
+                                select(pce_t)
+                                .where(pce_t.c.task_id == task_id)
+                                .where(pce_t.c.charge_key == cost_key)
+                                .where(pce_t.c.event_key == resolved_event)
+                            )
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if stored is not None:
+                        existing_values = (
+                            int(stored["tokens"] or 0),
+                            int(stored["cache_read"] or 0),
+                            int(stored["cache_creation"] or 0),
+                        )
+                        if existing_values != requested:
+                            raise RuntimeError(
+                                "pending_cost 增量事件身份冲突："
+                                f"{task_id}/{cost_key}/{resolved_event}"
+                            )
+                return True
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
                     s,
@@ -952,6 +1051,23 @@ class SqlDelegate:
                 resolved_chat = delegate_chat if delegate_chat is not None else chat_id
             if resolved_chat is None:
                 return False
+            settled_keys: set[str] = set()
+            for event in normalized:
+                settled = await self._settled_event_state(
+                    s,
+                    task_id=task_id,
+                    charge_key=cost_key,
+                    event_key=str(event["event_key"]),
+                    tokens=int(event["tokens"]),
+                    cache_read=int(event["cache_read"]),
+                    cache_creation=int(event["cache_creation"]),
+                    chat_id=str(resolved_chat),
+                    incurred_at=event["incurred_at"],
+                )
+                if settled:
+                    settled_keys.add(str(event["event_key"]))
+            if pending_row is None and len(settled_keys) == len(normalized):
+                return True
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
                     s,
@@ -991,6 +1107,8 @@ class SqlDelegate:
                             "pending_cost 增量事件身份冲突："
                             f"{task_id}/{cost_key}/{event['event_key']}"
                         )
+                    continue
+                if event["event_key"] in settled_keys:
                     continue
                 await s.execute(
                     self._insert_cls(self._db.dialect)(pce_t).values(

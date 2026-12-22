@@ -738,7 +738,9 @@ async def _embedding_loop() -> None:
         except Exception as exc:
             logger.warning("embedding sweep failed", exc_info=True)
             if _audit is not None:
-                await _audit.write("embedding_sweep_failed", error=type(exc).__name__)
+                await _audit.write(
+                    "embedding_sweep_failed", error_type=type(exc).__name__
+                )
 
 
 async def _health_digest_loop() -> None:

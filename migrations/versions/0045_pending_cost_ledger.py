@@ -585,6 +585,7 @@ def _backfill_events(bind: Any, now: datetime) -> None:
                 ).append(dict(item))
         inserts: list[dict[str, Any]] = []
         updates: list[tuple[str, str, str]] = []
+        row_updates: list[dict[str, Any]] = []
         deletes: list[tuple[str, str]] = []
         for row in rows:
             task_id = str(row["task_id"])
@@ -606,6 +607,76 @@ def _backfill_events(bind: Any, now: datetime) -> None:
                 if totals == expected:
                     if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
                         updates.append((task_id, charge_key, chat_id))
+                    continue
+                canonical_key = _event_key(
+                    charge_key, expected[0], expected[1], expected[2]
+                )
+                canonical_row = next(
+                    (ev for ev in event_rows if str(ev["event_key"]) == canonical_key),
+                    None,
+                )
+                if canonical_row is not None:
+                    others = [ev for ev in event_rows if ev is not canonical_row]
+                    other_totals = (
+                        sum(max(0, int(ev["tokens"] or 0)) for ev in others),
+                        sum(max(0, int(ev["cache_read"] or 0)) for ev in others),
+                        sum(max(0, int(ev["cache_creation"] or 0)) for ev in others),
+                    )
+                    if all(
+                        expected[index] >= other_totals[index] for index in range(3)
+                    ):
+                        target = tuple(
+                            expected[index] - other_totals[index] for index in range(3)
+                        )
+                        current = (
+                            max(0, int(canonical_row["tokens"] or 0)),
+                            max(0, int(canonical_row["cache_read"] or 0)),
+                            max(0, int(canonical_row["cache_creation"] or 0)),
+                        )
+                        if current != target:
+                            row_updates.append(
+                                {
+                                    "task_id": task_id,
+                                    "charge_key": charge_key,
+                                    "event_key": canonical_key,
+                                    "tokens": target[0],
+                                    "cache_read": target[1],
+                                    "cache_creation": target[2],
+                                }
+                            )
+                        if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                            updates.append((task_id, charge_key, chat_id))
+                        continue
+                if all(totals[index] <= expected[index] for index in range(3)):
+                    if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                        updates.append((task_id, charge_key, chat_id))
+                    residual = tuple(
+                        expected[index] - totals[index] for index in range(3)
+                    )
+                    existing_keys = {str(ev["event_key"]) for ev in event_rows}
+                    residual_key = (
+                        "base"
+                        if charge_key == "base"
+                        else _event_key(
+                            charge_key, residual[0], residual[1], residual[2]
+                        )
+                    )
+                    if residual_key in existing_keys:
+                        residual_key = canonical_key
+                    inserts.append(
+                        {
+                            "task_id": task_id,
+                            "charge_key": charge_key,
+                            "event_key": residual_key,
+                            "chat_id": chat_id,
+                            "tokens": residual[0],
+                            "cache_read": residual[1],
+                            "cache_creation": residual[2],
+                            "incurred_at": _row_time(row["incurred_at"], created_at),
+                            "created_at": created_at,
+                            "updated_at": now,
+                        }
+                    )
                     continue
                 deletes.append((task_id, charge_key))
             inserts.append(
@@ -636,6 +707,19 @@ def _backfill_events(bind: Any, now: datetime) -> None:
                 .where(_PENDING_COST_EVENT.c.task_id == task_id)
                 .where(_PENDING_COST_EVENT.c.charge_key == charge_key)
                 .values(chat_id=chat_id)
+            )
+        for row_update in row_updates:
+            bind.execute(
+                _PENDING_COST_EVENT.update()
+                .where(_PENDING_COST_EVENT.c.task_id == row_update["task_id"])
+                .where(_PENDING_COST_EVENT.c.charge_key == row_update["charge_key"])
+                .where(_PENDING_COST_EVENT.c.event_key == row_update["event_key"])
+                .values(
+                    tokens=row_update["tokens"],
+                    cache_read=row_update["cache_read"],
+                    cache_creation=row_update["cache_creation"],
+                    updated_at=now,
+                )
             )
         if inserts:
             bind.execute(_PENDING_COST_EVENT.insert(), inserts)

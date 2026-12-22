@@ -173,7 +173,12 @@ def _same_file(left: Path, right: Path) -> bool:
 
 
 def _place_without_overwrite(source: Path, destination: Path) -> None:
-    """原子创建目标，绝不覆盖合并期间活跃写入者刚生成的文件。"""
+    """原子创建目标，绝不覆盖合并期间活跃写入者刚生成的文件。
+
+    普通文件优先直接用硬链接原子占位，使源文件与目标共享同一底层文件；
+    活跃执行器继续写入源文件时，目标会一并保留新增内容。无法硬链接时
+    退回独占创建副本，并在移走源文件前复核两边一致。
+    """
     if source.is_symlink():
         try:
             os.symlink(
@@ -183,53 +188,58 @@ def _place_without_overwrite(source: Path, destination: Path) -> None:
             )
         except FileExistsError as exc:
             raise FileExistsError(f"merge conflict: {destination}") from exc
-        os.replace(destination, destination)
         if not _same_file(source, destination):
             raise FileExistsError(f"merge conflict: {destination}")
         source.unlink()
         return
-    temp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.merge")
+    linked = False
     try:
+        os.link(source, destination)
+        linked = True
+    except FileExistsError as exc:
+        raise FileExistsError(f"merge conflict: {destination}") from exc
+    except OSError:
+        linked = False
+    if not linked:
+        temp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.merge")
         try:
             shutil.copy2(source, temp)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
             try:
-                os.link(temp, destination)
+                fd = os.open(destination, flags)
             except FileExistsError as exc:
                 raise FileExistsError(f"merge conflict: {destination}") from exc
-            except OSError:
-                # 某些文件系统不支持硬链接；用独占创建保留“不覆盖”语义。
-                flags = (
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-                )
-                try:
-                    fd = os.open(destination, flags)
-                except FileExistsError as exc:
-                    raise FileExistsError(f"merge conflict: {destination}") from exc
-                try:
-                    with (
-                        os.fdopen(fd, "wb") as target_file,
-                        temp.open("rb") as src_file,
-                    ):
-                        shutil.copyfileobj(src_file, target_file)
-                    with suppress(OSError):
-                        shutil.copystat(temp, destination)
-                except BaseException:
-                    with suppress(OSError):
-                        destination.unlink()
-                    raise
+            try:
+                with (
+                    os.fdopen(fd, "wb") as target_file,
+                    temp.open("rb") as src_file,
+                ):
+                    shutil.copyfileobj(src_file, target_file)
+                with suppress(OSError):
+                    shutil.copystat(temp, destination)
+            except BaseException:
+                with suppress(OSError):
+                    destination.unlink()
+                raise
         finally:
             with suppress(OSError):
                 temp.unlink()
-        # 目标已原子占位；在移走源文件前复核目标是否被活跃写入者替换，
-        # 冲突时两边内容都保留并报错。replace 目标自身不改变已创建文件。
-        os.replace(destination, destination)
-        if not _same_file(source, destination):
+        hold = source.with_name(f".{source.name}.{uuid.uuid4().hex}.merged")
+        os.replace(source, hold)
+        for _ in range(3):
+            shutil.copy2(hold, destination)
+            if _same_file(hold, destination) and _same_file(hold, destination):
+                break
+        else:
             raise FileExistsError(f"merge conflict: {destination}")
-        source.unlink()
-    except BaseException:
-        with suppress(OSError):
-            temp.unlink()
-        raise
+        hold.unlink()
+        return
+    # 目标已原子占位；在移走源文件前复核目标是否被活跃写入者替换，
+    # 冲突时两边内容都保留并报错。硬链接模式下源文件后续原地写入同样
+    # 会落入目标文件，不会在删除源路径时丢失新增内容。
+    if not _same_file(source, destination):
+        raise FileExistsError(f"merge conflict: {destination}")
+    source.unlink()
 
 
 def _merge_tree(source: Path, target: Path) -> None:
