@@ -254,6 +254,7 @@ class SqlDelegate:
         cost_cache_read: int | None = None,
         cost_cache_creation: int | None = None,
         cost_key: str = "base",
+        cost_incurred_at: datetime | None = None,
         now: datetime | None = None,
         session: AsyncSession | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
@@ -311,7 +312,7 @@ class SqlDelegate:
                         tokens=max(0, cost_tokens),
                         cache_read=max(0, cost_cache_read or 0),
                         cache_creation=max(0, cost_cache_creation or 0),
-                        incurred_at=at,
+                        incurred_at=cost_incurred_at or at,
                     )
             return changed
 
@@ -353,6 +354,41 @@ class SqlDelegate:
         async with self._db.session() as s:
             rows = (await s.execute(query)).mappings().all()
         return [dict(row) for row in rows]
+
+    async def lock_pending_entry(
+        self,
+        task_id: str,
+        charge_key: str,
+        *,
+        session: AsyncSession,
+    ) -> dict[str, Any] | None:
+        row = (
+            (
+                await session.execute(
+                    select(pc_t)
+                    .where(pc_t.c.task_id == task_id)
+                    .where(pc_t.c.charge_key == charge_key)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row else None
+
+    async def clear_pending_columns(
+        self, task_id: str, *, session: AsyncSession
+    ) -> None:
+        await session.execute(
+            update(t)
+            .where(t.c.id == task_id)
+            .values(
+                cost_tokens=None,
+                cost_cache_read=None,
+                cost_cache_creation=None,
+                updated_at=datetime.now(UTC),
+            )
+        )
 
     async def _replace_pending_entry(
         self,
@@ -500,47 +536,60 @@ class SqlDelegate:
         tokens = max(0, tokens)
         cache_read = max(0, cache_read)
         cache_creation = max(0, cache_creation)
-        stmt = (
-            update(t)
-            .where(t.c.id == task_id)
-            .values(
-                cost_tokens=func.coalesce(t.c.cost_tokens, 0) + tokens,
-                cost_cache_read=func.coalesce(t.c.cost_cache_read, 0) + cache_read,
-                cost_cache_creation=func.coalesce(t.c.cost_cache_creation, 0)
-                + cache_creation,
-                updated_at=datetime.now(UTC),
-            )
-        )
+        requested = (tokens, cache_read, cache_creation)
         async with self._db.transaction() as s:
-            await s.execute(stmt)
             row = (
-                (await s.execute(select(t.c.chat_id).where(t.c.id == task_id)))
-                .mappings()
-                .first()
-            )
-            resolved_chat = str(row["chat_id"]) if row is not None else chat_id
-            if resolved_chat is None:
-                return False
-            existing = (
                 (
                     await s.execute(
-                        select(pc_t)
-                        .where(pc_t.c.task_id == task_id)
-                        .where(pc_t.c.charge_key == cost_key)
+                        select(t.c.chat_id).where(t.c.id == task_id).with_for_update()
                     )
                 )
                 .mappings()
                 .first()
             )
+            delegate_chat = str(row["chat_id"]) if row is not None else None
+            existing = await self.lock_pending_entry(task_id, cost_key, session=s)
             base = existing or {}
+            existing_values = (
+                int(base.get("tokens") or 0),
+                int(base.get("cache_read") or 0),
+                int(base.get("cache_creation") or 0),
+            )
+            resolved_chat = (
+                delegate_chat
+                if delegate_chat is not None
+                else chat_id
+                if chat_id is not None
+                else str(base["chat_id"])
+                if existing is not None
+                else None
+            )
+            if resolved_chat is None:
+                return False
+            if existing is not None and existing_values == requested:
+                # 同任务同键同载荷视为事件重放：不再累加委托镜像或台账。
+                return True
+            if row is not None:
+                await s.execute(
+                    update(t)
+                    .where(t.c.id == task_id)
+                    .values(
+                        cost_tokens=func.coalesce(t.c.cost_tokens, 0) + tokens,
+                        cost_cache_read=func.coalesce(t.c.cost_cache_read, 0)
+                        + cache_read,
+                        cost_cache_creation=func.coalesce(t.c.cost_cache_creation, 0)
+                        + cache_creation,
+                        updated_at=datetime.now(UTC),
+                    )
+                )
             await self._replace_pending_entry(
                 s,
                 task_id=task_id,
                 charge_key=cost_key,
                 chat_id=resolved_chat,
-                tokens=int(base.get("tokens") or 0) + tokens,
-                cache_read=int(base.get("cache_read") or 0) + cache_read,
-                cache_creation=int(base.get("cache_creation") or 0) + cache_creation,
+                tokens=existing_values[0] + tokens,
+                cache_read=existing_values[1] + cache_read,
+                cache_creation=existing_values[2] + cache_creation,
                 incurred_at=(
                     existing.get("incurred_at")
                     if existing is not None and existing.get("incurred_at") is not None
