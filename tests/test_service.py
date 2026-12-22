@@ -8510,3 +8510,42 @@ async def test_memory_failure_without_observed_at_cannot_override_newer_journal(
     assert selection.source == "journal"
     assert selection.completion is not None
     assert selection.completion.round_id == "round-new"
+
+
+async def test_missing_observed_at_stage_cannot_override_explicit_journal() -> None:
+    from dxkuma_agent.storage.job_outcomes import JobRecovery, SqlJobOutcomes
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-missing-observed-stage-journal"
+    outcomes = SqlJobOutcomes(db)
+    try:
+        assert await outcomes.journal_pending(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-new",
+            pending_outcome="silent",
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        staged = await outcomes.stage(
+            JobRecovery(
+                job_id=job_id,
+                chat_id=chat_id,
+                round_id="round-old",
+                outcome="pending",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        selection = await outcomes.current_recovery(job_id)
+        stored = await outcomes.get(job_id)
+    finally:
+        await db.dispose()
+    assert staged is False
+    assert stored is None
+    assert selection.source == "journal"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-new"

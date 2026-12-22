@@ -471,6 +471,8 @@ class SqlJobOutcomes:
         async with self._db.transaction() as s:
             if not await self._guard_write(s, guard):
                 return False
+            if not await self._accept_recoverable_identity(s, rec, check_started=False):
+                return False
             existing = (
                 (
                     await s.execute(
@@ -484,12 +486,12 @@ class SqlJobOutcomes:
             )
             values = self._completion_values(rec)
             if existing is None:
-                now = datetime.now(UTC)
+                now = rec.observed_at or datetime.now(UTC)
                 await s.execute(
                     jc_t.insert().values(
                         job_id=rec.job_id,
                         created_at=now,
-                        updated_at=now,
+                        updated_at=datetime.now(UTC),
                         **values,
                     )
                 )
@@ -501,7 +503,7 @@ class SqlJobOutcomes:
             update_values = dict(values)
             if existing["round_id"] != rec.round_id:
                 # 同一恢复行改用新执行轮次时，来源时点随身份一起更新。
-                update_values["created_at"] = now
+                update_values["created_at"] = rec.observed_at or now
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -918,7 +920,11 @@ class SqlJobOutcomes:
         return (await self.recovery_state(job_id, session)).uncertain
 
     async def _accept_recoverable_identity(
-        self, s: AsyncSession, recovery: JobRecovery
+        self,
+        s: AsyncSession,
+        recovery: JobRecovery,
+        *,
+        check_started: bool = True,
     ) -> bool:
         """可恢复写入必须在写入事务内核对待持久化 started/journal 身份。
 
@@ -944,7 +950,7 @@ class SqlJobOutcomes:
         if row is None:
             return True
         current = await read_forget_version_in(s, recovery.chat_id)
-        if row["started_at"] is not None:
+        if check_started and row["started_at"] is not None:
             version = _source_version(row["started_forget_version"], current)
             if version is not None and row["started_round_id"] != recovery.round_id:
                 return False
