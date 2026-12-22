@@ -43,17 +43,21 @@ def _cost_id(task_id: str | None, cost_key: str | None) -> str:
 
 
 def _configured_timezone():
-    name = os.environ.get("DXKUMA_TIMEZONE") or os.environ.get("TZ")
-    if name:
-        try:
-            return ZoneInfo(name)
-        except ZoneInfoNotFoundError, ValueError:
-            pass
+    for name in ("DXKUMA_TIMEZONE", "TZ"):
+        value = os.environ.get(name)
+        if value:
+            try:
+                return ZoneInfo(value)
+            except (ZoneInfoNotFoundError, ValueError) as err:
+                raise ValueError(f"无效的 {name} 时区配置：{value}") from err
     return datetime.now(UTC).astimezone().tzinfo
 
 
 def _window_bounds(days: float) -> tuple[datetime, datetime | None]:
-    """自然日窗口按配置时区/进程本地时区计算 [今日 00:00, 明日 00:00)。"""
+    """自然日窗口按配置时区/进程本地时区计算 [今日 00:00, 明日 00:00)。
+
+    日窗口上界不越过当前时刻，同一天内尚未发生的记录不计入。
+    """
     now = datetime.now(UTC)
     if days == 1.0:
         tz = _configured_timezone()
@@ -62,12 +66,8 @@ def _window_bounds(days: float) -> tuple[datetime, datetime | None]:
         end_local = datetime.combine(
             local.date() + timedelta(days=1), time.min, tzinfo=tz
         )
-        return start_local.astimezone(UTC), end_local.astimezone(UTC)
+        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), now)
     return now - timedelta(days=days), None
-
-
-def _window_start(days: float) -> datetime:
-    return _window_bounds(days)[0]
 
 
 def _utc(value: datetime) -> datetime:

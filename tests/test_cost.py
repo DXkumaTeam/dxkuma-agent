@@ -207,7 +207,8 @@ async def test_day_window_keeps_dst_length(monkeypatch, cost: SqlCost) -> None:
     import dxkuma_agent.storage.cost as cost_mod
     from dxkuma_agent.storage.tables import cost as cost_t
 
-    fixed = datetime(2026, 3, 8, 12, 0, tzinfo=UTC)
+    # 纽约 3 月 8 日 23:59:30（EDT），当天窗口上界同时被当前时刻截断。
+    fixed = datetime(2026, 3, 9, 3, 59, 30, tzinfo=UTC)
     monkeypatch.setenv("DXKUMA_TIMEZONE", "America/New_York")
 
     class FixedDateTime(datetime):
@@ -233,3 +234,56 @@ async def test_day_window_keeps_dst_length(monkeypatch, cost: SqlCost) -> None:
                 update(cost_t).where(cost_t.c.id == row_id).values(created_at=stamp)
             )
     assert await cost.used("reply") == pytest.approx(2)
+
+
+async def test_day_window_excludes_future_records_same_day(
+    monkeypatch, cost: SqlCost
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    import dxkuma_agent.storage.cost as cost_mod
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    fixed = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    monkeypatch.setenv("DXKUMA_TIMEZONE", "Asia/Shanghai")
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(cost_mod, "datetime", FixedDateTime)
+    await cost.add("delegate", chat_id="c", task_id="future", amount=4)
+    async with cost._db.session() as s:
+        await s.execute(
+            update(cost_t)
+            .where(cost_t.c.task_id == "future")
+            .values(created_at=fixed + timedelta(seconds=20))
+        )
+    assert await cost.used("delegate") == 0
+    assert await cost.over("delegate", 3) is False
+
+
+@pytest.mark.parametrize(
+    "variables",
+    [
+        {"DXKUMA_TIMEZONE": "Not/AZone"},
+        {"DXKUMA_TIMEZONE": "asia/shanghai"},
+        {"TZ": "Not/AZone"},
+    ],
+)
+async def test_invalid_configured_timezone_fails_explicitly(
+    monkeypatch, variables
+) -> None:
+    import dxkuma_agent.storage.cost as cost_mod
+
+    for name in ("DXKUMA_TIMEZONE", "TZ"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    if "DXKUMA_TIMEZONE" in variables and "TZ" not in variables:
+        monkeypatch.setenv("TZ", "America/New_York")
+    with pytest.raises(ValueError, match="时区"):
+        cost_mod._window_bounds(1.0)
