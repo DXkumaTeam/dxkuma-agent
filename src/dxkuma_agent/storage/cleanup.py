@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import sqlite3
 import tempfile
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -95,6 +97,27 @@ from dxkuma_agent.storage.tables import (
 )
 
 _GC_COLLECT_BATCHES = 8
+
+logger = logging.getLogger(__name__)
+
+CANDIDATE_CLOSE_TIMEOUT_SECONDS = 10.0
+_DEFAULT_CANDIDATE_CLOSE_TIMEOUT = CANDIDATE_CLOSE_TIMEOUT_SECONDS
+# 兼容不同调用方对关闭总时限常量的命名；实际生效值在运行时读取。
+CANDIDATE_CLOSE_TIMEOUT = CANDIDATE_CLOSE_TIMEOUT_SECONDS
+CLEANUP_CANDIDATE_CLOSE_TIMEOUT_SECONDS = CANDIDATE_CLOSE_TIMEOUT_SECONDS
+
+
+def _candidate_close_timeout() -> float:
+    timeout = CANDIDATE_CLOSE_TIMEOUT_SECONDS
+    for name in (
+        "CANDIDATE_CLOSE_TIMEOUT",
+        "CLEANUP_CANDIDATE_CLOSE_TIMEOUT_SECONDS",
+    ):
+        value = globals().get(name)
+        if value is not None and value != _DEFAULT_CANDIDATE_CLOSE_TIMEOUT:
+            timeout = float(value)
+    return max(0.01, float(timeout))
+
 
 SHORT_TABLES = (
     sent_t,
@@ -454,18 +477,37 @@ class _CandidateStore:
             self._count = 0
 
 
+def _consume_task_error(task: asyncio.Task[Any]) -> None:
+    if task.cancelled():
+        return
+    with suppress(BaseException):
+        task.exception()
+
+
 async def _close_candidates_async(candidates: _CandidateStore) -> None:
-    """在工作线程关闭索引，即使外层已被取消也等关闭完成再传播结果。"""
+    """在工作线程关闭索引，等待有总时限，外层取消后也不无限等待。"""
     task = asyncio.create_task(asyncio.to_thread(candidates.close))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _candidate_close_timeout()
     interrupted: asyncio.CancelledError | None = None
+    timed_out = False
     while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            timed_out = True
+            break
         try:
-            await asyncio.wait({task}, timeout=5.0)
+            await asyncio.wait({task}, timeout=min(remaining, 5.0))
         except asyncio.CancelledError as exc:
             interrupted = exc
             continue
-    if task.cancelled():
-        error: BaseException | None = asyncio.CancelledError()
+    if timed_out:
+        error: BaseException | None = TimeoutError("candidate index close timed out")
+        if not task.done():
+            task.cancel()
+        task.add_done_callback(_consume_task_error)
+    elif task.cancelled():
+        error = asyncio.CancelledError()
     else:
         error = task.exception()
     if interrupted is not None:
@@ -644,6 +686,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
     removed = 0
 
     candidates = _CandidateStore()
+    primary_error: BaseException | None = None
     try:
         after_chat: str | None = None
         after_key: str | None = None
@@ -766,5 +809,23 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         for point in archive_ids:
             await vectors.delete("checkpoint", point)
         return removed
+    except BaseException as body_error:
+        primary_error = body_error
+        raise
     finally:
-        await _close_candidates_async(candidates)
+        try:
+            await _close_candidates_async(candidates)
+        except BaseException as close_error:
+            if primary_error is not None:
+                note = (
+                    "candidate index close also failed: "
+                    f"{type(close_error).__name__}: {close_error}"
+                )
+                with suppress(Exception):
+                    primary_error.add_note(note)
+                logger.warning(
+                    "cleanup candidate index close failed after cleanup error: %s",
+                    note,
+                )
+            else:
+                raise

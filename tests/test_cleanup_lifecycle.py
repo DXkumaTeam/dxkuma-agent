@@ -45,3 +45,69 @@ async def test_cleanup_surfaces_candidate_index_close_failure(monkeypatch) -> No
             await cleanup_mod.cleanup(db, NoopVectors())
     finally:
         await db.dispose()
+
+
+async def test_cleanup_candidate_close_wait_has_total_timeout(monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    from dxkuma_agent.storage import cleanup as cleanup_mod
+    from dxkuma_agent.storage.engine import Database
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_close(self) -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(cleanup_mod._CandidateStore, "close", blocking_close)
+    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 0.05)
+    try:
+        with pytest.raises(TimeoutError, match="candidate index close timed out"):
+            await asyncio.wait_for(cleanup_mod.cleanup(db, NoopVectors()), timeout=2)
+        assert entered.is_set()
+    finally:
+        release.set()
+        await db.dispose()
+
+
+async def test_cleanup_keeps_body_error_when_close_also_fails(
+    monkeypatch, caplog
+) -> None:
+    import logging
+
+    from dxkuma_agent.storage import cleanup as cleanup_mod
+    from dxkuma_agent.storage.engine import Database
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+
+    async def failing_page(*args, **kwargs):
+        raise RuntimeError("cleanup body failed")
+
+    def failing_close(self) -> None:
+        raise OSError("candidate close failed too")
+
+    monkeypatch.setattr(cleanup_mod, "_legacy_sent_page", failing_page)
+    monkeypatch.setattr(cleanup_mod._CandidateStore, "close", failing_close)
+    try:
+        with caplog.at_level(logging.WARNING, logger=cleanup_mod.__name__):
+            with pytest.raises(RuntimeError, match="cleanup body failed") as caught:
+                await cleanup_mod.cleanup(db, NoopVectors())
+        notes = getattr(caught.value, "__notes__", [])
+        assert any("candidate close failed too" in note for note in notes)
+        assert any(
+            "close failed after cleanup error" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        await db.dispose()
