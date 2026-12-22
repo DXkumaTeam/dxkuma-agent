@@ -62,3 +62,10 @@
 - 模块：`presence/status.py`
 - 测试：`tests/presence/test_status.py`
 - 迁移门：4
+
+## 更新（2026-12-22，用户口令）：poke 改走环境路径
+
+用户当日口令：把 `to_me` poke 也算成环境而非唤醒。正文中把 poke 与回应表情并列为
+`interaction`/reactive“直接命中、期待即时回应”场景的描述，仅对 reaction 命中本人继续
+成立；poke（含戳本人）现走 `environment_tick` 环境路径，不再走 reactive（见
+ADR-0014/0029/0030 2026-12-22 更新）。本节为现状同步，不改写原决策句。
