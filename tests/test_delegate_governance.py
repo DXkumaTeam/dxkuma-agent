@@ -2869,3 +2869,419 @@ async def test_delegate_done_cost_records_task_id(tmp_path) -> None:
     assert used == 9
     assert len(rows) == 2
     assert all(item.get("task_id") == task_id for item in rows)
+
+
+async def test_remote_cancel_is_consumed_while_heartbeat_read_blocks_and_swallows(
+    monkeypatch, tmp_path
+) -> None:
+    import time
+
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage import delegate as delegate_mod
+
+    monkeypatch.setattr(delegate_mod, "DELEGATE_LEASE_SECONDS", 1.0)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.01)
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cancel-blocked.db'}")
+    await db.create_all()
+
+    blocker = asyncio.Event()
+    reading = asyncio.Event()
+    block_reads = [False]
+
+    class BlockingRead(SqlDelegate):
+        async def by_id(self, task_id: str) -> dict | None:
+            if block_reads[0]:
+                reading.set()
+                try:
+                    await blocker.wait()
+                except asyncio.CancelledError:
+                    await blocker.wait()
+            return await super().by_id(task_id)
+
+    store_a = BlockingRead(db)
+    store_b = SqlDelegate(db)
+    started = asyncio.Event()
+
+    async def run(prompt: str, chat_id: str) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    first = Delegator(store_a, SqlCallbacks(db), run)
+    try:
+        task_id = await first.start("c", "a")
+        assert task_id is not None
+        block_reads[0] = True
+        local_task = first._tasks["c"]
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        assert await store_b.request_cancel(task_id) is True
+        assert (
+            await store_b.renew(
+                task_id,
+                first._instance_id,
+                lease_until=datetime.now(UTC) + timedelta(seconds=1),
+            )
+            is False
+        )
+        started_at = time.monotonic()
+        row = await store_b.by_id(task_id)
+        while (
+            row is not None
+            and row["state"] == "running"
+            and time.monotonic() - started_at < 2.0
+        ):
+            await asyncio.sleep(0.01)
+            row = await store_b.by_id(task_id)
+        elapsed = time.monotonic() - started_at
+        await asyncio.wait_for(local_task, timeout=3.0)
+    finally:
+        release = blocker
+        release.set()
+        if first._tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*list(first._tasks.values()), return_exceptions=True),
+                timeout=5,
+            )
+        await db.dispose()
+    assert elapsed < 1.5
+    assert row is not None and row["state"] == "cancelled"
+
+
+async def test_delegate_late_result_during_initial_cost_charge_charges_delta(
+    monkeypatch, tmp_path
+) -> None:
+    import dxkuma_agent.runner.delegator as delegator_mod
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-race.db'}")
+    await db.create_all()
+    created = asyncio.Event()
+    after_message = asyncio.Event()
+    release_result = asyncio.Event()
+    charging = asyncio.Event()
+    release_charge = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self, usage: dict[str, int]) -> None:
+            self.usage = usage
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            pass
+
+        def receive_response(self):
+            async def stream():
+                yield FakeMessage({"input_tokens": 6})
+                after_message.set()
+                await release_result.wait()
+                yield FakeMessage({"input_tokens": 9})
+
+            return stream()
+
+    class BlockingCost(SqlCost):
+        async def add(self, pool: str, **kwargs) -> None:
+            if pool == "delegate" and kwargs.get("tokens"):
+                charging.set()
+                await release_charge.wait()
+            await super().add(pool, **kwargs)
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    monkeypatch.setattr(delegator_mod, "SDK_INTERRUPT_TIMEOUT", 0.04, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_RESULT_DRAIN_TIMEOUT", 0.04, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_READER_CANCEL_TIMEOUT", 0.04, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_LATE_RESULT_TIMEOUT", 1.0, raising=False)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    cost = BlockingCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), runner, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(created.wait(), timeout=5)
+        await asyncio.wait_for(after_message.wait(), timeout=5)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        cancel_task = asyncio.create_task(delegator.cancel("c"))
+        await asyncio.wait_for(charging.wait(), timeout=5)
+        release_result.set()
+        await asyncio.sleep(0.2)
+        release_charge.set()
+        status = await asyncio.wait_for(cancel_task, timeout=5)
+        for _ in range(200):
+            if await cost.used_tokens("delegate") == 15:
+                break
+            await asyncio.sleep(0.01)
+        pending = list(getattr(delegator, "_late_tasks", ()))
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        used = await cost.used_tokens("delegate")
+    finally:
+        release_result.set()
+        release_charge.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        late_tasks = list(getattr(delegator, "_late_tasks", ()))
+        if late_tasks:
+            await asyncio.gather(*late_tasks, return_exceptions=True)
+        await db.dispose()
+    assert status == "cancelled"
+    assert used == 15
+
+
+async def test_delegate_cost_commit_confirmation_loss_does_not_duplicate(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-lost-ack.db'}")
+    await db.create_all()
+
+    class LostCommitCost(SqlCost):
+        lost = False
+
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens") and not self.lost:
+                self.lost = True
+                await super().add(pool, **kwargs)
+                raise RuntimeError("commit confirmation lost")
+            await super().add(pool, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42, cache_read=5, cache_creation=3)
+
+    cost = LostCommitCost(db)
+    delegator = Delegator(SqlDelegate(db), SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        row = await SqlDelegate(db).by_id(task_id)
+        assert await delegator.flush_pending_callbacks("c") == 1
+        assert await delegator.flush_pending_callbacks("c") == 0
+        used = await cost.used_tokens("delegate")
+        recovered = await SqlDelegate(db).by_id(task_id)
+        async with db.session() as s:
+            from sqlalchemy import select
+
+            from dxkuma_agent.storage.tables import cost as cost_t
+
+            rows = [
+                dict(item)
+                for item in (await s.execute(select(cost_t))).mappings().all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None and row["state"] == "callback_pending"
+    assert recovered is not None and recovered["state"] == "done"
+    assert used == 42
+    usage_rows = [item for item in rows if item["tokens"]]
+    assert len(usage_rows) == 1
+    assert (
+        usage_rows[0]["tokens"],
+        usage_rows[0]["cache_read_tokens"],
+        usage_rows[0]["cache_creation_tokens"],
+    ) == (42, 5, 3)
+
+
+async def test_forget_keeps_pending_cost_ledger_and_compensates(tmp_path) -> None:
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.cost import SqlCost
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-forget.db'}")
+    await db.create_all()
+
+    class FailingCost(SqlCost):
+        fail = True
+
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens") and self.fail:
+                raise RuntimeError("cost down")
+            await super().add(pool, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42, cache_read=5, cache_creation=3)
+
+    cost = FailingCost(db)
+    store = SqlDelegate(db)
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(delegator._tasks["c"], timeout=5)
+        await asyncio.sleep(0)
+        row = await store.by_id(task_id)
+        has_ledger = hasattr(store, "pending_cost_entries")
+        before_entries = (
+            await store.pending_cost_entries(task_id=task_id) if has_ledger else None
+        )
+        await forget_chat(db, NoopVectors(), "c")
+        after_forget = await store.by_id(task_id)
+        cost.fail = False
+        delivered = await delegator.flush_pending_callbacks()
+        used = await cost.used_tokens("delegate")
+        remaining = (
+            await store.pending_cost_entries(task_id=task_id) if has_ledger else None
+        )
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert row is not None and row["state"] == "callback_pending"
+    assert after_forget is None
+    assert delivered == 0
+    assert used == 42
+    if before_entries is not None:
+        assert len(before_entries) == 1
+        assert before_entries[0]["tokens"] == 42
+        assert remaining == []
+
+
+async def test_late_pending_cost_after_forget_and_zero_pending_entries_clear(
+    tmp_path,
+) -> None:
+    from sqlalchemy import update
+
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import delegate_task as dt_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-pending-edge.db'}")
+    await db.create_all()
+    cost = SqlCost(db)
+    store = SqlDelegate(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 0)
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        forgotten_id = await store.create("c", "旧任务")
+        await store.finish(forgotten_id, state="done", result="ok")
+        await forget_chat(db, NoopVectors(), "c")
+        assert await store.add_pending_cost(
+            forgotten_id, tokens=9, chat_id="c", cost_key="late"
+        )
+        zero_id = await store.create("z", "零值")
+        assert await store.finish(
+            zero_id,
+            state="done",
+            result="ok",
+            cost_tokens=0,
+            cost_cache_read=0,
+            cost_cache_creation=0,
+        )
+        legacy_id = await store.create("legacy", "旧行")
+        assert await store.finish(legacy_id, state="done", result="ok")
+        async with db.session() as s:
+            await s.execute(
+                update(dt_t)
+                .where(dt_t.c.id == legacy_id)
+                .values(cost_tokens=0, cost_cache_read=0, cost_cache_creation=0)
+            )
+        await delegator.flush_pending_callbacks()
+        used = await cost.used_tokens("delegate")
+        zero_row = await store.by_id(zero_id)
+        legacy_row = await store.by_id(legacy_id)
+        entries = await store.pending_cost_entries()
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert used == 9
+    assert zero_row is not None
+    assert (
+        zero_row["cost_tokens"],
+        zero_row["cost_cache_read"],
+        zero_row["cost_cache_creation"],
+    ) == (None, None, None)
+    assert legacy_row is not None
+    assert (
+        legacy_row["cost_tokens"],
+        legacy_row["cost_cache_read"],
+        legacy_row["cost_cache_creation"],
+    ) == (None, None, None)
+    assert entries == []
+
+
+async def test_pending_cost_compensation_keeps_incurred_day(tmp_path) -> None:
+    from datetime import UTC
+
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cost-day.db'}")
+    await db.create_all()
+    cost = SqlCost(db)
+    store = SqlDelegate(db)
+    yesterday = datetime.now(UTC) - timedelta(days=2)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 0)
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await store.create("c", "跨日")
+        assert await store.finish(
+            task_id,
+            state="done",
+            result="ok",
+            cost_tokens=42,
+            cost_cache_read=5,
+            cost_cache_creation=3,
+            now=yesterday,
+        )
+        await delegator.flush_pending_callbacks("c")
+        async with db.session() as s:
+            rows = [
+                dict(item)
+                for item in (
+                    await s.execute(cost_t.select().where(cost_t.c.task_id == task_id))
+                )
+                .mappings()
+                .all()
+            ]
+    finally:
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    usage = [item for item in rows if item["tokens"]]
+    assert len(usage) == 1
+    created = usage[0]["created_at"]
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    assert abs((created - yesterday).total_seconds()) < 2

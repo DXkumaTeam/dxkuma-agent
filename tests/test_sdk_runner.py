@@ -61,8 +61,11 @@ async def test_sdk_runner_interrupts_inflight_call_on_cancel(
         client = clients[0]
         await asyncio.wait_for(client.started.wait(), timeout=5)
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as caught:
             await task
+        usage_task = getattr(caught.value, "usage_task", None)
+        if usage_task is not None:
+            await usage_task
     finally:
         delegator_mod._current_generation.reset(token)
     assert client.interrupted is True
@@ -663,3 +666,156 @@ finally:
     assert shared.read_text(encoding="utf-8") == "new\nold\n"
     assert old_out.decode().strip() == "done-old"
     assert new_out.decode().strip() == "done-new"
+
+
+async def test_sdk_runner_cancel_bounded_when_interrupt_and_exit_swallow_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {"input_tokens": 3}
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.exiting = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.exit_calls = 0
+            self.closed = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            self.exit_calls += 1
+            self.exiting.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.Event().wait()
+            self.closed = True
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            self.interrupted.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.Event().wait()
+
+        def receive_response(self):
+            async def stream():
+                await self.interrupted.wait()
+                yield FakeMessage()
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    for name in (
+        "SDK_INTERRUPT_TIMEOUT",
+        "SDK_RESULT_DRAIN_TIMEOUT",
+        "SDK_READER_CANCEL_TIMEOUT",
+        "SDK_LATE_RESULT_TIMEOUT",
+    ):
+        monkeypatch.setattr(delegator_mod, name, 0.03, raising=False)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    for _ in range(10):
+        await asyncio.sleep(0)
+    started = time.monotonic()
+    task.cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, timeout=1.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert client.exit_calls == 1
+    assert client.exiting.is_set()
+    assert getattr(caught.value, "tokens", 0) == 3
+    assert getattr(caught.value, "interrupt_ok", None) is False
+    await asyncio.sleep(0.01)
+
+
+async def test_sdk_runner_late_settlement_bounds_reader_and_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    clients: list[FakeClient] = []
+    created = asyncio.Event()
+
+    class FakeMessage:
+        def __init__(self) -> None:
+            self.usage = {"input_tokens": 5, "output_tokens": 4}
+            self.content: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, options) -> None:
+            self.started = asyncio.Event()
+            self.closed = False
+            clients.append(self)
+            created.set()
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *exc: object) -> bool:
+            self.closed = True
+            return False
+
+        async def query(self, prompt: str) -> None:
+            pass
+
+        async def interrupt(self) -> None:
+            pass
+
+        def receive_response(self):
+            async def stream():
+                yield FakeMessage()
+                self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.Event().wait()
+
+            return stream()
+
+    monkeypatch.setattr(delegator_mod, "ClaudeSDKClient", FakeClient)
+    for name in (
+        "SDK_INTERRUPT_TIMEOUT",
+        "SDK_RESULT_DRAIN_TIMEOUT",
+        "SDK_READER_CANCEL_TIMEOUT",
+    ):
+        monkeypatch.setattr(delegator_mod, name, 0.03, raising=False)
+    monkeypatch.setattr(delegator_mod, "SDK_LATE_RESULT_TIMEOUT", 0.2, raising=False)
+    runner = delegator_mod.sdk_runner(cc_bin="claude", model=None, sandbox=None)
+    task = asyncio.ensure_future(runner("任务", "onebot12:group:g1"))
+    await asyncio.wait_for(created.wait(), timeout=5)
+    client = clients[0]
+    await asyncio.wait_for(client.started.wait(), timeout=5)
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, timeout=1.0)
+    assert time.monotonic() - started < 0.5
+    assert client.closed is False
+    exc = caught.value
+    assert getattr(exc, "tokens", 0) == 9
+    usage_task = getattr(exc, "usage_task", None)
+    assert isinstance(usage_task, asyncio.Task)
+    await asyncio.wait_for(usage_task, timeout=1.0)
+    assert client.closed is True
+    assert getattr(exc, "result_drained", None) is False
+    assert getattr(exc, "result_error", None) is not None
