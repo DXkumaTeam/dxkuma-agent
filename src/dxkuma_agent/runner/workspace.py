@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import uuid
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
@@ -67,8 +68,65 @@ def prune(
     return removed
 
 
+def _claim_expired(
+    root: str | Path, before: datetime, protected: set[Path]
+) -> list[tuple[Path, Path, str]]:
+    base = Path(root)
+    if not base.exists():
+        return []
+    claimed: list[tuple[Path, Path, str]] = []
+    for child in base.iterdir():
+        if not child.is_dir() or child in protected:
+            continue
+        if child.name.endswith(".pruning"):
+            continue
+        try:
+            mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=before.tzinfo)
+        except OSError:
+            continue
+        if mtime >= before:
+            continue
+        tombstone = child.with_name(f".{child.name}.{uuid.uuid4().hex[:8]}.pruning")
+        try:
+            # 先原子改名摘除旧目录，后续即使 ensure_delegate 刷新/重建同名
+            # 目录，删除的也只是这个墓碑，不会伤到新活跃目录。
+            os.replace(child, tombstone)
+        except OSError:
+            continue
+        claimed.append((child, tombstone, child.name))
+    return claimed
+
+
+def _finish_claimed(
+    claimed: list[tuple[Path, Path, str]],
+    active_names: set[str],
+) -> int:
+    removed = 0
+    for original, tombstone, name in claimed:
+        if name in active_names:
+            try:
+                if not original.exists():
+                    os.replace(tombstone, original)
+                    continue
+            except OSError:
+                pass
+            shutil.rmtree(tombstone, ignore_errors=True)
+            continue
+        shutil.rmtree(tombstone, ignore_errors=True)
+        removed += 1
+    return removed
+
+
 async def prune_active(db: Database, root: str | Path, before: datetime) -> int:
     """按数据库仍为 running 的委托行保护活跃代次工作目录（跨实例可见）。"""
     rows = await SqlDelegate(db).running()
     active = [ChatKey.parse(str(row["chat_id"])) for row in rows]
-    return await asyncio.to_thread(prune, root, before, active_chats=active)
+    protected = {path_for(root, chat) for chat in active}
+    claimed = await asyncio.to_thread(_claim_expired, root, before, protected)
+    if not claimed:
+        return 0
+    rows = await SqlDelegate(db).running()
+    active_names = {
+        path_for(root, ChatKey.parse(str(row["chat_id"]))).name for row in rows
+    }
+    return await asyncio.to_thread(_finish_claimed, claimed, active_names)

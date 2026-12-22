@@ -187,3 +187,51 @@ async def test_prune_active_deletes_directories_off_event_loop(
     assert not old.exists()
     assert idents
     assert all(ident != threading.get_ident() for ident in idents)
+
+
+async def test_prune_active_does_not_delete_concurrently_started_delegate_dir(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+    import threading
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import ensure, ensure_delegate, prune_active
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+
+    chat = ChatKey("onebot12", Scope.PRIVATE, "concurrent-start")
+    old = ensure(tmp_path, chat)
+    stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(old, (stamp, stamp))
+    entered = threading.Event()
+    release = threading.Event()
+    original = workspace_mod.shutil.rmtree
+
+    def paused_rmtree(path, ignore_errors: bool = False) -> None:
+        entered.set()
+        release.wait(timeout=5)
+        original(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(workspace_mod.shutil, "rmtree", paused_rmtree)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    try:
+        pruning = asyncio.create_task(
+            prune_active(db, tmp_path, datetime.now(UTC) - timedelta(days=30))
+        )
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        task_id = await SqlDelegate(db).create(str(chat), "新委托")
+        generation = ensure_delegate(tmp_path, chat, task_id)
+        release.set()
+        removed = await asyncio.wait_for(pruning, timeout=5)
+    finally:
+        release.set()
+        await db.dispose()
+    assert removed in {0, 1}
+    assert old.is_dir()
+    assert generation.is_dir()

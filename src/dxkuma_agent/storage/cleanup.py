@@ -6,6 +6,8 @@ import asyncio
 import gc
 import sqlite3
 import tempfile
+import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,6 +69,7 @@ from dxkuma_agent.storage.tables import (
 from dxkuma_agent.storage.tables import (
     learned_sticker as sticker_t,
 )
+from dxkuma_agent.storage.tables import pending_cost_clause
 from dxkuma_agent.storage.tables import (
     proactive_attempt as attempt_t,
 )
@@ -225,6 +228,15 @@ async def _mark_job_uncertain(
             changes["pending_outcome"] = "uncertain"
         if changes:
             changes["updated_at"] = now
+            if "round_id" in changes and changes["round_id"] != completion.get(
+                "round_id"
+            ):
+                # 清理把旧 completion 补成 journal 身份时，来源时点取自同一
+                # journal 的执行记录时间；普通 uncertain 标记不制造新执行时间。
+                journal_at = (
+                    recovery.get("journal_at") if recovery is not None else None
+                )
+                changes["created_at"] = journal_at or now
             await session.execute(
                 update(completion_t)
                 .where(completion_t.c.job_id == job_id)
@@ -323,6 +335,7 @@ class _CandidateStore:
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._conn: sqlite3.Connection | None = None
         self._count = 0
+        self._lock = threading.RLock()
 
     def __enter__(self) -> _CandidateStore:
         return self
@@ -331,30 +344,32 @@ class _CandidateStore:
         self.close()
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
-        if self._tmp is not None:
-            self._tmp.cleanup()
-            self._tmp = None
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            if self._tmp is not None:
+                self._tmp.cleanup()
+                self._tmp = None
 
     def _ensure(self) -> sqlite3.Connection:
-        if self._conn is None:
-            self._tmp = tempfile.TemporaryDirectory(prefix="dxkuma-cleanup-")
-            conn = sqlite3.connect(
-                Path(self._tmp.name) / "candidates.sqlite3",
-                check_same_thread=False,
-            )
-            conn.execute("PRAGMA journal_mode=OFF")
-            conn.execute("PRAGMA synchronous=OFF")
-            conn.execute(
-                "CREATE TABLE candidates ("
-                "key TEXT PRIMARY KEY, "
-                "expired INTEGER NOT NULL, "
-                "confirmed INTEGER NOT NULL)"
-            )
-            self._conn = conn
-        return self._conn
+        with self._lock:
+            if self._conn is None:
+                self._tmp = tempfile.TemporaryDirectory(prefix="dxkuma-cleanup-")
+                conn = sqlite3.connect(
+                    Path(self._tmp.name) / "candidates.sqlite3",
+                    check_same_thread=False,
+                )
+                conn.execute("PRAGMA journal_mode=OFF")
+                conn.execute("PRAGMA synchronous=OFF")
+                conn.execute(
+                    "CREATE TABLE candidates ("
+                    "key TEXT PRIMARY KEY, "
+                    "expired INTEGER NOT NULL, "
+                    "confirmed INTEGER NOT NULL)"
+                )
+                self._conn = conn
+            return self._conn
 
     def add_candidate(self, key: str, *, expired: bool, confirmed: bool) -> None:
         self.add_candidates([(key, expired, confirmed)])
@@ -362,69 +377,95 @@ class _CandidateStore:
     def add_candidates(self, rows: list[tuple[str, bool, bool]]) -> None:
         if not rows:
             return
-        conn = self._ensure()
-        before = conn.total_changes
-        conn.executemany(
-            "INSERT OR IGNORE INTO candidates (key, expired, confirmed) "
-            "VALUES (?, ?, ?)",
-            [(key, int(expired), int(confirmed)) for key, expired, confirmed in rows],
-        )
-        self._count += conn.total_changes - before
+        with self._lock:
+            conn = self._ensure()
+            before = conn.total_changes
+            conn.executemany(
+                "INSERT OR IGNORE INTO candidates (key, expired, confirmed) "
+                "VALUES (?, ?, ?)",
+                [
+                    (key, int(expired), int(confirmed))
+                    for key, expired, confirmed in rows
+                ],
+            )
+            self._count += conn.total_changes - before
 
     def empty(self) -> bool:
         return self._count <= 0
 
     def take_matching(self, keys: list[str]) -> list[str]:
-        if self._conn is None or self._count <= 0:
-            return []
-        conn = self._conn
-        placeholders = ",".join("?" for _ in keys)
-        rows = conn.execute(
-            f"SELECT key FROM candidates WHERE key IN ({placeholders})",
-            keys,
-        ).fetchall()
-        if not rows:
-            return []
-        matched = [row[0] for row in rows]
-        delete_placeholders = ",".join("?" for _ in matched)
-        conn.execute(
-            f"DELETE FROM candidates WHERE key IN ({delete_placeholders})",
-            matched,
-        )
-        self._count = max(0, self._count - len(matched))
-        return matched
+        with self._lock:
+            if self._conn is None or self._count <= 0:
+                return []
+            conn = self._conn
+            placeholders = ",".join("?" for _ in keys)
+            rows = conn.execute(
+                f"SELECT key FROM candidates WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+            if not rows:
+                return []
+            matched = [row[0] for row in rows]
+            delete_placeholders = ",".join("?" for _ in matched)
+            conn.execute(
+                f"DELETE FROM candidates WHERE key IN ({delete_placeholders})",
+                matched,
+            )
+            self._count = max(0, self._count - len(matched))
+            return matched
 
     def has_unconfirmed_expired(self) -> bool:
-        if self._conn is None:
-            return False
-        return (
-            self._conn.execute(
-                "SELECT 1 FROM candidates WHERE expired = 1 AND confirmed = 0 LIMIT 1"
-            ).fetchone()
-            is not None
-        )
+        with self._lock:
+            if self._conn is None:
+                return False
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM candidates WHERE expired = 1 AND confirmed = 0 "
+                    "LIMIT 1"
+                ).fetchone()
+                is not None
+            )
 
     def pop_expired(self, *, limit: int = 500) -> list[str]:
-        if self._conn is None:
-            return []
-        rows = self._conn.execute(
-            "SELECT key FROM candidates WHERE expired = 1 LIMIT ?",
-            (limit,),
-        ).fetchall()
-        keys = [row[0] for row in rows]
-        if keys:
-            placeholders = ",".join("?" for _ in keys)
-            self._conn.execute(
-                f"DELETE FROM candidates WHERE key IN ({placeholders})",
-                keys,
-            )
-            self._count = max(0, self._count - len(keys))
-        return keys
+        with self._lock:
+            if self._conn is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT key FROM candidates WHERE expired = 1 LIMIT ?",
+                (limit,),
+            ).fetchall()
+            keys = [row[0] for row in rows]
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                self._conn.execute(
+                    f"DELETE FROM candidates WHERE key IN ({placeholders})",
+                    keys,
+                )
+                self._count = max(0, self._count - len(keys))
+            return keys
 
     def clear(self) -> None:
-        if self._conn is not None:
-            self._conn.execute("DELETE FROM candidates")
-        self._count = 0
+        with self._lock:
+            if self._conn is not None:
+                self._conn.execute("DELETE FROM candidates")
+            self._count = 0
+
+
+async def _close_candidates_async(candidates: _CandidateStore) -> None:
+    """在工作线程关闭索引，即使外层已被取消也等关闭完成再传播取消。"""
+    task = asyncio.create_task(asyncio.to_thread(candidates.close))
+    interrupted: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait({task}, timeout=5.0)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+            continue
+    if not task.cancelled():
+        with suppress(BaseException):
+            task.exception()
+    if interrupted is not None:
+        raise interrupted
 
 
 @dataclass(slots=True)
@@ -527,7 +568,7 @@ async def _finish_active_chat(
         batches += 1
         if batches % _GC_COLLECT_BATCHES == 0:
             # 周期性回收异步会话循环引用，避免每批都触发全解释器 GC。
-            await asyncio.to_thread(gc.collect)
+            await asyncio.to_thread(gc.collect, 0)
     await asyncio.to_thread(state.candidates.clear)
     return removed
 
@@ -594,7 +635,8 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             active_chat_jobs.setdefault(chat_id, set()).add(job_id)
     removed = 0
 
-    with _CandidateStore() as candidates:
+    candidates = _CandidateStore()
+    try:
         after_chat: str | None = None
         after_key: str | None = None
         current_chat: str | None = None
@@ -650,7 +692,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
             await asyncio.sleep(0)
         await flush_active()
         await flush_delete()
-        await asyncio.to_thread(candidates.close)
+        await _close_candidates_async(candidates)
 
         async with db.transaction() as s:
             active_job_subq = select(scheduled_job_t.c.id).where(
@@ -675,9 +717,7 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
                     # 只删已无待办事项的旧终态行。
                     pending_retry = or_(
                         table.c.state.in_(("running", "callback_pending")),
-                        table.c.cost_tokens.is_not(None),
-                        table.c.cost_cache_read.is_not(None),
-                        table.c.cost_cache_creation.is_not(None),
+                        pending_cost_clause(table),
                     )
                     stmt = stmt.where(~pending_retry)
                 if table.name in {"job_completion", "job_recovery"}:
@@ -719,3 +759,5 @@ async def cleanup(db: Database, vectors, days: int = 30, *, max_sends: int = 4) 
         for point in archive_ids:
             await vectors.delete("checkpoint", point)
         return removed
+    finally:
+        await _close_candidates_async(candidates)
