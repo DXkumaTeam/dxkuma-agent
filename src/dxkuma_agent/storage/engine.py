@@ -6,16 +6,17 @@ import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event, inspect, text
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
-from dxkuma_agent.storage.tables import metadata
+from dxkuma_agent.storage.tables import metadata, pending_cost_clause
 
 
 def json_strict(obj: Any) -> str:
@@ -197,10 +198,181 @@ def _validate_existing_columns(conn: Connection, table: Any, columns: Any) -> No
             )
 
 
+def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
+    """SQLite 的 pending_cost 若是异常同名表，不能靠补列静默通过。"""
+    inspector = inspect(conn)
+    table = metadata.tables["pending_cost"]
+    columns = {column["name"]: column for column in inspector.get_columns(table.name)}
+    expected_names = [column.name for column in table.columns]
+    missing = [name for name in expected_names if name not in columns]
+    if missing:
+        raise RuntimeError("SQLite 表 pending_cost 缺少列：" + ", ".join(missing))
+    extra = sorted(set(columns) - set(expected_names))
+    if extra:
+        raise RuntimeError("SQLite 表 pending_cost 多出列：" + ", ".join(extra))
+    expected_types = {
+        column.name: column.type.compile(dialect=conn.dialect)
+        for column in table.columns
+    }
+    for name in expected_names:
+        actual_type = str(columns[name].get("type") or "")
+        if _sqlite_affinity(actual_type) != _sqlite_affinity(expected_types[name]):
+            raise RuntimeError(
+                f"SQLite 表 pending_cost.{name} 类型不兼容："
+                f"期望 {expected_types[name]}，实际 {actual_type}"
+            )
+        expected_nullable = bool(table.c[name].nullable)
+        if bool(columns[name].get("nullable")) != expected_nullable:
+            raise RuntimeError(
+                f"SQLite 表 pending_cost.{name} 可空性不兼容："
+                f"期望 nullable={expected_nullable}，"
+                f"实际 {columns[name].get('nullable')}"
+            )
+    for name in expected_names:
+        value = columns[name].get("default")
+        if name in {"task_id", "charge_key", "chat_id", "incurred_at"}:
+            if value is not None:
+                raise RuntimeError(
+                    f"SQLite 表 pending_cost.{name} 默认值不兼容："
+                    f"期望无默认值，实际 {value}"
+                )
+        elif name in {"tokens", "cache_read", "cache_creation"}:
+            normalized = (
+                str(value).strip().strip("'\"").split("::", 1)[0].strip("'\"")
+                if value is not None
+                else ""
+            )
+            if normalized != "0":
+                raise RuntimeError(
+                    f"SQLite 表 pending_cost.{name} 默认值不兼容：期望 0，实际 {value}"
+                )
+        elif value is None:
+            raise RuntimeError(f"SQLite 表 pending_cost.{name} 缺少默认值")
+    pk = inspector.get_pk_constraint(table.name)
+    pk_columns = list(pk.get("constrained_columns") or [])
+    if len(pk_columns) != 2 or set(pk_columns) != {"task_id", "charge_key"}:
+        raise RuntimeError(
+            "SQLite 表 pending_cost 主键不兼容："
+            f"期望 (task_id, charge_key)，实际 {pk_columns!r}"
+        )
+    indexes = inspector.get_indexes(table.name)
+    if not any(
+        list(index.get("column_names") or []) == ["chat_id"] for index in indexes
+    ):
+        raise RuntimeError("SQLite 表 pending_cost 缺少 chat_id 索引")
+
+
+def _pending_row_time(value: Any, fallback: datetime) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    return fallback
+
+
+def backfill_pending_cost(conn: Connection) -> None:
+    """把旧 delegate_task 的非 NULL 成本列幂等迁入独立台账。"""
+    delegate = metadata.tables["delegate_task"]
+    pending = metadata.tables["pending_cost"]
+    now = datetime.now(UTC)
+    last_id: str | None = None
+    batch_size = 1000
+    while True:
+        query = select(
+            delegate.c.id,
+            delegate.c.chat_id,
+            delegate.c.cost_tokens,
+            delegate.c.cost_cache_read,
+            delegate.c.cost_cache_creation,
+            delegate.c.updated_at,
+        ).where(pending_cost_clause(delegate))
+        if last_id is not None:
+            query = query.where(delegate.c.id > last_id)
+        query = query.order_by(delegate.c.id).limit(batch_size)
+        rows = conn.execute(query).mappings().all()
+        if not rows:
+            return
+        task_ids = [str(row["id"]) for row in rows]
+        existing: dict[str, list[dict[str, Any]]] = {}
+        for start in range(0, len(task_ids), 500):
+            chunk = task_ids[start : start + 500]
+            found = (
+                conn.execute(
+                    select(
+                        pending.c.task_id,
+                        pending.c.charge_key,
+                        pending.c.tokens,
+                        pending.c.cache_read,
+                        pending.c.cache_creation,
+                    ).where(pending.c.task_id.in_(chunk))
+                )
+                .mappings()
+                .all()
+            )
+            for item in found:
+                existing.setdefault(str(item["task_id"]), []).append(dict(item))
+        inserts: list[dict[str, Any]] = []
+        for row in rows:
+            task_id = str(row["id"])
+            total = (
+                max(0, int(row["cost_tokens"] or 0)),
+                max(0, int(row["cost_cache_read"] or 0)),
+                max(0, int(row["cost_cache_creation"] or 0)),
+            )
+            entries = existing.get(task_id, [])
+            base = next(
+                (item for item in entries if item["charge_key"] == "base"), None
+            )
+            other = tuple(
+                sum(
+                    max(0, int(item[column] or 0))
+                    for item in entries
+                    if item["charge_key"] != "base"
+                )
+                for column in ("tokens", "cache_read", "cache_creation")
+            )
+            expected_base = tuple(
+                max(0, total[index] - other[index]) for index in range(3)
+            )
+            if base is not None:
+                actual = (
+                    max(0, int(base["tokens"] or 0)),
+                    max(0, int(base["cache_read"] or 0)),
+                    max(0, int(base["cache_creation"] or 0)),
+                )
+                if actual != expected_base:
+                    raise RuntimeError(
+                        "pending_cost 台账与 delegate_task 不一致："
+                        f"{task_id} 期望 {expected_base}，实际 {actual}"
+                    )
+                continue
+            inserts.append(
+                {
+                    "task_id": task_id,
+                    "charge_key": "base",
+                    "chat_id": str(row["chat_id"]),
+                    "tokens": expected_base[0],
+                    "cache_read": expected_base[1],
+                    "cache_creation": expected_base[2],
+                    "incurred_at": _pending_row_time(row["updated_at"], now),
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+        if inserts:
+            conn.execute(pending.insert(), inserts)
+        last_id = str(rows[-1]["id"])
+
+
 def _create_and_upgrade_sqlite(conn: Connection) -> None:
     metadata.create_all(conn)
+    _validate_sqlite_pending_cost_shape(conn)
     _upgrade_sqlite_schema(conn)
     # 可重复、只补缺失记录的幂等回填；建表后中断也能在下次启动补齐。
+    backfill_pending_cost(conn)
     backfill_job_recovery(conn)
 
 

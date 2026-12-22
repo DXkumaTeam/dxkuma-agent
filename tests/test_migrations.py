@@ -1402,3 +1402,238 @@ def test_backfill_treats_missing_forget_row_and_bad_version_as_zero() -> None:
         ).all()
         assert rows == [("job-bad", "round-bad", 0)]
     engine.dispose()
+
+
+def _0045_delegate_ddl(cost_type: str = "INTEGER") -> str:
+    return (
+        "CREATE TABLE delegate_task ("
+        "id VARCHAR(32) PRIMARY KEY, chat_id VARCHAR(128), "
+        f"cost_tokens {cost_type}, cost_cache_read {cost_type}, "
+        f"cost_cache_creation {cost_type}, forget_version INTEGER, "
+        "updated_at DATETIME)"
+    )
+
+
+_0045_PENDING_DDL = (
+    "CREATE TABLE pending_cost ("
+    "task_id VARCHAR(64) NOT NULL, charge_key VARCHAR(32) NOT NULL, "
+    "chat_id VARCHAR(128) NOT NULL, "
+    "tokens INTEGER NOT NULL DEFAULT 0, "
+    "cache_read INTEGER NOT NULL DEFAULT 0, "
+    "cache_creation INTEGER NOT NULL DEFAULT 0, "
+    "incurred_at DATETIME, "
+    "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "PRIMARY KEY (task_id, charge_key))"
+)
+
+
+def test_0045_requires_delegate_table_and_valid_pending_shape() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="delegate_task"),
+        ):
+            migration.upgrade()
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(
+            "CREATE TABLE pending_cost (task_id VARCHAR(64) PRIMARY KEY)"
+        )
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="pending_cost"),
+        ):
+            migration.upgrade()
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(
+            "CREATE TABLE pending_cost ("
+            "task_id VARCHAR(64) NOT NULL, charge_key VARCHAR(32) NOT NULL, "
+            "chat_id VARCHAR(128) NOT NULL, "
+            "tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_read INTEGER NOT NULL DEFAULT 0, "
+            "cache_creation INTEGER NOT NULL DEFAULT 0, "
+            "incurred_at DATETIME, "
+            "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (task_id))"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="主键"),
+        ):
+            migration.upgrade()
+
+
+@pytest.mark.parametrize("cost_type", ["SMALLINT", "BIGINT", "TEXT"])
+def test_0045_rejects_non_exact_integer_delegate_columns(cost_type: str) -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl(cost_type))
+        with (
+            Operations.context(MigrationContext.configure(conn)),
+            pytest.raises(RuntimeError, match="cost_tokens"),
+        ):
+            migration.upgrade()
+    engine.dispose()
+
+
+def test_0045_existing_ledger_same_usage_skips_and_mismatch_fails() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    for mismatch in (False, True):
+        engine = sa.create_engine("sqlite://")
+        with engine.connect() as conn:
+            conn.exec_driver_sql(_0045_delegate_ddl())
+            conn.exec_driver_sql(_0045_PENDING_DDL)
+            conn.exec_driver_sql(
+                "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                    "cost_cache_read, cost_cache_creation, forget_version, "
+                    "updated_at) VALUES ('t1', 'c1', 42, 5, 3, 0, "
+                    "'2026-12-20 12:00:00')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                    "tokens, cache_read, cache_creation) VALUES "
+                    "('t1', 'base', 'c1', :tokens, 5, 3)"
+                ),
+                {"tokens": 41 if mismatch else 42},
+            )
+            with Operations.context(MigrationContext.configure(conn)):
+                if mismatch:
+                    with pytest.raises(RuntimeError, match="t1"):
+                        migration.upgrade()
+                else:
+                    migration.upgrade()
+                    rows = conn.execute(
+                        sa.text(
+                            "SELECT tokens, cache_read, cache_creation "
+                            "FROM pending_cost WHERE task_id = 't1'"
+                        )
+                    ).all()
+                    assert rows == [(42, 5, 3)]
+        engine.dispose()
+
+
+def test_0045_backfills_keyset_batches_and_roundtrips() -> None:
+    migration = _load("0045_pending_cost_ledger")
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        rows = [
+            {
+                "id": f"task-{index:05d}",
+                "tokens": index,
+                "chat": f"c{index % 3}",
+            }
+            for index in range(1205)
+        ]
+        conn.execute(
+            sa.text(
+                "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, "
+                "updated_at) VALUES (:id, :chat, :tokens, 0, 0, 0, "
+                "'2026-12-20 12:00:00')"
+            ),
+            rows,
+        )
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            count, total = conn.execute(
+                sa.text("SELECT count(*), sum(tokens) FROM pending_cost")
+            ).one()
+            assert count == 1205
+            assert total == sum(index for index in range(1205))
+            migration.downgrade()
+            assert "pending_cost" not in sa.inspect(conn).get_table_names()
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            rows = conn.execute(
+                sa.text("SELECT tokens FROM pending_cost WHERE task_id = 'task-00042'")
+            ).all()
+            assert rows == [(42,)]
+    engine.dispose()
+
+
+def test_backfill_replaces_existing_wrong_version_started_for_all_batches() -> None:
+    import json
+
+    from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
+
+    for batch_size in (1, 1000):
+        engine = sa.create_engine("sqlite://")
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE audit ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "kind VARCHAR(64) NOT NULL, chat_id VARCHAR(128), "
+                "ts DATETIME NOT NULL, payload JSON NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE chat_forget ("
+                "chat_id VARCHAR(128) PRIMARY KEY, "
+                "version INTEGER NOT NULL DEFAULT 0, "
+                "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE job_recovery ("
+                "job_id VARCHAR(64) PRIMARY KEY, chat_id VARCHAR(128) NOT NULL, "
+                "journal_round_id VARCHAR(64), journal_pending_outcome VARCHAR(32), "
+                "journal_payload JSON, journal_senders JSON, journal_profiles JSON, "
+                "journal_owner_token VARCHAR(64), journal_forget_version INTEGER, "
+                "journal_at DATETIME, started_round_id VARCHAR(64), "
+                "started_owner_token VARCHAR(64), started_forget_version INTEGER, "
+                "started_at DATETIME, created_at DATETIME, updated_at DATETIME)"
+            )
+            # 缺 chat_forget 行按当前版本 0；已有 started 却是版本 2 的历史坏状态。
+            conn.execute(
+                sa.text(
+                    "INSERT INTO job_recovery (job_id, chat_id, "
+                    "started_round_id, started_forget_version, started_at, "
+                    "created_at, updated_at) VALUES "
+                    "('j1', 'c1', 'v2', 2, '2026-12-20 12:00:00', "
+                    "'2026-12-20 12:00:00', '2026-12-20 12:00:00')"
+                )
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO audit (kind, chat_id, ts, payload) VALUES "
+                    "('job_execution_started', 'c1', '2026-12-20 13:00:00', :p)"
+                ),
+                {
+                    "p": json.dumps(
+                        {
+                            "job_id": "j1",
+                            "round_id": "r0",
+                            "forget_version": 0,
+                        }
+                    )
+                },
+            )
+            assert backfill_job_recovery(conn, batch_size=batch_size) == 0
+            row = conn.execute(
+                sa.text(
+                    "SELECT started_round_id, started_forget_version, started_at "
+                    "FROM job_recovery WHERE job_id = 'j1'"
+                )
+            ).one()
+            assert row[0] == "r0"
+            assert row[1] == 0
+            assert row[2].startswith("2026-12-20 13:00:00")
+        engine.dispose()

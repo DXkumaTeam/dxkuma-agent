@@ -2212,3 +2212,227 @@ async def test_postgres_0045_validates_columns_and_pending_cost_ledger() -> None
             await admin.execute(f'DROP SCHEMA IF EXISTS "{bad_schema}" CASCADE')
         finally:
             await admin.close()
+
+
+async def test_postgres_orphan_pending_cost_ledger_absorbs_concurrent_append(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.callbacks import SqlCallbacks
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+
+    class Vec:
+        async def delete(self, collection: str, point: object) -> None: ...
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    chat_id = f"pg-ledger-race-{uuid.uuid4().hex[:8]}"
+    task_id = f"task-{uuid.uuid4().hex[:8]}"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCost(SqlCost):
+        async def add(self, pool: str, **kwargs) -> None:
+            if pool == "delegate" and kwargs.get("tokens"):
+                entered.set()
+                await release.wait()
+            await super().add(pool, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    store = SqlDelegate(db)
+    cost = BlockingCost(db)
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        await store.create(chat_id, "旧任务")
+        row = await store.latest_running(chat_id)
+        assert row is not None
+        task_id = str(row["id"])
+        await store.finish(task_id, state="done", result="ok")
+        await forget_chat(db, Vec(), chat_id)
+        assert await store.add_pending_cost(
+            task_id, tokens=9, chat_id=chat_id, cost_key="late"
+        )
+        flush = asyncio.create_task(delegator.flush_pending_callbacks(chat_id))
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        assert await store.add_pending_cost(
+            task_id, tokens=4, chat_id=chat_id, cost_key="late"
+        )
+        during = await store.pending_cost_entries(task_id=task_id)
+        assert [(entry["tokens"], entry["charge_key"]) for entry in during] == [
+            (13, "late")
+        ]
+        release.set()
+        await asyncio.wait_for(flush, timeout=10)
+        used = await cost.used_tokens("delegate")
+        remaining = await store.pending_cost_entries(task_id=task_id)
+    finally:
+        release.set()
+        await db.dispose()
+    assert used == 13
+    assert remaining == []
+
+
+async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    names = {
+        key: f"dxkuma_r15_0045_{key}_{uuid.uuid4().hex[:6]}"
+        for key in (
+            "small",
+            "big",
+            "missing_delegate",
+            "broken_pending",
+            "match",
+            "mismatch",
+            "roundtrip",
+        )
+    }
+    admin = await asyncpg.connect(admin_url)
+    try:
+        for schema in names.values():
+            await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+
+    async def execute(schema: str, *statements: str) -> None:
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            for statement in statements:
+                await conn.execute(statement)
+        finally:
+            await conn.close()
+
+    async def prepare_legacy(schema: str, cost_type: str) -> None:
+        ok, err = await _pg_alembic("upgrade", "0042", schema)
+        assert ok, err
+        await execute(
+            schema,
+            "DROP TABLE IF EXISTS pending_cost",
+            "ALTER TABLE delegate_task DROP COLUMN IF EXISTS cost_tokens, "
+            "DROP COLUMN IF EXISTS cost_cache_read, "
+            "DROP COLUMN IF EXISTS cost_cache_creation, "
+            "DROP COLUMN IF EXISTS forget_version",
+            f"ALTER TABLE delegate_task ADD COLUMN cost_tokens {cost_type}",
+            "ALTER TABLE delegate_task ADD COLUMN cost_cache_read INTEGER",
+            "ALTER TABLE delegate_task ADD COLUMN cost_cache_creation INTEGER",
+            "ALTER TABLE delegate_task ADD COLUMN forget_version INTEGER",
+        )
+
+    try:
+        for key, cost_type in (("small", "SMALLINT"), ("big", "BIGINT")):
+            await prepare_legacy(names[key], cost_type)
+            ok, err = await _pg_alembic("upgrade", "0045", names[key])
+            assert not ok
+            assert "cost_tokens" in err
+
+        ok, err = await _pg_alembic("upgrade", "0044", names["missing_delegate"])
+        assert ok, err
+        await execute(names["missing_delegate"], "DROP TABLE delegate_task")
+        ok, err = await _pg_alembic("upgrade", "0045", names["missing_delegate"])
+        assert not ok
+        assert "delegate_task" in err
+
+        ok, err = await _pg_alembic("upgrade", "0042", names["broken_pending"])
+        assert ok, err
+        await execute(
+            names["broken_pending"],
+            "DROP TABLE pending_cost",
+            "CREATE TABLE pending_cost (task_id VARCHAR(64))",
+        )
+        ok, err = await _pg_alembic("upgrade", "0045", names["broken_pending"])
+        assert not ok
+        assert "pending_cost" in err
+
+        for key, tokens in (("match", 42), ("mismatch", 41)):
+            schema = names[key]
+            ok, err = await _pg_alembic("upgrade", "0042", schema)
+            assert ok, err
+            await execute(
+                schema,
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, "
+                "cost_tokens, cost_cache_read, cost_cache_creation, "
+                "forget_version, updated_at) VALUES "
+                "('t1', 'c1', 'p', 'done', 42, 5, 3, 0, "
+                "'2026-12-20 12:00:00+00')",
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, "
+                "tokens, cache_read, cache_creation) VALUES "
+                f"('t1', 'base', 'c1', {tokens}, 5, 3)",
+            )
+            ok, err = await _pg_alembic("upgrade", "0045", schema)
+            if key == "match":
+                assert ok, err
+                conn = await asyncpg.connect(admin_url)
+                try:
+                    await conn.execute(f'SET search_path TO "{schema}"')
+                    row = await conn.fetchrow(
+                        "SELECT tokens FROM pending_cost WHERE task_id = 't1'"
+                    )
+                finally:
+                    await conn.close()
+                assert row is not None and row["tokens"] == 42
+            else:
+                assert not ok
+                assert "t1" in err or "不一致" in err
+
+        schema = names["roundtrip"]
+        ok, err = await _pg_alembic("upgrade", "0042", schema)
+        assert ok, err
+        await execute(
+            schema,
+            "DROP TABLE IF EXISTS pending_cost",
+            "ALTER TABLE delegate_task DROP COLUMN IF EXISTS cost_tokens, "
+            "DROP COLUMN IF EXISTS cost_cache_read, "
+            "DROP COLUMN IF EXISTS cost_cache_creation, "
+            "DROP COLUMN IF EXISTS forget_version",
+            "INSERT INTO delegate_task (id, chat_id, prompt, state, updated_at) "
+            "VALUES ('t1', 'c1', 'p', 'done', '2026-12-20 12:00:00+00')",
+        )
+        ok, err = await _pg_alembic("upgrade", "0044", schema)
+        assert ok, err
+        await execute(
+            schema,
+            "UPDATE delegate_task SET cost_tokens = 42, cost_cache_read = 5, "
+            "cost_cache_creation = 3 WHERE id = 't1'",
+        )
+        ok, err = await _pg_alembic("upgrade", "0045", schema)
+        assert ok, err
+        ok, err = await _pg_alembic("downgrade", "0044", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            exists = await conn.fetchval(
+                "SELECT to_regclass('pending_cost') IS NOT NULL"
+            )
+        finally:
+            await conn.close()
+        assert exists is False
+        ok, err = await _pg_alembic("upgrade", "0045", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            row = await conn.fetchrow(
+                "SELECT tokens, cache_read, cache_creation FROM pending_cost "
+                "WHERE task_id = 't1'"
+            )
+        finally:
+            await conn.close()
+        assert row is not None
+        assert (row["tokens"], row["cache_read"], row["cache_creation"]) == (
+            42,
+            5,
+            3,
+        )
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            for schema in names.values():
+                await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()

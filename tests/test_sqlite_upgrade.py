@@ -646,3 +646,124 @@ async def test_sqlite_upgrade_adds_pending_cost_ledger(tmp_path: Path) -> None:
         assert old_id == "old"
     finally:
         await db.dispose()
+
+
+async def test_sqlite_upgrade_backfills_legacy_delegate_cost_into_ledger(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import text
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import pending_cost as pc_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    path = tmp_path / "legacy-pending-cost.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    old = "2026-12-20 12:00:00"
+    conn.execute("DROP TABLE pending_cost")
+    conn.execute(
+        "INSERT INTO delegate_task "
+        "(id, chat_id, prompt, state, cost_tokens, cost_cache_read, "
+        "cost_cache_creation, updated_at) VALUES ('t42', 'c', 'p', 'done', "
+        "42, 5, 3, ?)",
+        (old,),
+    )
+    conn.execute(
+        "INSERT INTO delegate_task "
+        "(id, chat_id, prompt, state, cost_tokens, cost_cache_read, "
+        "cost_cache_creation, updated_at) VALUES ('tzero', 'c', 'p', 'done', "
+        "0, NULL, NULL, ?)",
+        (old,),
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(dsn)
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            first = {
+                row["task_id"]: dict(row)
+                for row in (await s.execute(pc_t.select())).mappings().all()
+            }
+        assert set(first) == {"t42", "tzero"}
+        assert (
+            first["t42"]["tokens"],
+            first["t42"]["cache_read"],
+            first["t42"]["cache_creation"],
+        ) == (42, 5, 3)
+        assert (
+            first["tzero"]["tokens"],
+            first["tzero"]["cache_read"],
+            first["tzero"]["cache_creation"],
+        ) == (0, 0, 0)
+        assert first["t42"]["incurred_at"] is not None
+    finally:
+        await db.dispose()
+
+    # 重复启动不重复追加、不改写既有台账时间。
+    db = Database(dsn)
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            second = {
+                row["task_id"]: dict(row)
+                for row in (await s.execute(pc_t.select())).mappings().all()
+            }
+        assert {
+            key: (row["tokens"], row["created_at"]) for key, row in second.items()
+        } == {key: (row["tokens"], row["created_at"]) for key, row in first.items()}
+
+        await forget_chat(db, NoopVectors(), "c")
+        store = SqlDelegate(db)
+        cost = SqlCost(db)
+
+        async def run(prompt: str, chat_id: str) -> str:
+            return RunText("ok", 0)
+
+        delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+        await delegator.flush_pending_callbacks()
+        used = await cost.used_tokens("delegate", days=30)
+        remaining = await store.pending_cost_entries()
+        async with db.session() as s:
+            legacy_ids = (
+                (await s.execute(text("SELECT id FROM delegate_task"))).scalars().all()
+            )
+    finally:
+        await db.dispose()
+    assert legacy_ids == []
+    assert used == 42
+    assert remaining == []
+
+
+async def test_sqlite_upgrade_rejects_broken_pending_cost_shape(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    path = tmp_path / "broken-pending-cost.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE pending_cost")
+    conn.execute("CREATE TABLE pending_cost (task_id VARCHAR(64) PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    try:
+        with pytest.raises(RuntimeError, match="pending_cost"):
+            await db.create_all()
+    finally:
+        await db.dispose()
