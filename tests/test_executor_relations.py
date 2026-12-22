@@ -886,7 +886,12 @@ class FakeDelegator:
         return False
 
     async def start(
-        self, chat_id: str, prompt: str, *, preemptible: bool = False
+        self,
+        chat_id: str,
+        prompt: str,
+        *,
+        preemptible: bool = False,
+        forget_version: int | None = None,
     ) -> str:
         self.started.append(preemptible)
         return "abcdef12345678"
