@@ -51,3 +51,26 @@ async def test_delete_and_reopen(store: SqliteVecStore, tmp_path: Path) -> None:
     await reopened.upsert("checkpoint", "b", [0.0, 0.0, 1.0], {"k": 1})
     hits = await reopened.search("checkpoint", [0.0, 0.0, 1.0], limit=5)
     assert [h.id for h in hits] == ["b"]
+
+
+async def test_memory_store_reads_across_calls_and_clears_on_close() -> None:
+    store = SqliteVecStore(
+        ":memory:", episodic="episodic", checkpoint="checkpoint", dim=3
+    )
+    await store.ensure_collections()
+    await store.upsert("episodic", "a", [1.0, 0.0, 0.0], {"text": "甲"})
+    hits = await store.search("episodic", [1.0, 0.0, 0.0], limit=2)
+    assert [h.id for h in hits] == ["a"]
+    await store.close()
+    assert await store.search("episodic", [1.0, 0.0, 0.0], limit=2) == []
+
+
+async def test_empty_path_memory_store_is_isolated() -> None:
+    store = SqliteVecStore("", episodic="episodic", checkpoint="checkpoint", dim=3)
+    await store.ensure_collections()
+    await store.upsert("episodic", "a", [1.0, 0.0, 0.0], {"text": "甲"})
+    other = SqliteVecStore("", episodic="episodic", checkpoint="checkpoint", dim=3)
+    await other.ensure_collections()
+    assert await other.search("episodic", [1.0, 0.0, 0.0], limit=2) == []
+    await store.close()
+    await other.close()

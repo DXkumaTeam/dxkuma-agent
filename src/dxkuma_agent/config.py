@@ -85,12 +85,23 @@ def _fallbacks() -> list[dict[str, Any]]:
 
 
 ENVIRONMENT = os.environ.get("DXKUMA_ENV", "dev")
-_DEFAULT_PG_DSN = (
-    "postgresql+asyncpg://dxkuma:dxkuma@localhost:5432/dxkuma"
-    if ENVIRONMENT == "prod"
-    else "sqlite+aiosqlite:///data/dxkuma.db"
-)
+
+
+def _default_pg_dsn() -> str:
+    if os.environ.get("DXKUMA_ENV", ENVIRONMENT) == "prod":
+        return "postgresql+asyncpg://dxkuma:dxkuma@localhost:5432/dxkuma"
+    return "sqlite+aiosqlite:///:memory:"
+
+
+def _default_vec_db_path() -> str:
+    if os.environ.get("DXKUMA_ENV", ENVIRONMENT) == "prod":
+        return "data/dxkuma-vec.db"
+    return ":memory:"
+
+
+_DEFAULT_PG_DSN = _default_pg_dsn()
 _DEFAULT_QDRANT_URL = "http://localhost:6333" if ENVIRONMENT == "prod" else ""
+_DEFAULT_VEC_DB_PATH = _default_vec_db_path()
 
 DEFAULT_SANDBOX: dict[str, Any] = {
     "enabled": True,
@@ -149,10 +160,16 @@ class Settings:
     embedding_batch_limit: int = _int("DXKUMA_EMBEDDING_BATCH_LIMIT", 16)
     delegate_concurrency: int = _int("DXKUMA_DELEGATE_CONCURRENCY", 8)
     environment: str = ENVIRONMENT
-    pg_dsn: str = os.environ.get("DXKUMA_PG_DSN") or _DEFAULT_PG_DSN
+    pg_dsn: str = field(
+        default_factory=lambda: os.environ.get("DXKUMA_PG_DSN") or _default_pg_dsn()
+    )
     qdrant_url: str = os.environ.get("DXKUMA_QDRANT_URL") or _DEFAULT_QDRANT_URL
     qdrant_key: str | None = os.environ.get("DXKUMA_QDRANT_KEY") or None
-    vec_db_path: str = os.environ.get("DXKUMA_VEC_DB_PATH", "data/dxkuma-vec.db")
+    vec_db_path: str = field(
+        default_factory=lambda: os.environ.get(
+            "DXKUMA_VEC_DB_PATH", _default_vec_db_path()
+        )
+    )
     workspace_root: str = os.environ.get("DXKUMA_WORKSPACE_ROOT", "data/workspaces")
     workspace_isolation: bool = os.environ.get("DXKUMA_WORKSPACE_ISOLATION", "1") != "0"
     episodic_collection: str = os.environ.get("DXKUMA_EPISODIC_COLLECTION", "episodic")

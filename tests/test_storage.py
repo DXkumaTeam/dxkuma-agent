@@ -128,3 +128,60 @@ async def test_recover_stale_file_db_no_self_lock(tmp_path) -> None:
         assert await recover_stale(fdb, MemoryAudit()) == 2
     finally:
         await fdb.dispose()
+
+
+async def test_sqlite_memory_shares_sessions_and_starts_empty_on_reopen() -> None:
+    from sqlalchemy.pool import StaticPool
+
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite:///:memory:")
+    await db.create_all()
+    assert isinstance(db._engine.pool, StaticPool)
+    try:
+        async with db.session() as s:
+            await s.execute(
+                round_t.insert().values(
+                    id="r1", chat_id="c", trigger="message", state="done"
+                )
+            )
+        async with db.session() as s:
+            assert (await s.execute(select(round_t.c.id))).scalar_one() == "r1"
+    finally:
+        await db.dispose()
+
+    reopened = Database("sqlite+aiosqlite:///:memory:")
+    await reopened.create_all()
+    try:
+        async with reopened.session() as s:
+            assert (await s.execute(select(round_t.c.id))).all() == []
+    finally:
+        await reopened.dispose()
+
+
+async def test_sqlite_file_dsn_still_persists(tmp_path) -> None:
+    from sqlalchemy.pool import StaticPool
+
+    from dxkuma_agent.storage.tables import round as round_t
+
+    dsn = f"sqlite+aiosqlite:///{(tmp_path / 'persist.db').as_posix()}"
+    db = Database(dsn)
+    assert not isinstance(db._engine.pool, StaticPool)
+    await db.create_all()
+    try:
+        async with db.session() as s:
+            await s.execute(
+                round_t.insert().values(
+                    id="r1", chat_id="c", trigger="message", state="done"
+                )
+            )
+    finally:
+        await db.dispose()
+
+    reopened = Database(dsn)
+    await reopened.create_all()
+    try:
+        async with reopened.session() as s:
+            assert (await s.execute(select(round_t.c.id))).scalar_one() == "r1"
+    finally:
+        await reopened.dispose()

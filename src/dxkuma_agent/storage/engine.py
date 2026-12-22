@@ -16,6 +16,7 @@ from sqlalchemy import event, inspect, select, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
 from dxkuma_agent.storage.tables import metadata, pending_cost_clause
@@ -68,6 +69,22 @@ def _notify_listeners(
 ) -> None:
     for listener in list(registry.get(key, {}).values()):
         listener(value)
+
+
+def _is_sqlite_memory(dsn: str) -> bool:
+    try:
+        url = make_url(dsn)
+    except Exception:
+        return False
+    if url.get_backend_name() != "sqlite":
+        return False
+    database = url.database
+    if database in (None, "", ":memory:"):
+        return True
+    if database.startswith("file:"):
+        mode = url.query.get("mode")
+        return mode == "memory" or (isinstance(mode, tuple) and "memory" in mode)
+    return False
 
 
 def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
@@ -711,9 +728,13 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
 
 class Database:
     def __init__(self, dsn: str) -> None:
-        self._engine = create_async_engine(
-            dsn, pool_pre_ping=True, json_serializer=json_strict
-        )
+        engine_kwargs: dict[str, Any] = {
+            "pool_pre_ping": True,
+            "json_serializer": json_strict,
+        }
+        if _is_sqlite_memory(dsn):
+            engine_kwargs["poolclass"] = StaticPool
+        self._engine = create_async_engine(dsn, **engine_kwargs)
         self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
         if self._engine.dialect.name == "sqlite":
             event.listen(self._engine.sync_engine, "connect", _sqlite_pragmas)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -123,10 +125,50 @@ class SqliteVecStore:
         dim: int,
         skill: str = "skill",
     ) -> None:
-        self._path = str(Path(path).expanduser())
-        Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        raw_path = str(path).strip()
+        self._memory = raw_path in ("", ":memory:")
+        if self._memory:
+            self._path = ":memory:"
+            self._uri = self._new_memory_uri()
+            self._anchor: sqlite3.Connection | None = None
+            self._lock: asyncio.Lock | None = None
+        else:
+            self._path = str(Path(path).expanduser())
+            self._uri = ""
+            self._anchor = None
+            self._lock = None
+            Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._collections = (episodic, checkpoint, skill)
         self._dim = dim
+
+    @staticmethod
+    def _new_memory_uri() -> str:
+        return f"file:dxkuma-vec-{uuid.uuid4().hex}?mode=memory&cache=shared"
+
+    def _ensure_memory_anchor(self) -> None:
+        if not self._memory or self._anchor is not None:
+            return
+        import sqlite_vec
+
+        anchor = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
+        try:
+            anchor.enable_load_extension(True)
+            anchor.execute("SELECT load_extension(?)", (sqlite_vec.loadable_path(),))
+            for name in self._collections:
+                anchor.execute(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS {self._table(name)} "
+                    f"USING vec0(id TEXT PRIMARY KEY, embedding FLOAT[{self._dim}] "
+                    "distance_metric=cosine)"
+                )
+                anchor.execute(
+                    f"CREATE TABLE IF NOT EXISTS {self._payload_table(name)} "
+                    "(id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+                )
+            anchor.commit()
+        except Exception:
+            anchor.close()
+            raise
+        self._anchor = anchor
 
     @staticmethod
     def _table(name: str) -> str:
@@ -141,13 +183,28 @@ class SqliteVecStore:
         import aiosqlite
         import sqlite_vec
 
-        db = await aiosqlite.connect(self._path)
+        lock: asyncio.Lock | None = None
+        if self._memory:
+            if self._lock is None:
+                self._lock = asyncio.Lock()
+            lock = self._lock
+            await lock.acquire()
+        db: Any = None
         try:
+            if self._memory:
+                self._ensure_memory_anchor()
+            db = await aiosqlite.connect(
+                self._uri if self._memory else self._path,
+                uri=self._memory,
+            )
             await db.enable_load_extension(True)
             await db.execute("SELECT load_extension(?)", (sqlite_vec.loadable_path(),))
             yield db
         finally:
-            await db.close()
+            if db is not None:
+                await db.close()
+            if lock is not None:
+                lock.release()
 
     async def ensure_collections(self) -> None:
         async with self._db() as db:
@@ -228,4 +285,10 @@ class SqliteVecStore:
         return [str(row[0]) for row in rows]
 
     async def close(self) -> None:
-        pass
+        if not self._memory:
+            return
+        anchor = self._anchor
+        self._anchor = None
+        if anchor is not None:
+            anchor.close()
+        self._uri = self._new_memory_uri()

@@ -14,10 +14,11 @@
 - [ ] 可选旁路：`DXKUMA_SIDE_MODEL`/`DXKUMA_SIDE_API_KEY`（媒体描述、贴纸、反思）；
   `DXKUMA_EMBEDDING_URL`/`DXKUMA_EMBEDDING_API_KEY`（真实 embedding；未设则 embed 空过）。
 - [ ] 后端二选一：
-  - 本地：`DXKUMA_ENV` 留空（默认 `dev`，SQLite + sqlite-vec，无需外部服务）。
+  - 本地：`DXKUMA_ENV` 留空（默认 `dev`，内存 SQLite + sqlite-vec，无需外部服务，
+    进程退出即清空）。
   - 生产形状：`DXKUMA_ENV=prod`，起 PG/Qdrant，先 `uv run alembic upgrade head`，
     设 `DXKUMA_PG_DSN`/`DXKUMA_QDRANT_URL`。
-- [ ] 单实例运行：SQLite 后端不要多进程共享同一 `data/`。
+- [ ] 单实例运行：dev 默认内存库按进程隔离；显式文件 DSN 时不要多进程共享同一 `data/`。
 - [ ] 开测试期闸门：`DXKUMA_TRIAL_MODE=1`；启动后用管理员私聊 `/trial add group <测试群号>`
   放行测试群。未放行的群与陌生人私聊应完全静默（命令也不响应）。
 
@@ -59,7 +60,7 @@ HTTP 端口可访问。失败信号：403（token 不符）、1008 Missing X-Sel
 | 5 | 群内不 @ 且不叫名字发言（未 opt-in） | 无回复；`chat_activity.ambient_rate` 变化 | 意外插嘴 |
 | 6 | 群管理员发 `/setslowinterrupt on` 后 @bot 再让第三人说话 | 能量窗内可能插句嘴；`decision` 记 `slow_interrupt` | 非管理员也能开；窗口外插嘴 |
 | 7 | 对 bot 消息加表情、戳一戳 bot | 表情回应命中本人走 reactive、戳一戳走环境路径；出站 `reaction_sent`/`poke_sent` 审计正常 | 被忽略或路由错 |
-| 8 | 告诉 bot 一个事实，重启进程后再问 | 重启后能召回该事实 | 重启丢失、启动报恢复错误 |
+| 8 | 告诉 bot 一个事实，重启进程后再问（dev 默认内存重启即清空；落盘召回需显式设文件 DSN 或 prod） | 落盘/prod 能召回该事实；dev 内存重启为空符合预期 | 落盘/prod 丢失、启动报恢复错误 |
 | 9 | 发图片（若 SIDE 可用） | 原生图片块或文本描述；失败有占位 | 回合中断 |
 | 10 | 非管理员发 `/admin list`；管理员 `/admin add <id>` | 前者拒绝，后者成功并审计 | 权限错位 |
 | 11 | 私聊 `/why`、`/cost`、`/audit export`、`/why_query <词>`、`/diagnose model` | 只读输出；audit JSONL 落 `data/audit`；探针回 up/down/skipped | 群聊也响应（应拒绝） |
@@ -74,14 +75,14 @@ HTTP 端口可访问。失败信号：403（token 不符）、1008 Missing X-Sel
 - 日志：`data/` 下应用日志；关注 `round_ack`/`commit`/`gate_silent`/`cost_rejected`/
   `callback_dead`。
 - 数据库：`decision` 最新快照、`audit` 最近行、`sent` 句柄；SQLite 用
-  `sqlite3 data/dxkuma.db`（外键/WAL 已开）。
+  `sqlite3 <文件路径>`（外键/WAL 已开；仅显式文件 DSN，dev 默认内存无文件）。
 - 首条回复后抓一次 `/why` 输出与 `/audit export` JSONL，随冒烟记录归档。
 
 ## 4. 回滚
 
 - 关闭氛围开关：`/setslowinterrupt off`、`/setsticker off`；撤回拉取同意 `/consent off`。
-- 停止进程；如需干净状态，删除 `data/dxkuma.db`/`data/dxkuma-vec.db`（dev）或回滚迁移
-  `uv run alembic downgrade base`（prod）。
+- 停止进程（dev 默认内存已自动清空）；显式文件 DSN 如需干净状态，删除
+  `data/dxkuma.db`/`data/dxkuma-vec.db`；prod 回滚迁移 `uv run alembic downgrade base`。
 - 轮换 OneBot token 与 Anthropic 凭证。
 
 ## 5. 已知限制（照实记录，不计失败）

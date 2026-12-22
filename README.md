@@ -48,7 +48,8 @@ compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一�
 ## 配置
 
 环境变量可写入 `.env`（模板见 [`.env.example`](.env.example)）。`DXKUMA_ENV` 默认 `dev`：
-结构化库使用 SQLite（`data/dxkuma.db`），向量使用 sqlite-vec（`data/dxkuma-vec.db`）；
+结构化库使用内存 SQLite（`sqlite+aiosqlite:///:memory:`），向量使用内存 sqlite-vec；
+进程退出即清空，显式设置文件路径（`DXKUMA_PG_DSN` / `DXKUMA_VEC_DB_PATH`）才落盘；
 `DXKUMA_ENV=prod` 强制 `DXKUMA_PG_DSN` 为 PostgreSQL 且必须设置 `DXKUMA_QDRANT_URL`。
 以下按用途分组列出常用项，完整字段与默认值以 [`src/dxkuma_agent/config.py`](src/dxkuma_agent/config.py) 为准。
 
@@ -65,11 +66,11 @@ compose 默认连接 `.env` 里的已有 PG/Qdrant；`--profile bundled` 才一�
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `DXKUMA_ENV` | `dev` | `dev` 用本地 SQLite + sqlite-vec；`prod` 强制 PG + Qdrant |
-| `DXKUMA_PG_DSN` | dev 为 `sqlite+aiosqlite:///data/dxkuma.db`；prod 为本地 PG | 结构化库；prod 必须是 `postgresql+asyncpg://` |
+| `DXKUMA_ENV` | `dev` | `dev` 用内存 SQLite + sqlite-vec；`prod` 强制 PG + Qdrant |
+| `DXKUMA_PG_DSN` | dev 为 `sqlite+aiosqlite:///:memory:`；prod 为本地 PG | 结构化库；dev 默认内存、设文件路径（如 `sqlite+aiosqlite:///data/dxkuma.db`）才落盘；prod 必须是 `postgresql+asyncpg://` |
 | `DXKUMA_QDRANT_URL` | dev 为空；prod 为 `http://localhost:6333` | 向量库地址；prod 必设 |
 | `DXKUMA_QDRANT_KEY` | 空 | Qdrant 鉴权 key（开鉴权时配） |
-| `DXKUMA_VEC_DB_PATH` | `data/dxkuma-vec.db` | dev 本地向量库路径；dev 下也可显式设 `DXKUMA_PG_DSN`/`DXKUMA_QDRANT_URL` 切到外部服务 |
+| `DXKUMA_VEC_DB_PATH` | dev 为 `:memory:`；prod 为 `data/dxkuma-vec.db` | dev 向量库；默认内存，设空串或 `:memory:` 亦为内存，设文件路径才落盘；dev 下也可显式设 `DXKUMA_PG_DSN`/`DXKUMA_QDRANT_URL` 切到外部服务 |
 | `DXKUMA_WORKSPACE_ROOT` | `data/workspaces` | 每 chat 独立 cwd，沙盒写入边界跟随；`/forget` 删目录，30 天清理按 mtime prune（ADR-0035） |
 | `DXKUMA_WORKSPACE_ISOLATION` | `1` | 设 `0` 回退到进程 cwd |
 | `DXKUMA_TIMEZONE` | 进程本地时区 | 自然日统计与日成本窗口使用的 IANA 时区（如 `Asia/Shanghai`）；按 `DXKUMA_TIMEZONE` 配置时区 → 未设回退 `TZ` → 再回退进程本地时区的顺序解析 |

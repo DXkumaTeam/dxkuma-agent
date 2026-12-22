@@ -87,3 +87,55 @@ def test_resource_energy_bounds() -> None:
         Settings(resource_energy_scale=-1).validate()
     with pytest.raises(ValueError, match="RESOURCE_INTERVAL"):
         Settings(resource_interval_seconds=0).validate()
+
+
+def _fresh_config(monkeypatch: pytest.MonkeyPatch, environment: str):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setenv("DXKUMA_ENV", environment)
+    monkeypatch.delenv("DXKUMA_PG_DSN", raising=False)
+    monkeypatch.delenv("DXKUMA_VEC_DB_PATH", raising=False)
+    source = Path(__file__).resolve().parents[1] / "src/dxkuma_agent/config.py"
+    spec = importlib.util.spec_from_file_location(
+        f"dxkuma_config_{environment}_test", source
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return module
+
+
+def test_dev_defaults_are_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _fresh_config(monkeypatch, "dev")
+    settings = module.Settings()
+    assert settings.pg_dsn == "sqlite+aiosqlite:///:memory:"
+    assert settings.vec_db_path == ":memory:"
+    settings.validate()
+
+
+def test_prod_defaults_still_file_pg_and_qdrant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _fresh_config(monkeypatch, "prod")
+    settings = module.Settings()
+    assert settings.pg_dsn.startswith("postgresql+asyncpg://")
+    assert settings.qdrant_url == "http://localhost:6333"
+    assert settings.vec_db_path == "data/dxkuma-vec.db"
+    settings.validate()
+
+
+def test_explicit_storage_env_overrides_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DXKUMA_ENV", "dev")
+    monkeypatch.setenv("DXKUMA_PG_DSN", "sqlite+aiosqlite:///tmp/file.db")
+    monkeypatch.setenv("DXKUMA_VEC_DB_PATH", "/tmp/vec.db")
+    settings = Settings()
+    assert settings.pg_dsn == "sqlite+aiosqlite:///tmp/file.db"
+    assert settings.vec_db_path == "/tmp/vec.db"
