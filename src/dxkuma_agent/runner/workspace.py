@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import filecmp
 import hashlib
+import logging
 import os
 import shutil
 import uuid
@@ -14,6 +16,8 @@ from pathlib import Path
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
+
+logger = logging.getLogger(__name__)
 
 
 def path_for(root: str | Path, chat: ChatKey) -> Path:
@@ -52,9 +56,25 @@ def _tombstone_original_name(name: str) -> str | None:
     return original
 
 
+def _remove_tree(path: Path) -> bool:
+    """删除一个目录或链接；只有确认目标已经不存在才算成功。"""
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+        else:
+            return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return not path.exists()
+
+
 def remove(root: str | Path, chat: ChatKey) -> None:
     target = path_for(root, chat)
-    shutil.rmtree(target, ignore_errors=True)
+    _remove_tree(target)
     base = Path(root)
     try:
         children = list(base.iterdir())
@@ -62,7 +82,7 @@ def remove(root: str | Path, chat: ChatKey) -> None:
         return
     for child in children:
         if child.is_dir() and _tombstone_original_name(child.name) == target.name:
-            shutil.rmtree(child, ignore_errors=True)
+            _remove_tree(child)
 
 
 def prune(
@@ -81,8 +101,7 @@ def prune(
         if not child.is_dir() or child in protected:
             continue
         mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=before.tzinfo)
-        if mtime < before:
-            shutil.rmtree(child, ignore_errors=True)
+        if mtime < before and _remove_tree(child):
             removed += 1
     return removed
 
@@ -135,15 +154,43 @@ def _collect_tombstones(root: str | Path) -> list[tuple[Path, Path, str]]:
     return found
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    if left.is_symlink() or right.is_symlink():
+        return (
+            left.is_symlink()
+            and right.is_symlink()
+            and os.readlink(left) == os.readlink(right)
+        )
+    if not left.is_file() or not right.is_file():
+        return False
+    try:
+        if left.stat().st_size != right.stat().st_size:
+            return False
+        return filecmp.cmp(left, right, shallow=False)
+    except OSError:
+        return False
+
+
 def _merge_tree(source: Path, target: Path) -> None:
+    if target.is_symlink():
+        raise FileExistsError(f"merge target is a symlink: {target}")
     target.mkdir(parents=True, exist_ok=True)
     for child in source.iterdir():
         destination = target / child.name
         if child.is_dir() and not child.is_symlink():
+            if destination.is_symlink():
+                raise FileExistsError(
+                    f"merge conflict (symlink destination): {destination}"
+                )
             if destination.exists() and not destination.is_dir():
-                continue
+                raise FileExistsError(
+                    f"merge conflict (file vs directory): {destination}"
+                )
             _merge_tree(child, destination)
-        elif not destination.exists():
+        elif destination.is_symlink() or destination.exists():
+            if not _same_file(child, destination):
+                raise FileExistsError(f"merge conflict: {destination}")
+        else:
             os.replace(child, destination)
 
 
@@ -160,22 +207,41 @@ def _finish_claimed(
                 if not original.exists():
                     os.replace(tombstone, original)
                     continue
-                merged = True
+                dest_root = original / "delegates"
+                if original.is_symlink() or dest_root.is_symlink():
+                    logger.warning(
+                        "workspace merge conflict for %s: symlink destination path",
+                        name,
+                    )
+                    continue
                 for task_id in sorted(active_tasks.get(name, set())):
                     source = tombstone / "delegates" / task_id
                     if not source.exists():
                         continue
                     try:
-                        _merge_tree(source, original / "delegates" / task_id)
-                    except OSError:
-                        merged = False
-                if merged:
-                    shutil.rmtree(tombstone, ignore_errors=True)
+                        _merge_tree(source, dest_root / task_id)
+                    except OSError as exc:
+                        # 冲突时保留墓碑与原始文件，下一轮清理或人工恢复仍可见。
+                        logger.warning(
+                            "workspace merge conflict for %s task %s: %s",
+                            name,
+                            task_id,
+                            exc,
+                        )
+                # 活跃执行器可能仍向已改名的旧目录写入，墓碑保留到任务结束
+                # 后下一轮清理再合并回收。
                 continue
-            except OSError:
+            except OSError as exc:
+                logger.warning("workspace merge failed for %s: %s", name, exc)
                 continue
-        shutil.rmtree(tombstone, ignore_errors=True)
-        removed += 1
+        if original.exists():
+            try:
+                _merge_tree(tombstone, original)
+            except OSError as exc:
+                logger.warning("workspace merge conflict for %s: %s", name, exc)
+                continue
+        if _remove_tree(tombstone):
+            removed += 1
     return removed
 
 

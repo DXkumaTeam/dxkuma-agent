@@ -304,6 +304,25 @@ async def test_prune_active_merges_active_delegate_dir_after_rename_and_rebuild(
         tombstones = [
             child for child in tmp_path.iterdir() if child.name.endswith(".pruning")
         ]
+        assert len(tombstones) == 1
+        # 活跃执行器仍可能写入改名后的旧目录；保留墓碑，下一轮再合并。
+        (tombstones[0] / "delegates" / task_id / "late.txt").write_text(
+            "late", encoding="utf-8"
+        )
+        assert (
+            await prune_active(db, tmp_path, datetime.now(UTC) - timedelta(days=30))
+            == 0
+        )
+        assert (restored_dir / "late.txt").read_text(encoding="utf-8") == "late"
+        tombstones = [
+            child for child in tmp_path.iterdir() if child.name.endswith(".pruning")
+        ]
+        assert len(tombstones) == 1
+        assert await SqlDelegate(db).finish(task_id, state="done", result="ok")
+        await prune_active(db, tmp_path, datetime.now(UTC) - timedelta(days=30))
+        tombstones = [
+            child for child in tmp_path.iterdir() if child.name.endswith(".pruning")
+        ]
     finally:
         release_rename.set()
         release_after_rename.set()
@@ -311,6 +330,7 @@ async def test_prune_active_merges_active_delegate_dir_after_rename_and_rebuild(
     assert removed == 0
     assert row is not None and row["state"] == "running"
     assert (restored_dir / "work.txt").read_text(encoding="utf-8") == "active"
+    assert (restored_dir / "late.txt").read_text(encoding="utf-8") == "late"
     assert (path_for(tmp_path, chat) / "chat").read_text(encoding="utf-8") == str(chat)
     assert tombstones == []
 
@@ -341,3 +361,107 @@ async def test_prune_active_reclaims_orphan_tombstone_and_remove_deletes_tombsto
         assert not path.exists()
     finally:
         await db.dispose()
+
+
+async def test_prune_active_merge_conflict_keeps_source_in_tombstone(
+    tmp_path, caplog
+) -> None:
+    import logging
+
+    from dxkuma_agent.runner.workspace import ensure_delegate, prune_active
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.engine import Database
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'workspace-conflict.db'}")
+    await db.create_all()
+    chat = ChatKey("onebot12", Scope.PRIVATE, "merge-conflict")
+    try:
+        task_id = await SqlDelegate(db).create(str(chat), "活跃任务")
+        generation = ensure_delegate(tmp_path, chat, task_id)
+        (generation / "work.txt").write_text("old", encoding="utf-8")
+        root = path_for(tmp_path, chat)
+        tombstone = tmp_path / f".{root.name}.deadbeef.pruning"
+        os.replace(root, tombstone)
+        ensure(tmp_path, chat)
+        (root / "delegates" / task_id / "work.txt").mkdir(parents=True)
+
+        with caplog.at_level(logging.WARNING):
+            removed = await prune_active(
+                db, tmp_path, datetime.now(UTC) + timedelta(days=1)
+            )
+        assert removed == 0
+        assert tombstone.is_dir()
+        assert (tombstone / "delegates" / task_id / "work.txt").read_text(
+            encoding="utf-8"
+        ) == "old"
+        assert (root / "delegates" / task_id / "work.txt").is_dir()
+        assert any("merge conflict" in record.getMessage() for record in caplog.records)
+    finally:
+        await db.dispose()
+
+
+def test_merge_tree_rejects_destination_symlink_and_different_file(tmp_path) -> None:
+    import pytest
+
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_text("new", encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "a.txt").write_text("different", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="merge conflict"):
+        _merge_tree(source, target)
+    assert (source / "a.txt").read_text(encoding="utf-8") == "new"
+
+    linked = tmp_path / "linked"
+    if hasattr(os, "symlink"):
+        try:
+            os.symlink(outside, linked, target_is_directory=True)
+        except OSError:
+            return
+        nested = tmp_path / "nested"
+        nested.mkdir()
+        (nested / "b.txt").write_text("b", encoding="utf-8")
+        with pytest.raises(FileExistsError, match="symlink"):
+            _merge_tree(nested, linked)
+        assert not (outside / "b.txt").exists()
+
+
+async def test_prune_and_tombstone_count_only_successful_rmtree(
+    tmp_path, monkeypatch
+) -> None:
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import prune_active
+    from dxkuma_agent.storage.engine import Database
+
+    chat = ChatKey("onebot12", Scope.PRIVATE, "rmtree-fail")
+    path = ensure(tmp_path, chat)
+    stamp = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(path, (stamp, stamp))
+    original = workspace_mod.shutil.rmtree
+
+    def failing(path, ignore_errors: bool = False) -> None:
+        raise OSError("rmtree failed")
+
+    monkeypatch.setattr(workspace_mod.shutil, "rmtree", failing)
+    assert prune(tmp_path, datetime.now(UTC) - timedelta(days=30)) == 0
+    assert path.is_dir()
+
+    tombstone = tmp_path / f".{path.name}.deadbeef.pruning"
+    os.replace(path, tombstone)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    try:
+        assert (
+            await prune_active(db, tmp_path, datetime.now(UTC) + timedelta(days=1)) == 0
+        )
+    finally:
+        await db.dispose()
+    assert tombstone.is_dir()
+    monkeypatch.setattr(workspace_mod.shutil, "rmtree", original)
+    assert prune(tmp_path, datetime.now(UTC) + timedelta(days=1)) == 1
+    assert not tombstone.exists()
