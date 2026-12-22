@@ -1937,3 +1937,156 @@ async def test_postgres_delegate_redelivery_and_recovery_forget_lock_order(
             )
         await db_forget.dispose()
         await db.dispose()
+
+
+async def test_postgres_delegate_cost_and_forget_columns_chain() -> None:
+    schema = f"dxkuma_r13_cols_{uuid.uuid4().hex[:8]}"
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+
+    async def columns() -> set[str]:
+        conn = await asyncpg.connect(admin_url)
+        try:
+            rows = await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = $1 AND table_name = 'delegate_task'",
+                schema,
+            )
+            return {str(row["column_name"]) for row in rows}
+        finally:
+            await conn.close()
+
+    async def row() -> asyncpg.Record:
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            return await conn.fetchrow("SELECT * FROM delegate_task WHERE id = 't1'")
+        finally:
+            await conn.close()
+
+    try:
+        ok, err = await _pg_alembic("upgrade", "0042", schema)
+        assert ok, err
+        assert await columns()
+        # 0007 建表读取当前 metadata，新库 0042 自带新列；先还原成旧表形状。
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "ALTER TABLE delegate_task "
+                "DROP COLUMN IF EXISTS cost_tokens, "
+                "DROP COLUMN IF EXISTS cost_cache_read, "
+                "DROP COLUMN IF EXISTS cost_cache_creation, "
+                "DROP COLUMN IF EXISTS forget_version"
+            )
+            await conn.execute(
+                "INSERT INTO delegate_task (id, chat_id, prompt, state) "
+                "VALUES ('t1', 'c1', 'p1', 'done')"
+            )
+        finally:
+            await conn.close()
+        cols = await columns()
+        assert not (
+            {"cost_tokens", "cost_cache_read", "cost_cache_creation", "forget_version"}
+            & cols
+        )
+
+        ok, err = await _pg_alembic("upgrade", "0043", schema)
+        assert ok, err
+        cols = await columns()
+        assert {"cost_tokens", "cost_cache_read", "cost_cache_creation"} <= cols
+        assert "forget_version" not in cols
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "UPDATE delegate_task SET cost_tokens = 42, cost_cache_read = 5, "
+                "cost_cache_creation = 3 WHERE id = 't1'"
+            )
+        finally:
+            await conn.close()
+        current = await row()
+        assert (
+            current["cost_tokens"],
+            current["cost_cache_read"],
+            current["cost_cache_creation"],
+        ) == (42, 5, 3)
+
+        ok, err = await _pg_alembic("upgrade", "0044", schema)
+        assert ok, err
+        cols = await columns()
+        assert {
+            "cost_tokens",
+            "cost_cache_read",
+            "cost_cache_creation",
+            "forget_version",
+        } <= cols
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "UPDATE delegate_task SET forget_version = 3 WHERE id = 't1'"
+            )
+        finally:
+            await conn.close()
+        current = await row()
+        assert current["forget_version"] == 3
+        assert (
+            current["cost_tokens"],
+            current["cost_cache_read"],
+            current["cost_cache_creation"],
+        ) == (42, 5, 3)
+
+        ok, err = await _pg_alembic("downgrade", "0043", schema)
+        assert ok, err
+        cols = await columns()
+        assert "forget_version" not in cols
+        assert {"cost_tokens", "cost_cache_read", "cost_cache_creation"} <= cols
+        current = await row()
+        assert (
+            current["cost_tokens"],
+            current["cost_cache_read"],
+            current["cost_cache_creation"],
+        ) == (42, 5, 3)
+
+        ok, err = await _pg_alembic("downgrade", "0042", schema)
+        assert ok, err
+        cols = await columns()
+        assert not (
+            {"cost_tokens", "cost_cache_read", "cost_cache_creation", "forget_version"}
+            & cols
+        )
+        current = await row()
+        assert (current["id"], current["prompt"], current["state"]) == (
+            "t1",
+            "p1",
+            "done",
+        )
+
+        ok, err = await _pg_alembic("upgrade", "0044", schema)
+        assert ok, err
+        cols = await columns()
+        assert {
+            "cost_tokens",
+            "cost_cache_read",
+            "cost_cache_creation",
+            "forget_version",
+        } <= cols
+        current = await row()
+        assert current["id"] == "t1"
+        assert (
+            current["cost_tokens"],
+            current["cost_cache_read"],
+            current["cost_cache_creation"],
+            current["forget_version"],
+        ) == (None, None, None, None)
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
