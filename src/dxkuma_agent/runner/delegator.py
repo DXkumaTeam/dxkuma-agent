@@ -628,102 +628,121 @@ class Delegator:
         call_timeout = max(0.01, lease_seconds / 2)
         loop = asyncio.get_running_loop()
         next_renew = loop.time() + renew_interval
+        min_read_window = max(poll_interval, 0.05)
         stopping = False
-        while True:
-            await asyncio.sleep(poll_interval)
-            if finalizing.is_set():
-                return
-            row: dict | None = None
-            row_known = False
-            read_timeout = max(0.01, min(call_timeout, next_renew - loop.time()))
-            try:
-                async with asyncio.timeout(read_timeout):
-                    row = await self._db.by_id(task_id)
-                row_known = True
-            except Exception:
+        pending_read: asyncio.Task[dict | None] | None = None
+        try:
+            while True:
+                await asyncio.sleep(poll_interval)
                 if finalizing.is_set():
                     return
-            if finalizing.is_set():
-                return
-            if row_known:
-                if row is None:
-                    lost.set()
+                row: dict | None = None
+                row_known = False
+                read_skipped = False
+                if pending_read is None:
+                    if next_renew - loop.time() > min_read_window:
+                        pending_read = asyncio.create_task(self._db.by_id(task_id))
+                    else:
+                        read_skipped = True
+                if pending_read is not None:
+                    wait_for = next_renew - loop.time()
+                    if wait_for > 0:
+                        done, _ = await asyncio.wait({pending_read}, timeout=wait_for)
+                        if pending_read in done:
+                            finished = pending_read
+                            pending_read = None
+                            try:
+                                row = finished.result()
+                                row_known = True
+                            except Exception:
+                                if finalizing.is_set():
+                                    return
+                if finalizing.is_set():
                     return
-                owned = row.get("owner_id") == self._instance_id
-                state = row.get("state")
-                if state == "running":
-                    if not owned:
+                if row_known:
+                    if row is None:
                         lost.set()
                         return
-                    if row.get("cancel_requested"):
-                        stopping = True
-                        lost.set()
-                else:
-                    if state == "interrupted" or not owned:
-                        lost.set()
-                    return
-            now = loop.time()
-            if now < next_renew:
-                continue
-            next_renew = now + renew_interval
-            renew_at = datetime.now(UTC)
-            lease_until = renew_at + timedelta(seconds=lease_seconds)
-            renewed = False
-            try:
-                async with asyncio.timeout(call_timeout):
-                    renewed = await self._db.renew(
-                        task_id, self._instance_id, lease_until=lease_until
-                    )
-            except Exception:
-                if finalizing.is_set():
-                    return
+                    owned = row.get("owner_id") == self._instance_id
+                    state = row.get("state")
+                    if state == "running":
+                        if not owned:
+                            lost.set()
+                            return
+                        if row.get("cancel_requested"):
+                            stopping = True
+                            lost.set()
+                    else:
+                        if state == "interrupted" or not owned:
+                            lost.set()
+                        return
+                now = loop.time()
+                if not read_skipped and now < next_renew:
+                    continue
+                next_renew = now + renew_interval
+                renew_at = datetime.now(UTC)
+                lease_until = renew_at + timedelta(seconds=lease_seconds)
                 renewed = False
-            if finalizing.is_set():
-                return
-            if renewed:
-                continue
-            if (
-                row_known
-                and row is not None
-                and row.get("owner_id") == self._instance_id
-                and row.get("state") in {"done", "failed", "cancelled"}
-            ):
-                return
-            if not row_known or (
-                row is not None
-                and row.get("owner_id") == self._instance_id
-                and row.get("state") == "running"
-            ):
-                stopping = True
-            if stopping or (
-                row_known and row is not None and row.get("cancel_requested")
-            ):
-                # 普通续租已明确失败：立即宣告失租并取消本地执行器，停止租约
-                # 刷新只负责防止其他实例过早接管，不再阻塞停止信号。
-                lost.set()
-                # 停止收尾可能跨过原租约：即使普通续租失败，也保住停止租约，
-                # 让其他进程看到旧执行者尚未确认停止。
                 try:
                     async with asyncio.timeout(call_timeout):
-                        refreshed = await self._db.extend_lease(
-                            task_id,
-                            self._instance_id,
-                            lease_until=lease_until,
-                            now=renew_at,
+                        renewed = await self._db.renew(
+                            task_id, self._instance_id, lease_until=lease_until
                         )
                 except Exception:
                     if finalizing.is_set():
                         return
-                    refreshed = False
-                if refreshed:
+                    renewed = False
+                if finalizing.is_set():
+                    return
+                if renewed:
                     continue
-            lost.set()
-            if row_known and row is not None:
-                if row.get("state") == "interrupted" or (
-                    row.get("owner_id") != self._instance_id
+                if (
+                    row_known
+                    and row is not None
+                    and row.get("owner_id") == self._instance_id
+                    and row.get("state") in {"done", "failed", "cancelled"}
                 ):
                     return
-            # 继续轮询：停止路径可能随后落库取消请求，或写入最终终态。
+                if not row_known or (
+                    row is not None
+                    and row.get("owner_id") == self._instance_id
+                    and row.get("state") == "running"
+                ):
+                    stopping = True
+                if stopping or (
+                    row_known and row is not None and row.get("cancel_requested")
+                ):
+                    # 普通续租已明确失败：立即宣告失租并取消本地执行器，停止租约
+                    # 刷新只负责防止其他实例过早接管，不再阻塞停止信号。
+                    lost.set()
+                    # 停止收尾可能跨过原租约：即使普通续租失败，也保住停止租约，
+                    # 让其他进程看到旧执行者尚未确认停止。
+                    try:
+                        async with asyncio.timeout(call_timeout):
+                            refreshed = await self._db.extend_lease(
+                                task_id,
+                                self._instance_id,
+                                lease_until=lease_until,
+                                now=renew_at,
+                            )
+                    except Exception:
+                        if finalizing.is_set():
+                            return
+                        refreshed = False
+                    if refreshed:
+                        continue
+                lost.set()
+                if row_known and row is not None:
+                    if row.get("state") == "interrupted" or (
+                        row.get("owner_id") != self._instance_id
+                    ):
+                        return
+                # 继续轮询：停止路径可能随后落库取消请求，或写入最终终态。
+        finally:
+            if pending_read is not None:
+                pending_read.cancel()
+                with suppress(BaseException):
+                    await pending_read
 
     async def _request_stop(self, task_id: str) -> bool:
         """停止路径先落库取消请求，再取消内部执行器，供其他实例识别收尾中。"""
