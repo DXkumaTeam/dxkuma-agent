@@ -60,6 +60,9 @@ from dxkuma_agent.storage.tables import (
     ingest_job as ingest_t,
 )
 from dxkuma_agent.storage.tables import (
+    intent as intent_t,
+)
+from dxkuma_agent.storage.tables import (
     job_completion as completion_t,
 )
 from dxkuma_agent.storage.tables import (
@@ -107,6 +110,7 @@ SHORT_TABLES = (
     scheduled_job_t,
     sticker_t,
     delegate_t,
+    intent_t,
     attempt_t,
     unanswered_t,
 )
