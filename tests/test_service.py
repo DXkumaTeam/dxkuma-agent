@@ -8177,3 +8177,223 @@ async def test_callback_no_payload_recovery_reports_final_not_memory_recovered()
     assert result
     assert completion is not None and completion.outcome == "silent"
     assert recovered[-1]["send_state"] == "silent"
+
+
+async def test_same_round_terminal_completion_beats_later_journal() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-same-round-terminal"
+    outcomes = SqlJobOutcomes(db)
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="pending",
+        pending_outcome="silent",
+        round_id="round-one",
+        senders=[],
+        profiles=[],
+        forget_version=0,
+    )
+    assert await outcomes.journal_pending(
+        job_id,
+        chat_id=chat_id,
+        round_id="round-one",
+        pending_outcome="silent",
+        senders=[],
+        profiles=[],
+        forget_version=0,
+    )
+    async with db.transaction() as s:
+        await s.execute(
+            update(jr_t)
+            .where(jr_t.c.job_id == job_id)
+            .values(journal_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+    assert await outcomes.record(
+        job_id,
+        chat_id=chat_id,
+        outcome="silent",
+        pending_outcome="silent",
+        round_id="round-one",
+        senders=[],
+        profiles=[],
+        forget_version=0,
+    )
+    stored = await outcomes.get(job_id)
+    selection = await outcomes.current_recovery(job_id)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    try:
+        loaded = await svc._load_completion(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert stored is not None and stored.outcome == "silent"
+    assert selection.source == "completion"
+    assert selection.completion is not None
+    assert selection.completion.outcome == "silent"
+    assert selection.has_completion is True
+    assert loaded is not None and loaded.outcome == "silent"
+
+
+async def test_record_rejects_unidentified_pending_with_explicit_started() -> None:
+    from dxkuma_agent.storage.job_outcomes import JobRecovery, SqlJobOutcomes
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-unidentified-pending"
+    outcomes = SqlJobOutcomes(db)
+    try:
+        assert await outcomes.mark_started(
+            job_id,
+            chat_id=chat_id,
+            round_id="round-real",
+            owner_token="tok",
+            forget_version=0,
+        )
+        recorded = await outcomes.record(
+            JobRecovery(
+                job_id=job_id,
+                chat_id=chat_id,
+                round_id=None,
+                outcome="pending",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        selection = await outcomes.current_recovery(job_id)
+    finally:
+        await db.dispose()
+    assert recorded is False
+    assert selection.source == "started"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-real"
+
+
+async def test_cache_writeback_rechecks_journal_created_after_read(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from dxkuma_agent.storage.job_outcomes import JobCompletion, SqlJobOutcomes
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-cache-writeback-journal"
+    outcomes = SqlJobOutcomes(db)
+    svc, _ = service(Committer(), db=db, sent_log=SqlSentLog(db))
+    original_record = SqlJobOutcomes.record
+    raced = {"done": False}
+
+    async def racing_record(self, recovery=None, **kwargs):
+        if not raced["done"]:
+            raced["done"] = True
+            assert await outcomes.journal_pending(
+                job_id,
+                chat_id=chat_id,
+                round_id="round-new",
+                pending_outcome="silent",
+                senders=[],
+                profiles=[],
+                forget_version=0,
+            )
+            async with db.transaction() as s:
+                await s.execute(
+                    update(jr_t)
+                    .where(jr_t.c.job_id == job_id)
+                    .values(journal_at=datetime.now(UTC) + timedelta(hours=1))
+                )
+        return await original_record(self, recovery, **kwargs)
+
+    monkeypatch.setattr(SqlJobOutcomes, "record", racing_record)
+    try:
+        svc._remember_pending(
+            JobCompletion(
+                job_id=job_id,
+                chat_id=chat_id,
+                outcome="pending",
+                round_id="round-old",
+                pending_outcome="silent",
+                forget_version=0,
+            )
+        )
+        loaded = await svc._load_completion(job_id)
+        selection = await outcomes.current_recovery(job_id)
+        stored = await outcomes.get(job_id)
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert raced["done"] is True
+    assert loaded is not None
+    assert loaded.round_id == "round-new"
+    assert selection.source == "journal"
+    assert selection.completion is not None
+    assert selection.completion.round_id == "round-new"
+    assert stored is None or stored.round_id != "round-old"
+
+
+async def test_uncertain_missing_round_ids_are_not_treated_as_same_round() -> None:
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    chat_id = str(event().chat)
+    job_id = "job-none-round-uncertain"
+    outcomes = SqlJobOutcomes(db)
+    try:
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="pending",
+            pending_outcome="silent",
+            round_id=None,
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        assert await outcomes.record(
+            job_id,
+            chat_id=chat_id,
+            outcome="silent",
+            pending_outcome="silent",
+            round_id=None,
+            senders=[],
+            profiles=[],
+            forget_version=0,
+        )
+        from datetime import UTC, datetime
+
+        from dxkuma_agent.storage.tables import job_recovery as jr_t
+
+        async with db.transaction() as s:
+            await s.execute(
+                jr_t.insert().values(
+                    job_id=job_id,
+                    chat_id=chat_id,
+                    journal_round_id=None,
+                    journal_pending_outcome="uncertain",
+                    journal_forget_version=0,
+                    journal_at=datetime(2020, 1, 1, tzinfo=UTC),
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            state = await outcomes.recovery_state(job_id, s)
+    finally:
+        await db.dispose()
+    assert state.round_id is None
+    assert state.present is True
+    assert state.uncertain is False

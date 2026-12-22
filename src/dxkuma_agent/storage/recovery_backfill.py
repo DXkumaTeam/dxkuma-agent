@@ -283,6 +283,18 @@ def _existing_side(
     return fields, at, complete, present
 
 
+def _runtime_version_valid(fields: dict[str, Any], current_version: int) -> bool:
+    """已有恢复行的版本必须与运行时读取规则一致，否则属于不可用旧状态。"""
+    raw = fields.get("forget_version")
+    if raw is None:
+        return True
+    try:
+        parsed = int(raw)
+    except TypeError, ValueError:
+        return False
+    return parsed == current_version
+
+
 def _apply_side(
     spec: _SideSpec,
     current: dict[str, Any],
@@ -291,10 +303,29 @@ def _apply_side(
     changes: dict[str, Any],
     current_version: int,
 ) -> None:
-    _existing_fields, at, complete, present = _existing_side(spec, current)
-    existing_order = _record_order(
-        spec, at, _existing_fields, current_version=current_version
+    existing_fields = _existing_fields(spec, current)
+    at = _as_datetime(current.get(spec.at_column))
+    _existing_complete = _is_complete(spec, existing_fields)
+    _existing_present = at is not None or any(
+        current.get(column) is not None for column in spec.columns
     )
+    complete = _existing_complete
+    present = _existing_present
+    if "forget_version" in existing_fields and not _runtime_version_valid(
+        existing_fields, current_version
+    ):
+        # 已有历史行带错误版本时，运行时已拒绝读取；任何当前版本候选都
+        # 应整侧替换，不能让它靠更大的旧版本号压过有效证据。
+        existing_order = (
+            (-1, 0),
+            1 if complete else 0,
+            _ts_key(at),
+            _canonical(existing_fields),
+        )
+    else:
+        existing_order = _record_order(
+            spec, at, existing_fields, current_version=current_version
+        )
     incoming_fields = incoming_side["fields"]
     incoming_order = incoming_side["order"]
     if not present:
@@ -327,7 +358,7 @@ def _apply_side(
                 current[spec.at_column] = incoming_side["at"]
         return
     if not complete and _version_rank(
-        _existing_fields, current_version
+        existing_fields, current_version
     ) == _version_rank(incoming_fields, current_version):
         # 旧行只含部分字段时补齐缺失列，但不改动已有完整正文的轮次，
         # 也不把旧遗忘版本的字段拼进当前版本行。

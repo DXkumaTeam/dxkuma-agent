@@ -585,11 +585,15 @@ class RoundService:
         self, completion: JobCompletion, *, forget_version: int | None = None
     ) -> None:
         self._prune_pending()
-        remembered = (
-            replace(completion, forget_version=forget_version)
-            if forget_version is not None
-            and completion.forget_version != forget_version
-            else completion
+        remembered = replace(
+            completion,
+            forget_version=(
+                forget_version
+                if forget_version is not None
+                and completion.forget_version != forget_version
+                else completion.forget_version
+            ),
+            observed_at=completion.observed_at or datetime.now(UTC),
         )
         self._pending_completions[completion.job_id] = remembered
         self._pending_stamps[completion.job_id] = time.monotonic()
@@ -672,6 +676,7 @@ class RoundService:
                         senders=pending.senders,
                         profiles=pending.profiles,
                         forget_version=cached_version,
+                        observed_at=pending.observed_at,
                     ),
                     guard=owner_guard.check_in if owner_guard is not None else None,
                     terminal_check=(
@@ -708,6 +713,11 @@ class RoundService:
                 started = await self._job_outcomes.started(job_id)
                 return started if started is not None else None
             self._pop_pending(job_id, expected=pending)
+            # 写回后重新按当前数据库证据裁决：期间出现的新 journal/终态
+            # 必须立即接管，不能把刚写入的旧缓存直接当作最终来源返回。
+            latest_selection = await self._job_outcomes.current_recovery(job_id)
+            if latest_selection.completion is not None:
+                return latest_selection.completion
             return pending
         if self._callbacks is not None:
             callback_state = await self._callbacks.state(job_id)

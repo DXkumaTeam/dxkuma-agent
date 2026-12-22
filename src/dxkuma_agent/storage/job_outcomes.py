@@ -36,6 +36,7 @@ class JobCompletion:
     profiles: list[dict[str, Any]] | None = None
     pending_outcome: str | None = None
     forget_version: int | None = None
+    observed_at: datetime | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -52,6 +53,7 @@ class JobRecovery:
     profiles: list[dict[str, Any]] | None = None
     owner_token: str | None = None
     forget_version: int | None = None
+    observed_at: datetime | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -108,20 +110,6 @@ class _RecoveryEvidence:
     round_id: str | None
     uncertain: bool
     completion: JobCompletion
-
-
-def _latest_recovery_source(
-    candidates: list[tuple[str, Any]],
-) -> str | None:
-    if not candidates:
-        return None
-    return max(
-        candidates,
-        key=lambda item: (
-            _source_timestamp(item[1]),
-            _RECOVERY_SOURCE_PRIORITY[item[0]],
-        ),
-    )[0]
 
 
 def _recovery_evidence(
@@ -214,18 +202,48 @@ def _recovery_evidence(
     return evidence
 
 
+def _is_terminal_completion(item: _RecoveryEvidence) -> bool:
+    return (
+        item.source == "completion"
+        and item.completion.outcome not in RECOVERABLE_OUTCOMES
+    )
+
+
+def _evidence_order_key(
+    item: _RecoveryEvidence,
+) -> tuple[float, int]:
+    return (
+        _source_timestamp(item.timestamp),
+        _RECOVERY_SOURCE_PRIORITY[item.source],
+    )
+
+
 def _select_evidence(
     evidence: list[_RecoveryEvidence],
 ) -> _RecoveryEvidence | None:
     if not evidence:
         return None
-    return max(
-        evidence,
-        key=lambda item: (
-            _source_timestamp(item.timestamp),
-            _RECOVERY_SOURCE_PRIORITY[item.source],
-        ),
-    )
+    # 同一非空轮次内，已提交终态 completion 是状态推进，不受 journal
+    # journal_at 时间更晚影响；不同轮次之间才按执行时点比较新旧。
+    groups: dict[str, list[_RecoveryEvidence]] = {}
+    standalone: list[tuple[float, int, _RecoveryEvidence]] = []
+    for item in evidence:
+        if item.round_id is None:
+            key = _evidence_order_key(item)
+            standalone.append((key[0], key[1], item))
+        else:
+            groups.setdefault(item.round_id, []).append(item)
+    candidates: list[tuple[float, int, _RecoveryEvidence]] = list(standalone)
+    for group in groups.values():
+        terminals = [item for item in group if _is_terminal_completion(item)]
+        pool = terminals or group
+        chosen = max(pool, key=_evidence_order_key)
+        # 以该轮次最新执行证据作为轮次新旧比较时点，避免较早的终态
+        # completion 被另一轮次按陈旧 created_at 压过。
+        group_ts = max(_source_timestamp(item.timestamp) for item in group)
+        chosen_key = _evidence_order_key(chosen)
+        candidates.append((group_ts, chosen_key[1], chosen))
+    return max(candidates, key=lambda entry: (entry[0], entry[1]))[2]
 
 
 class SqlJobOutcomes:
@@ -296,6 +314,7 @@ class SqlJobOutcomes:
         profiles: list[dict[str, Any]] | None = None,
         owner_token: str | None = None,
         forget_version: int | None = None,
+        observed_at: datetime | None = None,
     ) -> JobRecovery:
         if isinstance(recovery, JobRecovery):
             updates: dict[str, Any] = {}
@@ -319,6 +338,8 @@ class SqlJobOutcomes:
                 updates["owner_token"] = owner_token
             if forget_version is not None:
                 updates["forget_version"] = forget_version
+            if observed_at is not None:
+                updates["observed_at"] = observed_at
             return replace(recovery, **updates) if updates else recovery
         resolved_job = recovery if isinstance(recovery, str) else job_id
         if resolved_job is None or chat_id is None:
@@ -334,6 +355,7 @@ class SqlJobOutcomes:
             profiles=profiles,
             owner_token=owner_token,
             forget_version=forget_version,
+            observed_at=observed_at,
         )
 
     async def get(self, job_id: str) -> JobCompletion | None:
@@ -390,6 +412,7 @@ class SqlJobOutcomes:
         guard: OwnerCheck | None = None,
         forget_version: int | None = None,
         terminal_check: OwnerCheck | None = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """条件写入完成事实：只允许推进同一轮次，或让终态覆盖待恢复记录。
 
@@ -408,6 +431,7 @@ class SqlJobOutcomes:
             senders=senders,
             profiles=profiles,
             forget_version=forget_version,
+            observed_at=observed_at,
         )
         if session is not None:
             return await self._record(
@@ -877,7 +901,11 @@ class SqlJobOutcomes:
         # uncertain 只来自当前有效版本、且属于选中执行轮次的来源；有效旧版本
         # 或已被新轮次取代的来源不再污染当前最终结论。
         uncertain = selected.uncertain or any(
-            item.uncertain and item.round_id == selected.round_id for item in evidence
+            item.uncertain
+            and item.round_id is not None
+            and selected.round_id is not None
+            and item.round_id == selected.round_id
+            for item in evidence
         )
         return RecoveryState(
             uncertain=uncertain,
@@ -892,9 +920,11 @@ class SqlJobOutcomes:
     async def _accept_recoverable_identity(
         self, s: AsyncSession, recovery: JobRecovery
     ) -> bool:
-        """可恢复写入必须服从同一版本下已持久化的较新执行开始标记。"""
-        if recovery.round_id is None:
-            return True
+        """可恢复写入必须在写入事务内核对待持久化 started/journal 身份。
+
+        读来源与写回之间的新 journal 不能因写回时间更晚而被旧缓存压过；
+        身份缺失（round_id=None）也不能越过已有明确轮次的证据。
+        """
         row = (
             (
                 await s.execute(
@@ -902,19 +932,33 @@ class SqlJobOutcomes:
                         jr_t.c.started_round_id,
                         jr_t.c.started_forget_version,
                         jr_t.c.started_at,
+                        jr_t.c.journal_round_id,
+                        jr_t.c.journal_forget_version,
+                        jr_t.c.journal_at,
                     ).where(jr_t.c.job_id == recovery.job_id)
                 )
             )
             .mappings()
             .first()
         )
-        if row is None or row["started_at"] is None:
+        if row is None:
             return True
         current = await read_forget_version_in(s, recovery.chat_id)
-        version = _source_version(row["started_forget_version"], current)
-        if version is None:
-            return True
-        return row["started_round_id"] == recovery.round_id
+        if row["started_at"] is not None:
+            version = _source_version(row["started_forget_version"], current)
+            if version is not None and row["started_round_id"] != recovery.round_id:
+                return False
+        if row["journal_at"] is not None:
+            version = _source_version(row["journal_forget_version"], current)
+            if version is not None and row["journal_round_id"] != recovery.round_id:
+                observed = recovery.observed_at
+                journal_ts = _source_timestamp(row["journal_at"])
+                if observed is None:
+                    if _source_timestamp(datetime.now(UTC)) < journal_ts:
+                        return False
+                elif _source_timestamp(observed) <= journal_ts:
+                    return False
+        return True
 
     @staticmethod
     def _round_matches(round_id: str | None) -> ColumnElement[bool]:
@@ -954,20 +998,19 @@ class SqlJobOutcomes:
             .first()
         )
         if (
-            existing is None
-            and recovery.outcome in RECOVERABLE_OUTCOMES
+            recovery.outcome in RECOVERABLE_OUTCOMES
             and not await self._accept_recoverable_identity(s, recovery)
         ):
-            # 尚无持久化 completion 时，较新的 started 轮次优先于旧本地缓存。
+            # 可恢复缓存写回服从事务内已存在的较新 started/journal 轮次。
             return False
         values = self._completion_values(recovery)
         if existing is None:
-            now = datetime.now(UTC)
+            now = recovery.observed_at or datetime.now(UTC)
             await s.execute(
                 jc_t.insert().values(
                     job_id=recovery.job_id,
                     created_at=now,
-                    updated_at=now,
+                    updated_at=datetime.now(UTC),
                     **values,
                 )
             )
@@ -984,8 +1027,8 @@ class SqlJobOutcomes:
         now = datetime.now(UTC)
         update_values = dict(values)
         if old_round != recovery.round_id:
-            # 完成行从旧轮次改写到新轮次时，执行来源时点也必须前移。
-            update_values["created_at"] = now
+            # 完成行从旧轮次改写到新轮次时，执行来源时点随真实轮次前移。
+            update_values["created_at"] = recovery.observed_at or now
         result = cast(
             "CursorResult[Any]",
             await s.execute(
