@@ -908,7 +908,10 @@ async def test_sqlite_upgrade_repairs_partial_event_and_rejects_extra_event_inde
     try:
         async with db.session() as s:
             events = (await s.execute(pce_t.select())).mappings().all()
-        assert [(row["chat_id"], row["tokens"]) for row in events] == [("c1", 42)]
+        assert [(row["chat_id"], row["tokens"]) for row in events] == [
+            ("c1", 1),
+            ("c1", 41),
+        ]
 
         async def run(prompt: str, chat_id: str) -> str:
             return RunText("ok", 0)
@@ -933,5 +936,76 @@ async def test_sqlite_upgrade_repairs_partial_event_and_rejects_extra_event_inde
     try:
         with pytest.raises(RuntimeError, match="pending_cost_event"):
             await db.create_all()
+    finally:
+        await db.dispose()
+
+
+async def test_sqlite_upgrade_marks_old_synthetic_and_absorbs_replay(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.runner.delegator import Delegator
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.delegate import SqlDelegate
+    from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
+
+    path = tmp_path / "legacy-synthetic.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    store = SqlDelegate(db)
+    task_id = await store.create("c1", "历史任务")
+    await store.finish(task_id, state="done", result="ok")
+    await db.dispose()
+    old = "2026-12-20 12:00:00"
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE pending_cost_legacy")
+    conn.execute(
+        "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+        "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+        "VALUES (?, 'base', 'c1', 42, 0, 0, ?, ?, ?)",
+        (task_id, old, old, old),
+    )
+    conn.execute(
+        "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+        "chat_id, tokens, cache_read, cache_creation, incurred_at, created_at, "
+        "updated_at) VALUES (?, 'base', 'base', 'c1', 42, 0, 0, ?, ?, ?)",
+        (task_id, old, old, old),
+    )
+    conn.execute(
+        "UPDATE delegate_task SET cost_tokens = 42, cost_cache_read = 0, "
+        "cost_cache_creation = 0, updated_at = ? WHERE id = ?",
+        (old, task_id),
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(dsn)
+    await db.create_all()
+    store = SqlDelegate(db)
+    cost = SqlCost(db)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        async with db.session() as s:
+            markers = (await s.execute(pcl_t.select())).mappings().all()
+        assert [(row["task_id"], row["tokens"]) for row in markers] == [(task_id, 42)]
+        await delegator.flush_pending_callbacks("c1")
+        assert await cost.used_tokens("delegate", days=30) == 42
+        assert await store.add_pending_cost(
+            task_id,
+            tokens=1,
+            chat_id="c1",
+            cost_key="base",
+            event_key="known",
+            incurred_at=datetime(2026, 12, 20, 12, tzinfo=UTC),
+        )
+        assert await store.pending_cost_entries(task_id=task_id) == []
+        await delegator.flush_pending_callbacks("c1")
+        assert await cost.used_tokens("delegate", days=30) == 42
     finally:
         await db.dispose()

@@ -227,6 +227,35 @@ async def test_sqlite_memory_session_rolls_back_without_leaking_uncommitted() ->
         await db.dispose()
 
 
+async def test_sqlite_memory_nested_same_task_session_shares_transaction() -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite:///:memory:")
+    await db.create_all()
+    try:
+        with pytest.raises(RuntimeError, match="rollback"):
+            async with db.session() as outer:
+                await outer.execute(
+                    round_t.insert().values(
+                        id="r1", chat_id="c", trigger="message", state="done"
+                    )
+                )
+                await outer.flush()
+                async with db.session() as inner:
+                    visible = list(
+                        (await inner.execute(select(round_t.c.id))).scalars().all()
+                    )
+                assert visible == ["r1"]
+                raise RuntimeError("rollback")
+        async with db.session() as fresh:
+            rows = list((await fresh.execute(select(round_t.c.id))).scalars().all())
+        assert rows == []
+    finally:
+        await db.dispose()
+
+
 async def test_audit_sanitizes_exception_text_without_colon(db: Database) -> None:
     import json
 
@@ -255,4 +284,6 @@ async def test_audit_sanitizes_exception_text_without_colon(db: Database) -> Non
     assert "REASON_SECRET_ARG" not in encoded
     assert {"chat_id": "c"} in payloads
     assert {"chat_id": "c", "error_type": "RuntimeError"} in payloads
-    assert {"chat_id": "c", "reason": "no_commit"} in payloads
+    assert all(
+        "reason" not in payload and "error" not in payload for payload in payloads
+    )

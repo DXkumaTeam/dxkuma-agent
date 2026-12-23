@@ -464,6 +464,22 @@ pending_cost_event = Table(
     _updated(),
 )
 
+# 旧 0046 把部分明细归并为合成事件后丢失的原始身份；迁移时登记，
+# 之后带旧发生时间的重放可据此吸收而不再次计费。
+pending_cost_legacy = Table(
+    "pending_cost_legacy",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("chat_id", String(128), nullable=False, server_default=""),
+    Column("tokens", Integer, nullable=False, server_default="0"),
+    Column("cache_read", Integer, nullable=False, server_default="0"),
+    Column("cache_creation", Integer, nullable=False, server_default="0"),
+    Column("cutoff_at", DateTime(timezone=True)),
+    _created(),
+    _updated(),
+)
+
 scheduled_job = Table(
     "scheduled_job",
     metadata,

@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
@@ -3326,6 +3326,7 @@ async def test_stale_compensation_does_not_overwrite_newer_completion(
                 chat_id=str(event().chat),
                 outcome="interrupted",
                 round_id="round-b",
+                observed_at=datetime.now(UTC),
             )
         return staged
 
@@ -8552,3 +8553,65 @@ async def test_missing_observed_at_stage_cannot_override_explicit_journal() -> N
     assert selection.source == "journal"
     assert selection.completion is not None
     assert selection.completion.round_id == "round-new"
+
+
+async def test_missing_observed_at_terminal_record_cannot_override_newer_source() -> (
+    None
+):
+    from dxkuma_agent.storage.job_outcomes import JobRecovery, SqlJobOutcomes
+
+    for origin in ("mark_started", "journal_pending", "stage"):
+        db = Database("sqlite+aiosqlite://")
+        await db.create_all()
+        outcomes = SqlJobOutcomes(db)
+        job_id = f"job-terminal-missing-observed-{origin}"
+        chat_id = str(event().chat)
+        try:
+            if origin == "mark_started":
+                created = await outcomes.mark_started(
+                    job_id,
+                    chat_id=chat_id,
+                    round_id="round-new",
+                    forget_version=0,
+                )
+            elif origin == "journal_pending":
+                created = await outcomes.journal_pending(
+                    job_id,
+                    chat_id=chat_id,
+                    round_id="round-new",
+                    pending_outcome="silent",
+                    forget_version=0,
+                )
+            else:
+                created = await outcomes.stage(
+                    JobRecovery(
+                        job_id=job_id,
+                        chat_id=chat_id,
+                        round_id="round-new",
+                        pending_outcome="silent",
+                        forget_version=0,
+                    )
+                )
+            assert created is True
+            applied = await outcomes.record(
+                JobRecovery(
+                    job_id=job_id,
+                    chat_id=chat_id,
+                    round_id="round-old",
+                    outcome="silent",
+                    forget_version=0,
+                )
+            )
+            selection = await outcomes.current_recovery(job_id)
+            stored = await outcomes.get(job_id)
+        finally:
+            await db.dispose()
+        assert applied is False
+        if origin == "stage":
+            assert stored is not None
+            assert stored.round_id == "round-new"
+            assert stored.outcome == "pending"
+        else:
+            assert stored is None
+        assert selection.completion is not None
+        assert selection.completion.round_id == "round-new"

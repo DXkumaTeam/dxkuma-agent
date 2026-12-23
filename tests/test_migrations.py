@@ -1856,6 +1856,95 @@ def test_0045_and_0046_preserve_partial_event_identity() -> None:
         engine.dispose()
 
 
+def test_0047_cleans_conflict_ledger_and_marks_legacy_synthetic() -> None:
+    import uuid
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        conn.exec_driver_sql(_0045_EVENT_DDL)
+        conn.exec_driver_sql(
+            "CREATE TABLE cost (id VARCHAR(32) PRIMARY KEY, pool VARCHAR(16) "
+            "NOT NULL, amount FLOAT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, "
+            "input_tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_read_tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_creation_tokens INTEGER NOT NULL DEFAULT 0, "
+            "task_id VARCHAR(64), chat_id VARCHAR(128), created_at DATETIME)"
+        )
+        ts = "2026-12-20 12:00:00"
+        conn.execute(
+            sa.text(
+                "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('conflict', 'c1', 9, 0, 0, 0, :ts), "
+                "('synthetic', 'c2', 42, 0, 0, 0, :ts)"
+            ),
+            {"ts": ts},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+                "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+                "VALUES ('conflict', 'base', 'c1', 9, 0, 0, :ts, :ts, :ts), "
+                "('synthetic', 'base', 'c2', 42, 0, 0, :ts, :ts, :ts)"
+            ),
+            {"ts": ts},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at, "
+                "created_at, updated_at) VALUES ('conflict', 'base', 'base', "
+                "'c1', 9, 0, 0, :ts, :ts, :ts), ('synthetic', 'base', 'base', "
+                "'c2', 42, 0, 0, :ts, :ts, :ts)"
+            ),
+            {"ts": ts},
+        )
+        conflict_cost_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, "dxkuma-cost:conflict:base"
+        ).hex
+        conn.execute(
+            sa.text(
+                "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
+                "created_at) VALUES (:id, 'delegate', 0.0, 9, 'conflict', 'c1', "
+                ":ts)"
+            ),
+            {"id": conflict_cost_id, "ts": ts},
+        )
+        migration = _load("0047_pending_cost_legacy_repair")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+
+        pending = conn.execute(
+            sa.text("SELECT task_id, tokens FROM pending_cost ORDER BY task_id")
+        ).all()
+        events = conn.execute(
+            sa.text("SELECT task_id, event_key, tokens FROM pending_cost_event")
+        ).all()
+        legacy = conn.execute(
+            sa.text("SELECT task_id, tokens, cutoff_at FROM pending_cost_legacy")
+        ).all()
+        mirrors = dict(
+            conn.execute(
+                sa.text("SELECT id, cost_tokens FROM delegate_task ORDER BY id")
+            ).all()
+        )
+        assert pending == [("synthetic", 42)]
+        assert events == [("synthetic", "base", 42)]
+        assert [row[0] for row in legacy] == ["synthetic"]
+        assert legacy[0][1] == 42
+        assert legacy[0][2] is not None
+        assert mirrors == {"conflict": None, "synthetic": 42}
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.downgrade()
+        assert "pending_cost_legacy" not in sa.inspect(conn).get_table_names()
+    engine.dispose()
+
+
 def test_0046_creates_missing_event_table_and_validates_shape() -> None:
     migration = _load("0046_pending_cost_event_repair")
     engine = sa.create_engine("sqlite://")

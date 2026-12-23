@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
@@ -43,6 +44,9 @@ SDK_LATE_RESULT_TIMEOUT = 2.0
 _current_generation: ContextVar[str | None] = ContextVar(
     "dxkuma_delegate_generation", default=None
 )
+
+# 进程内待补写台账的取消用量；按 task_id 共享，故障解除后新消费者也能继续补写。
+_UNPERSISTED_PENDING: dict[str, tuple[str, list[dict[str, Any]], datetime | None]] = {}
 
 
 def current_delegate_generation() -> str | None:
@@ -244,6 +248,31 @@ def _reader_outcome(reader: asyncio.Task[Any]) -> tuple[bool, str | None]:
     return True, None
 
 
+def _watch_late_reader(
+    reader: asyncio.Task[Any],
+    exc: BaseException,
+    usage: Usage,
+    settled: asyncio.Future[Usage],
+    target: Any,
+) -> asyncio.Task[Any]:
+    """reader 反复吞取消时继续等其真正结束，再把最终用量交给消费者。"""
+
+    async def watch() -> None:
+        with suppress(BaseException):
+            await reader
+        drained, reader_error = _reader_outcome(reader)
+        target.result_drained = drained
+        target.result_error = reader_error
+        _attach_usage(exc, usage)
+        if not settled.done():
+            settled.set_result(usage)
+
+    watcher = asyncio.create_task(watch())
+    target.late_reader_task = watcher
+    _silence_reader(watcher)
+    return watcher
+
+
 def _start_late_settlement(
     reader: asyncio.Task[Any],
     usage: Usage,
@@ -274,11 +303,16 @@ def _start_late_settlement(
         if reader.done():
             drained, reader_error = _reader_outcome(reader)
             error = reader_error
-        target.result_drained = drained
-        target.result_error = error
-        _attach_usage(exc, usage)
-        if not settled.done():
-            settled.set_result(usage)
+            target.result_drained = drained
+            target.result_error = error
+            _attach_usage(exc, usage)
+            if not settled.done():
+                settled.set_result(usage)
+        else:
+            target.result_drained = False
+            target.result_error = error
+            _attach_usage(exc, usage)
+            _watch_late_reader(reader, exc, usage, settled, target)
         # 真实 SDK 连接必须保留到迟到结果被消费之后再退出；退出本身同样有界。
         if client is not None:
             target.client_exited = await _exit_client_bounded(client)
@@ -307,15 +341,24 @@ def _start_abandoned_settlement(
     async def settle() -> None:
         drained = False
         error: str | None = None
+        defer_settlement = False
         try:
             query_ok = False
-            try:
-                await query_task
+            finished = await _wait_task_until(query_task, SDK_LATE_RESULT_TIMEOUT)
+            if not finished:
+                error = "TimeoutError: abandoned query timed out"
+            elif query_task.cancelled():
                 query_ok = True
-            except asyncio.CancelledError:
-                drained = True
-            except BaseException as err:
-                error = f"{type(err).__name__}: {err}"[:300]
+            else:
+                try:
+                    query_error = query_task.exception()
+                except BaseException as err:
+                    error = f"{type(err).__name__}: {err}"[:300]
+                else:
+                    if query_error is None:
+                        query_ok = True
+                    else:
+                        error = (f"{type(query_error).__name__}: {query_error}")[:300]
             if query_ok:
                 reader: asyncio.Task[Any] | None
                 try:
@@ -337,20 +380,26 @@ def _start_abandoned_settlement(
                         if not finished:
                             error = "TimeoutError: abandoned query result timed out"
                             await _cancel_reader_bounded(reader)
-                        if reader.done():
-                            drained, reader_error = _reader_outcome(reader)
-                            if reader_error is not None:
-                                error = reader_error
                     except BaseException as err:
                         error = f"{type(err).__name__}: {err}"[:300]
                         if not reader.done():
                             await _cancel_reader_bounded(reader)
+                    if reader.done():
+                        drained, reader_error = _reader_outcome(reader)
+                        if reader_error is not None:
+                            error = reader_error
+                    else:
+                        defer_settlement = True
+                        target.result_drained = False
+                        target.result_error = error
+                        _attach_usage(exc, usage)
+                        _watch_late_reader(reader, exc, usage, settled, target)
         except BaseException as err:
             error = f"{type(err).__name__}: {err}"[:300]
         target.result_drained = drained
         target.result_error = error
         _attach_usage(exc, usage)
-        if not settled.done():
+        if not defer_settlement and not settled.done():
             settled.set_result(usage)
         target.client_exited = await _exit_client_bounded(client)
 
@@ -435,8 +484,14 @@ def sdk_runner(
         reader: asyncio.Task[Any] | None = None
         enter_task: asyncio.Task[Any] | None = None
         query_task: asyncio.Task[Any] | None = None
+        query_started = False
         current_exc: BaseException | None = None
         phase = "enter"
+
+        async def send_query() -> None:
+            nonlocal query_started
+            query_started = True
+            await client.query(prompt)
 
         async def abandon_or_handoff(
             task: asyncio.Task[Any] | None,
@@ -471,7 +526,7 @@ def sdk_runner(
                 enter_task = asyncio.create_task(client.__aenter__())
                 await asyncio.shield(enter_task)
                 phase = "query"
-                query_task = asyncio.create_task(client.query(prompt))
+                query_task = asyncio.create_task(send_query())
                 await asyncio.shield(query_task)
                 phase = "reader"
                 reader = asyncio.create_task(
@@ -499,11 +554,17 @@ def sdk_runner(
                     and phase == "query"
                     and query_task is not None
                     and query_task.done()
-                    and not query_task.cancelled()
-                    and query_task.exception() is None
+                    and query_started
+                    and (
+                        query_task.cancelled()
+                        or (
+                            not query_task.cancelled()
+                            and query_task.exception() is None
+                        )
+                    )
                 ):
-                    # query 已完成但取消恰好落在建立读取器之前：结果已经可取得，
-                    # 继续建立读取器消费最终 result，不能当作已经收束。
+                    # query 已发出但取消落在建立读取器之前（或 query 以取消收束）：
+                    # 请求可能已被供应商接受，仍需尝试读取最终 result。
                     try:
                         reader = asyncio.create_task(
                             collect_text(
@@ -574,6 +635,7 @@ class Delegator:
         self._callback_max_pending = callback_max_pending
         self._locks: dict[str, asyncio.Lock] = {}
         self._late_tasks: set[asyncio.Task[None]] = set()
+        self._unpersisted_pending = _UNPERSISTED_PENDING
         self._instance_id = uuid.uuid4().hex
 
     def _lock(self, chat_id: str) -> asyncio.Lock:
@@ -673,6 +735,10 @@ class Delegator:
             {str(row["chat_id"]) for row in rows}
             | {str(row["chat_id"]) for row in cost_rows if "chat_id" in row}
             | ledger_chats
+            | {
+                pending_chat
+                for pending_chat, _events, _at in self._unpersisted_pending.values()
+            }
         )
         for cid in sorted(chats):
             async with self._lock(cid):
@@ -921,6 +987,40 @@ class Delegator:
         return cleared
 
     async def _flush_pending_callbacks(self, chat_id: str) -> int:
+        for pending_task_id, (pending_chat, pending_events, pending_at) in list(
+            self._unpersisted_pending.items()
+        ):
+            if pending_chat != chat_id:
+                continue
+            if await self._persist_pending_usage(
+                pending_chat, pending_task_id, pending_events, pending_at
+            ):
+                self._unpersisted_pending.pop(pending_task_id, None)
+                row = await self._db.by_id(pending_task_id)
+                if row is not None and row["state"] == "running":
+                    totals = (
+                        sum(
+                            max(0, int(ev.get("tokens") or 0)) for ev in pending_events
+                        ),
+                        sum(
+                            max(0, int(ev.get("cache_read") or 0))
+                            for ev in pending_events
+                        ),
+                        sum(
+                            max(0, int(ev.get("cache_creation") or 0))
+                            for ev in pending_events
+                        ),
+                    )
+                    await self._db.finish(
+                        pending_task_id,
+                        state="cancelled",
+                        result=None,
+                        owner_id=row.get("owner_id"),
+                        chat_id=pending_chat,
+                        cost_events=pending_events,
+                        cost_incurred_at=pending_at,
+                        **_cost_columns(totals if any(totals) else None),
+                    )
         try:
             rows = await self._db.pending_callbacks(chat_id)
         except Exception:
@@ -1039,18 +1139,62 @@ class Delegator:
                 pass
             row = await self._db.by_id(task_id)
             if row is not None and row["state"] == "running":
-                await self._db.finish(
-                    task_id,
-                    state="cancelled",
-                    result=None,
-                    owner_id=self._instance_id,
-                    chat_id=chat_id,
-                )
+                persisted = await self._finish_with_unpersisted_usage(task_id, chat_id)
+                if persisted is CancelStatus.TIMEOUT:
+                    return persisted
+                if persisted is None:
+                    await self._db.finish(
+                        task_id,
+                        state="cancelled",
+                        result=None,
+                        owner_id=self._instance_id,
+                        chat_id=chat_id,
+                    )
                 row = await self._db.by_id(task_id)
             return _status_for_state(row["state"] if row else None)
         if not wait:
             return CancelStatus.REQUESTED
+        persisted = await self._finish_with_unpersisted_usage(task_id, chat_id)
+        if persisted is not None:
+            if persisted is CancelStatus.TIMEOUT:
+                return persisted
+            return persisted
         return await self._wait_stopped(task_id)
+
+    async def _finish_with_unpersisted_usage(
+        self, task_id: str, chat_id: str
+    ) -> CancelStatus | None:
+        unpersisted = self._unpersisted_pending.get(task_id)
+        if unpersisted is None:
+            return None
+        pending_chat, pending_events, pending_at = unpersisted
+        if not await self._persist_pending_usage(
+            pending_chat, task_id, pending_events, pending_at
+        ):
+            return CancelStatus.TIMEOUT
+        totals = (
+            sum(max(0, int(ev.get("tokens") or 0)) for ev in pending_events),
+            sum(max(0, int(ev.get("cache_read") or 0)) for ev in pending_events),
+            sum(max(0, int(ev.get("cache_creation") or 0)) for ev in pending_events),
+        )
+        current = await self._db.by_id(task_id)
+        owner_id = current.get("owner_id") if current is not None else None
+        try:
+            await self._db.finish(
+                task_id,
+                state="cancelled",
+                result=None,
+                owner_id=owner_id,
+                chat_id=chat_id,
+                cost_events=pending_events,
+                cost_incurred_at=pending_at,
+                **_cost_columns(totals if any(totals) else None),
+            )
+        except BaseException:
+            return CancelStatus.TIMEOUT
+        self._unpersisted_pending.pop(task_id, None)
+        row = await self._db.by_id(task_id)
+        return _status_for_state(row["state"] if row else None)
 
     async def _wait_stopped(self, task_id: str) -> CancelStatus:
         loop = asyncio.get_running_loop()
@@ -1491,7 +1635,14 @@ class Delegator:
                         persisted = await self._persist_pending_usage(
                             chat_id, task_id, events, cost_incurred_at
                         )
-                        if not persisted:
+                        if persisted:
+                            self._unpersisted_pending.pop(task_id, None)
+                        else:
+                            self._unpersisted_pending[task_id] = (
+                                chat_id,
+                                [dict(event) for event in events],
+                                cost_incurred_at,
+                            )
                             await self._emit_audit(
                                 "delegate_cost_lost",
                                 chat_id=chat_id,
@@ -1520,10 +1671,15 @@ class Delegator:
             if name in fields
         }
         reason = fields.get("reason")
-        if isinstance(reason, str):
-            error_type = reason.split(":", 1)[0].strip()
-            if error_type.isidentifier():
-                audit_fields["error_type"] = error_type
+        if isinstance(reason, BaseException):
+            audit_fields["error_type"] = type(reason).__name__
+        elif isinstance(reason, str):
+            candidate = reason.split(":", 1)[0].strip()
+            builtin = getattr(builtins, candidate, None)
+            if isinstance(builtin, type) and issubclass(builtin, BaseException):
+                audit_fields["error_type"] = candidate
+        if isinstance(fields.get("error"), BaseException):
+            audit_fields["error_type"] = type(fields["error"]).__name__
         if self._audit is not None:
             try:
                 await self._audit.write(kind, **audit_fields)
@@ -1564,7 +1720,7 @@ class Delegator:
             tokens=tokens,
             cache_read=cache_read,
             cache_creation=cache_creation,
-            reason=f"{type(exc).__name__}: {exc}"[:300],
+            reason=exc,
         )
 
     @staticmethod
@@ -1680,13 +1836,17 @@ class Delegator:
                 ok = ok and bool(result)
             return ok
 
-        task = asyncio.create_task(persist())
-        if not await _wait_task_uncancellable(task):
-            return False
-        try:
-            return bool(task.result())
-        except BaseException:
-            return False
+        for attempt in range(3):
+            task = asyncio.create_task(persist())
+            if await _wait_task_uncancellable(task):
+                try:
+                    if bool(task.result()):
+                        return True
+                except BaseException:
+                    pass
+            if attempt < 2:
+                await asyncio.sleep(0)
+        return False
 
     def _schedule_late_usage(
         self,
@@ -2133,7 +2293,14 @@ class Delegator:
                     persisted = await self._persist_pending_usage(
                         chat_id, task_id, cost_events or [], at
                     )
-                    if not persisted:
+                    if persisted:
+                        self._unpersisted_pending.pop(task_id, None)
+                    else:
+                        self._unpersisted_pending[task_id] = (
+                            chat_id,
+                            [dict(event) for event in (cost_events or ())],
+                            at,
+                        )
                         await self._emit_audit(
                             "delegate_cost_lost",
                             chat_id=chat_id,

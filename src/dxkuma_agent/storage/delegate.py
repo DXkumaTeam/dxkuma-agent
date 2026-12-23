@@ -29,11 +29,36 @@ from dxkuma_agent.storage.tables import delegate_task as t
 from dxkuma_agent.storage.tables import pending_cost as pc_t
 from dxkuma_agent.storage.tables import pending_cost_clause
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
+from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
 
 DELEGATE_LEASE_SECONDS = 120.0
 
 # 同进程内仍存活的委托执行；确认停止并注销之前都占用该行。
 _active_delegates: dict[str, str | None] = {}
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _pending_event_matches(
+    stored: dict[str, Any],
+    requested: tuple[int, int, int],
+    incurred_at: datetime | None,
+) -> bool:
+    existing_values = (
+        int(stored["tokens"] or 0),
+        int(stored["cache_read"] or 0),
+        int(stored["cache_creation"] or 0),
+    )
+    if existing_values != requested:
+        return False
+    if incurred_at is None:
+        return True
+    stored_at = stored.get("incurred_at")
+    if isinstance(stored_at, datetime):
+        return _as_utc(stored_at) == _as_utc(incurred_at)
+    return stored_at is None
 
 
 def register_delegate_execution(task_id: str, owner_id: str | None) -> None:
@@ -791,6 +816,35 @@ class SqlDelegate:
         ).scalar_one()
         return int(remaining)
 
+    async def _legacy_absorbed(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: str,
+        charge_key: str,
+        incurred_at: datetime | None,
+    ) -> bool:
+        """旧 0046 合成事件可能包住未知原事件；旧时间重放按已入账吸收。"""
+        row = (
+            (
+                await session.execute(
+                    select(pcl_t.c.cutoff_at)
+                    .where(pcl_t.c.task_id == task_id)
+                    .where(pcl_t.c.charge_key == charge_key)
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return False
+        if incurred_at is None:
+            return True
+        cutoff = row["cutoff_at"]
+        if isinstance(cutoff, datetime):
+            return _as_utc(incurred_at) <= _as_utc(cutoff)
+        return True
+
     async def _settled_event_state(
         self,
         session: AsyncSession,
@@ -898,6 +952,13 @@ class SqlDelegate:
                 resolved_chat = delegate_chat if delegate_chat is not None else chat_id
             if resolved_chat is None:
                 return False
+            if await self._legacy_absorbed(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                incurred_at=incurred_at,
+            ):
+                return True
             settled = await self._settled_event_state(
                 s,
                 task_id=task_id,
@@ -923,17 +984,14 @@ class SqlDelegate:
                         .mappings()
                         .first()
                     )
-                    if stored is not None:
-                        existing_values = (
-                            int(stored["tokens"] or 0),
-                            int(stored["cache_read"] or 0),
-                            int(stored["cache_creation"] or 0),
+                    if stored is not None and not _pending_event_matches(
+                        stored, requested, incurred_at
+                    ):
+                        raise RuntimeError(
+                            "pending_cost 增量事件身份冲突 "
+                            "(cost event identity conflict)："
+                            f"{task_id}/{cost_key}/{resolved_event}"
                         )
-                        if existing_values != requested:
-                            raise RuntimeError(
-                                "pending_cost 增量事件身份冲突："
-                                f"{task_id}/{cost_key}/{resolved_event}"
-                            )
                 return True
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
@@ -958,15 +1016,11 @@ class SqlDelegate:
                 .first()
             )
             if stored is not None:
-                existing_values = (
-                    int(stored["tokens"] or 0),
-                    int(stored["cache_read"] or 0),
-                    int(stored["cache_creation"] or 0),
-                )
-                if existing_values == requested:
+                if _pending_event_matches(stored, requested, incurred_at):
                     return True
                 raise RuntimeError(
-                    f"pending_cost 增量事件身份冲突：{task_id}/{cost_key}/"
+                    f"pending_cost 增量事件身份冲突 "
+                    f"(cost event identity conflict)：{task_id}/{cost_key}/"
                     f"{resolved_event}"
                 )
             await s.execute(
@@ -1051,8 +1105,21 @@ class SqlDelegate:
                 resolved_chat = delegate_chat if delegate_chat is not None else chat_id
             if resolved_chat is None:
                 return False
+            absorbed_keys: set[str] = set()
+            for event in normalized:
+                if await self._legacy_absorbed(
+                    s,
+                    task_id=task_id,
+                    charge_key=cost_key,
+                    incurred_at=event["incurred_at"],
+                ):
+                    absorbed_keys.add(str(event["event_key"]))
+            if len(absorbed_keys) == len(normalized):
+                return True
             settled_keys: set[str] = set()
             for event in normalized:
+                if str(event["event_key"]) in absorbed_keys:
+                    continue
                 settled = await self._settled_event_state(
                     s,
                     task_id=task_id,
@@ -1066,7 +1133,9 @@ class SqlDelegate:
                 )
                 if settled:
                     settled_keys.add(str(event["event_key"]))
-            if pending_row is None and len(settled_keys) == len(normalized):
+            if pending_row is None and (
+                len(settled_keys) + len(absorbed_keys) == len(normalized)
+            ):
                 return True
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
@@ -1079,6 +1148,8 @@ class SqlDelegate:
             else:
                 await self._ensure_legacy_events(s, pending_row, now=now)
             for event in normalized:
+                if str(event["event_key"]) in absorbed_keys:
+                    continue
                 stored = (
                     (
                         await s.execute(
@@ -1092,19 +1163,17 @@ class SqlDelegate:
                     .first()
                 )
                 if stored is not None:
-                    existing_values = (
-                        int(stored["tokens"] or 0),
-                        int(stored["cache_read"] or 0),
-                        int(stored["cache_creation"] or 0),
-                    )
                     requested = (
-                        event["tokens"],
-                        event["cache_read"],
-                        event["cache_creation"],
+                        int(event["tokens"]),
+                        int(event["cache_read"]),
+                        int(event["cache_creation"]),
                     )
-                    if existing_values != requested:
+                    if not _pending_event_matches(
+                        stored, requested, event["incurred_at"]
+                    ):
                         raise RuntimeError(
-                            "pending_cost 增量事件身份冲突："
+                            "pending_cost 增量事件身份冲突 "
+                            "(cost event identity conflict)："
                             f"{task_id}/{cost_key}/{event['event_key']}"
                         )
                     continue

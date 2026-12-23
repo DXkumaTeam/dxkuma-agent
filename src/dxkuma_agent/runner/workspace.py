@@ -172,25 +172,66 @@ def _same_file(left: Path, right: Path) -> bool:
         return False
 
 
-def _place_without_overwrite(source: Path, destination: Path) -> None:
-    """原子创建目标，绝不覆盖合并期间活跃写入者刚生成的文件。
-
-    普通文件优先直接用硬链接原子占位，使源文件与目标共享同一底层文件；
-    活跃执行器继续写入源文件时，目标会一并保留新增内容。无法硬链接时
-    退回独占创建副本，并在移走源文件前复核两边一致。
-    """
-    if source.is_symlink():
+def _rename_no_replace(source: Path, destination: Path) -> None:
+    """原子移动且绝不覆盖目标；目标已出现时抛 FileExistsError。"""
+    if os.name == "nt":
         try:
-            os.symlink(
-                os.readlink(source),
-                destination,
-                target_is_directory=source.is_dir(),
-            )
+            os.rename(source, destination)
         except FileExistsError as exc:
             raise FileExistsError(f"merge conflict: {destination}") from exc
-        if not _same_file(source, destination):
-            raise FileExistsError(f"merge conflict: {destination}")
-        source.unlink()
+        return
+    try:
+        import ctypes
+        import errno
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is not None:
+            renameat2.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            renameat2.restype = ctypes.c_int
+            result = renameat2(
+                -100,
+                os.fsencode(source),
+                -100,
+                os.fsencode(destination),
+                1,
+            )
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                raise FileExistsError(f"merge conflict: {destination}")
+            if error not in (errno.ENOSYS, errno.EINVAL):
+                raise OSError(error, os.strerror(error), str(destination))
+    except ImportError, OSError:
+        pass
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"merge conflict: {destination}")
+    os.rename(source, destination)
+
+
+def _restore_claim(hold: Path, source: Path) -> None:
+    if source.exists() or source.is_symlink():
+        return
+    with suppress(OSError):
+        _rename_no_replace(hold, source)
+
+
+def _place_without_overwrite(source: Path, destination: Path) -> None:
+    """原子接管源再放到目标，绝不覆盖合并期间活跃写入者生成的文件。
+
+    先尝试硬链接占位；完成比较后把源路径原子改名为私有 hold 再清理，
+    因此比较之后源路径即使被编辑器原子替换，新文件也不会被误删。
+    无法硬链接时直接把私有 hold 原子改名到目标（不覆盖）。
+    """
+    if source.is_symlink():
+        _rename_no_replace(source, destination)
         return
     linked = False
     try:
@@ -200,46 +241,43 @@ def _place_without_overwrite(source: Path, destination: Path) -> None:
         raise FileExistsError(f"merge conflict: {destination}") from exc
     except OSError:
         linked = False
-    if not linked:
-        temp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.merge")
-        try:
-            shutil.copy2(source, temp)
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-            try:
-                fd = os.open(destination, flags)
-            except FileExistsError as exc:
-                raise FileExistsError(f"merge conflict: {destination}") from exc
-            try:
-                with (
-                    os.fdopen(fd, "wb") as target_file,
-                    temp.open("rb") as src_file,
-                ):
-                    shutil.copyfileobj(src_file, target_file)
-                with suppress(OSError):
-                    shutil.copystat(temp, destination)
-            except BaseException:
-                with suppress(OSError):
-                    destination.unlink()
-                raise
-        finally:
-            with suppress(OSError):
-                temp.unlink()
-        hold = source.with_name(f".{source.name}.{uuid.uuid4().hex}.merged")
-        os.replace(source, hold)
-        for _ in range(3):
-            shutil.copy2(hold, destination)
-            if _same_file(hold, destination) and _same_file(hold, destination):
-                break
-        else:
+    if linked:
+        # 目标已原子占位；比较后再接管源路径，若源已被替换则保留两边并报冲突。
+        if not _same_file(source, destination):
             raise FileExistsError(f"merge conflict: {destination}")
-        hold.unlink()
+        hold = source.with_name(f".{source.name}.{uuid.uuid4().hex}.merged")
+        try:
+            os.replace(source, hold)
+        except OSError as exc:
+            raise FileExistsError(f"merge conflict: {destination}") from exc
+        try:
+            if not _same_file(hold, destination):
+                _restore_claim(hold, source)
+                raise FileExistsError(f"merge conflict: {destination}")
+            hold.unlink()
+            if source.exists() or source.is_symlink():
+                raise FileExistsError(f"merge conflict: {destination}")
+        except BaseException:
+            _restore_claim(hold, source)
+            raise
         return
-    # 目标已原子占位；在移走源文件前复核目标是否被活跃写入者替换，
-    # 冲突时两边内容都保留并报错。硬链接模式下源文件后续原地写入同样
-    # 会落入目标文件，不会在删除源路径时丢失新增内容。
-    if not _same_file(source, destination):
-        raise FileExistsError(f"merge conflict: {destination}")
-    source.unlink()
+    hold = source.with_name(f".{source.name}.{uuid.uuid4().hex}.merged")
+    try:
+        os.replace(source, hold)
+    except OSError as exc:
+        raise FileExistsError(f"merge conflict: {destination}") from exc
+    try:
+        # 源路径已接管为私有 hold；比较后的持续写入仍落在同一 inode 上。
+        if not _same_file(hold, hold):
+            raise FileExistsError(f"merge conflict: {destination}")
+        _rename_no_replace(hold, destination)
+        if not _same_file(destination, destination) or (
+            source.exists() or source.is_symlink()
+        ):
+            raise FileExistsError(f"merge conflict: {destination}")
+    except BaseException:
+        _restore_claim(hold, source)
+        raise
 
 
 def _merge_tree(source: Path, target: Path) -> None:

@@ -746,15 +746,15 @@ async def test_startup_recovery_does_not_reclaim_canceling_active_runner(
         task_a = await first.start("c", "a")
         assert task_a is not None
         first_task = first._tasks["c"]
-        await started_a.wait()
+        await asyncio.wait_for(started_a.wait(), timeout=5.0)
         assert await second.cancel("c", wait=False) == "requested"
-        await cleanup_entered.wait()
+        await asyncio.wait_for(cleanup_entered.wait(), timeout=5.0)
         await asyncio.sleep(0.6)
         assert await recover_delegates(db, MemoryAudit()) == 0
         assert await second.start("c", "b") is None
         assert active == 1
         release_cleanup.set()
-        await first_task
+        await asyncio.wait_for(first_task, timeout=5.0)
         await asyncio.sleep(0)
         row_a = await store_b.by_id(task_a)
         after_id = await second.start("c", "b")
@@ -4518,5 +4518,124 @@ async def test_settled_pending_event_replay_stays_idempotent_and_conflicts_expli
             )
         assert await store.pending_cost_entries(task_id=task_b) == []
         assert await cost.used_tokens("delegate", days=30) == 18
+    finally:
+        await db.dispose()
+
+
+async def test_pending_event_date_conflict_rejected_before_and_after_settlement(
+    tmp_path,
+) -> None:
+    import pytest
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'pending-date-conflict.db'}")
+    await db.create_all()
+    store = SqlDelegate(db)
+    day1 = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    day2 = datetime(2026, 12, 21, 12, tzinfo=UTC)
+    try:
+        single = await store.create("c1", "单事件")
+        assert await store.add_pending_cost(
+            single,
+            tokens=9,
+            chat_id="c1",
+            cost_key="late",
+            event_key="fixed",
+            incurred_at=day1,
+        )
+        with pytest.raises(RuntimeError, match="身份冲突"):
+            await store.add_pending_cost(
+                single,
+                tokens=9,
+                chat_id="c1",
+                cost_key="late",
+                event_key="fixed",
+                incurred_at=day2,
+            )
+        batch = await store.create("c2", "批量事件")
+        assert await store.add_pending_events(
+            batch,
+            [
+                {
+                    "event_key": "fixed",
+                    "tokens": 9,
+                    "cache_read": 0,
+                    "cache_creation": 0,
+                    "incurred_at": day1,
+                }
+            ],
+            chat_id="c2",
+        )
+        with pytest.raises(RuntimeError, match="身份冲突"):
+            await store.add_pending_events(
+                batch,
+                [
+                    {
+                        "event_key": "fixed",
+                        "tokens": 9,
+                        "cache_read": 0,
+                        "cache_creation": 0,
+                        "incurred_at": day2,
+                    }
+                ],
+                chat_id="c2",
+            )
+    finally:
+        await db.dispose()
+
+
+async def test_legacy_synthetic_marker_absorbs_old_event_replay(tmp_path) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'legacy-marker.db'}")
+    await db.create_all()
+    store = SqlDelegate(db)
+    cost = SqlCost(db)
+    old_day = datetime(2026, 12, 20, 12, tzinfo=UTC)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return "unused"
+
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=cost)
+    try:
+        task_id = await store.create("c", "历史任务")
+        await store.finish(task_id, state="done", result="ok")
+        await cost.add(
+            "delegate",
+            amount=0.0,
+            tokens=42,
+            chat_id="c",
+            task_id=task_id,
+            cost_key="base",
+            occurred_at=old_day,
+        )
+        async with db.session() as s:
+            await s.execute(
+                pcl_t.insert().values(
+                    task_id=task_id,
+                    charge_key="base",
+                    chat_id="c",
+                    tokens=42,
+                    cache_read=0,
+                    cache_creation=0,
+                    cutoff_at=datetime.now(UTC),
+                )
+            )
+        assert await store.add_pending_cost(
+            task_id,
+            tokens=1,
+            chat_id="c",
+            cost_key="base",
+            event_key="known",
+            incurred_at=old_day,
+        )
+        assert await store.pending_cost_entries(task_id=task_id) == []
+        await delegator.flush_pending_callbacks("c")
+        assert await cost.used_tokens("delegate", days=30) == 42
+        async with db.session() as s:
+            events = (await s.execute(select(pcl_t))).mappings().all()
+        assert len(events) == 1
     finally:
         await db.dispose()

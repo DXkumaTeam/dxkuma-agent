@@ -553,3 +553,69 @@ def test_merge_tree_keeps_source_write_racing_final_compare_without_hardlink(
     assert raced[0] is True
     assert (target / "work.txt").read_text(encoding="utf-8") == "active later"
     assert not any(source.iterdir())
+
+
+def test_merge_tree_preserves_source_atomic_replace_after_compare(
+    tmp_path, monkeypatch
+) -> None:
+    import pytest
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "work.txt").write_text("initial", encoding="utf-8")
+    real_same = workspace_mod._same_file
+    raced = [False]
+
+    def racing_same(left, right):
+        matched = real_same(left, right)
+        if matched and not raced[0]:
+            raced[0] = True
+            replacement = source / "replacement.txt"
+            replacement.write_text("active later", encoding="utf-8")
+            os.replace(replacement, source / "work.txt")
+        return matched
+
+    monkeypatch.setattr(workspace_mod, "_same_file", racing_same)
+    with pytest.raises(FileExistsError, match="merge conflict"):
+        _merge_tree(source, target)
+    assert raced[0] is True
+    assert (source / "work.txt").read_text(encoding="utf-8") == "active later"
+    assert (target / "work.txt").read_text(encoding="utf-8") == "initial"
+
+
+def test_merge_tree_keeps_active_target_without_hardlink(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    from dxkuma_agent.runner import workspace as workspace_mod
+    from dxkuma_agent.runner.workspace import _merge_tree
+
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "work.txt").write_text("initial", encoding="utf-8")
+    real_same = workspace_mod._same_file
+    raced = [False]
+
+    def racing_same(left, right):
+        matched = real_same(left, right)
+        if matched and not raced[0]:
+            raced[0] = True
+            (target / "work.txt").write_text("active target", encoding="utf-8")
+        return matched
+
+    def no_link(src, dst):
+        raise OSError("hardlink unsupported")
+
+    monkeypatch.setattr(workspace_mod.os, "link", no_link)
+    monkeypatch.setattr(workspace_mod, "_same_file", racing_same)
+    with pytest.raises(FileExistsError, match="merge conflict"):
+        _merge_tree(source, target)
+    assert raced[0] is True
+    assert (target / "work.txt").read_text(encoding="utf-8") == "active target"
+    assert (source / "work.txt").read_text(encoding="utf-8") == "initial"

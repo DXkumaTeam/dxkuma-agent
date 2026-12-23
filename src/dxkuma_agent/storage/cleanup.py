@@ -477,18 +477,28 @@ async def _close_candidates_async(
     *,
     wait_for_thread: bool = False,
 ) -> None:
-    """在工作线程关闭索引，正常路径有总时限，取消/异常时等工作线程关闭。"""
+    """在工作线程关闭索引，正常路径有总时限，取消/异常路径也有硬上界。"""
     task = asyncio.create_task(asyncio.to_thread(candidates.close))
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _candidate_close_timeout()
+    timeout = _candidate_close_timeout()
+    deadline = loop.time() + timeout
+    hard_deadline = deadline + timeout
     interrupted: asyncio.CancelledError | None = None
     timed_out = False
     while not task.done():
-        remaining = deadline - loop.time()
+        now = loop.time()
+        remaining = deadline - now
         if remaining <= 0 and interrupted is None and not wait_for_thread:
             timed_out = True
             break
-        wait_for = min(remaining, 5.0) if remaining > 0 else 5.0
+        hard_remaining = hard_deadline - now
+        if hard_remaining <= 0:
+            timed_out = True
+            break
+        wait_for = min(remaining, 5.0) if remaining > 0 else min(hard_remaining, 5.0)
+        if wait_for <= 0:
+            timed_out = True
+            break
         try:
             await asyncio.wait({task}, timeout=wait_for)
         except asyncio.CancelledError as exc:

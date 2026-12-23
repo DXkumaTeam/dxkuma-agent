@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -277,6 +277,33 @@ class SqlJobOutcomes:
             return "lost"
         return "ok"
 
+    async def _prepare_entry_write(
+        self,
+        s: AsyncSession,
+        guard: OwnerCheck | None,
+        *,
+        chat_id: str | None = None,
+        forget_version: int | None = None,
+    ) -> str:
+        if self._db.dialect == "sqlite" or guard is not None:
+            return await self._prepare_write(
+                s, guard, chat_id=chat_id, forget_version=forget_version
+            )
+        if forget_version is not None and chat_id is not None:
+            if await read_forget_version_in(s, chat_id) != forget_version:
+                return "stale"
+        return "ok"
+
+    async def _confirm_forget_version(
+        self, s: AsyncSession, recovery: JobRecovery
+    ) -> bool:
+        if self._db.dialect != "postgresql" or recovery.forget_version is None:
+            return True
+        return (
+            await lock_forget_version(self._db, s, recovery.chat_id)
+            == recovery.forget_version
+        )
+
     async def _guard_write(self, s: AsyncSession, guard: OwnerCheck | None) -> bool:
         return await self._prepare_write(s, guard) == "ok"
 
@@ -434,12 +461,22 @@ class SqlJobOutcomes:
             observed_at=observed_at,
         )
         if session is not None:
+            operation_now = datetime.now(UTC)
             return await self._record(
-                session, rec, guard=guard, terminal_check=terminal_check
+                session,
+                rec,
+                guard=guard,
+                terminal_check=terminal_check,
+                operation_now=operation_now,
             )
         async with self._db.transaction() as s:
+            operation_now = datetime.now(UTC)
             return await self._record(
-                s, rec, guard=guard, terminal_check=terminal_check
+                s,
+                rec,
+                guard=guard,
+                terminal_check=terminal_check,
+                operation_now=operation_now,
             )
 
     async def stage(
@@ -470,10 +507,21 @@ class SqlJobOutcomes:
         )
         if rec.round_id is None or rec.pending_outcome is None:
             raise TypeError("stage requires round_id and pending_outcome")
+        operation_now = datetime.now(UTC)
         async with self._db.transaction() as s:
-            if not await self._guard_write(s, guard):
+            if (
+                await self._prepare_entry_write(
+                    s,
+                    guard,
+                    chat_id=rec.chat_id,
+                    forget_version=rec.forget_version,
+                )
+                != "ok"
+            ):
                 return False
-            if not await self._accept_recoverable_identity(s, rec):
+            if not await self._accept_under_job_lock(s, rec):
+                return False
+            if not await self._confirm_forget_version(s, rec):
                 return False
             existing = (
                 (
@@ -488,12 +536,13 @@ class SqlJobOutcomes:
             )
             values = self._completion_values(rec)
             if existing is None:
-                now = rec.observed_at or datetime.now(UTC)
+                source_at = rec.observed_at or operation_now
+                now = datetime.now(UTC)
                 await s.execute(
                     jc_t.insert().values(
                         job_id=rec.job_id,
-                        created_at=now,
-                        updated_at=datetime.now(UTC),
+                        created_at=source_at,
+                        updated_at=now,
                         **values,
                     )
                 )
@@ -505,7 +554,7 @@ class SqlJobOutcomes:
             update_values = dict(values)
             if existing["round_id"] != rec.round_id:
                 # 同一恢复行改用新执行轮次时，来源时点随身份一起更新。
-                update_values["created_at"] = rec.observed_at or now
+                update_values["created_at"] = rec.observed_at or operation_now
             result = cast(
                 "CursorResult[Any]",
                 await s.execute(
@@ -568,9 +617,10 @@ class SqlJobOutcomes:
             "round_id": rec.round_id,
             "forget_version": rec.forget_version,
         }
+        operation_now = datetime.now(UTC)
         async with self._db.transaction() as s:
             if (
-                await self._prepare_write(
+                await self._prepare_entry_write(
                     s,
                     guard,
                     chat_id=rec.chat_id,
@@ -579,9 +629,12 @@ class SqlJobOutcomes:
                 != "ok"
             ):
                 return False
-            if not await self._accept_recoverable_identity(s, rec):
+            if not await self._accept_under_job_lock(s, rec):
+                return False
+            if not await self._confirm_forget_version(s, rec):
                 return False
             now = datetime.now(UTC)
+            source_at = rec.observed_at or operation_now
             await s.execute(
                 audit_t.insert().values(
                     kind=JOB_STARTED_KIND,
@@ -596,7 +649,7 @@ class SqlJobOutcomes:
                 started_round_id=rec.round_id,
                 started_owner_token=rec.owner_token,
                 started_forget_version=rec.forget_version,
-                started_at=now,
+                started_at=source_at,
                 updated_at=now,
             )
             upd = stmt.excluded
@@ -692,9 +745,10 @@ class SqlJobOutcomes:
             "pending_outcome": rec.pending_outcome,
             "forget_version": rec.forget_version,
         }
+        operation_now = datetime.now(UTC)
         async with self._db.transaction() as s:
             if (
-                await self._prepare_write(
+                await self._prepare_entry_write(
                     s,
                     guard,
                     chat_id=rec.chat_id,
@@ -703,9 +757,12 @@ class SqlJobOutcomes:
                 != "ok"
             ):
                 return False
-            if not await self._accept_recoverable_identity(s, rec):
+            if not await self._accept_under_job_lock(s, rec):
+                return False
+            if not await self._confirm_forget_version(s, rec):
                 return False
             now = datetime.now(UTC)
+            source_at = rec.observed_at or operation_now
             await s.execute(
                 audit_t.insert().values(
                     kind=JOURNAL_KIND,
@@ -724,7 +781,7 @@ class SqlJobOutcomes:
                 journal_profiles=rec.profiles,
                 journal_owner_token=rec.owner_token,
                 journal_forget_version=rec.forget_version,
-                journal_at=now,
+                journal_at=source_at,
                 updated_at=now,
             )
             upd = stmt.excluded
@@ -929,7 +986,31 @@ class SqlJobOutcomes:
         """锁定并检查当前持久化恢复事实是否已有不可降级的 uncertain 结论。"""
         return (await self.recovery_state(job_id, session)).uncertain
 
+    async def _lock_job(self, s: AsyncSession, job_id: str) -> None:
+        if self._db.dialect == "postgresql":
+            # 空行首次写入也必须按 job 串行化；行锁锁不住尚不存在的记录。
+            await s.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:job_id, 0))"),
+                {"job_id": job_id},
+            )
+
+    async def _accept_under_job_lock(
+        self, s: AsyncSession, recovery: JobRecovery
+    ) -> bool:
+        if not await self._accept_recoverable_identity(s, recovery):
+            return False
+        await self._lock_job(s, recovery.job_id)
+        # 锁后再复核一次，保证锁外读取与写入之间出现的新来源仍能裁决。
+        return await self._accept_identity_locked(s, recovery)
+
     async def _accept_recoverable_identity(
+        self,
+        s: AsyncSession,
+        recovery: JobRecovery,
+    ) -> bool:
+        return await self._accept_identity_locked(s, recovery)
+
+    async def _accept_identity_locked(
         self,
         s: AsyncSession,
         recovery: JobRecovery,
@@ -997,9 +1078,10 @@ class SqlJobOutcomes:
         *,
         guard: OwnerCheck | None = None,
         terminal_check: OwnerCheck | None = None,
+        operation_now: datetime | None = None,
     ) -> bool:
         if (
-            await self._prepare_write(
+            await self._prepare_entry_write(
                 s,
                 guard,
                 chat_id=recovery.chat_id,
@@ -1009,6 +1091,11 @@ class SqlJobOutcomes:
         ):
             return False
         if terminal_check is not None and await terminal_check(s):
+            return False
+        if not await self._accept_under_job_lock(s, recovery):
+            # 所有恢复写入（含终态）共用同一事务内身份裁决。
+            return False
+        if not await self._confirm_forget_version(s, recovery):
             return False
         existing = (
             (
@@ -1021,15 +1108,10 @@ class SqlJobOutcomes:
             .mappings()
             .first()
         )
-        if (
-            recovery.outcome in RECOVERABLE_OUTCOMES
-            and not await self._accept_recoverable_identity(s, recovery)
-        ):
-            # 可恢复缓存写回服从事务内已存在的较新 started/journal 轮次。
-            return False
         values = self._completion_values(recovery)
+        fallback_now = operation_now or datetime.now(UTC)
         if existing is None:
-            now = recovery.observed_at or datetime.now(UTC)
+            now = recovery.observed_at or fallback_now
             await s.execute(
                 jc_t.insert().values(
                     job_id=recovery.job_id,
@@ -1043,16 +1125,13 @@ class SqlJobOutcomes:
         old_round = existing["round_id"]
         recoverable_old = old_outcome in RECOVERABLE_OUTCOMES
         same_round = old_round == recovery.round_id
-        if recoverable_old:
-            if not same_round and recovery.outcome in RECOVERABLE_OUTCOMES:
-                return False
-        elif recovery.outcome != old_outcome or not same_round:
+        if not recoverable_old and (recovery.outcome != old_outcome or not same_round):
             return False
         now = datetime.now(UTC)
         update_values = dict(values)
         if old_round != recovery.round_id:
             # 完成行从旧轮次改写到新轮次时，执行来源时点随真实轮次前移。
-            update_values["created_at"] = recovery.observed_at or now
+            update_values["created_at"] = recovery.observed_at or fallback_now
         result = cast(
             "CursorResult[Any]",
             await s.execute(
