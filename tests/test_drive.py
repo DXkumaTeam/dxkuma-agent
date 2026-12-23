@@ -89,3 +89,27 @@ async def test_due_intents(drive: SqlDrive) -> None:
             await s.execute(select(intent.c.state).where(intent.c.id == "i1"))
         ).scalar_one()
     assert state == "fired"
+
+
+async def test_sqlite_override_due_is_utc_aware_for_tick_path() -> None:
+    from dxkuma_agent.domain import ChatKey, Scope
+    from dxkuma_agent.entry_reactive import _tick_path
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    drive = SqlDrive(db)
+    now = datetime.now(UTC)
+    chat = ChatKey("test", Scope.PRIVATE, "c1")
+    try:
+        await drive.reset(str(chat), now=now, base_seconds=10)
+        await drive.arm_override(str(chat), now=now, seconds=5)
+        due = await drive.due(now + timedelta(seconds=6))
+        assert len(due) == 1
+        assert due[0]["override_until"].tzinfo is not None
+        path = _tick_path(chat, due[0], [], now + timedelta(seconds=6))
+        assert path is not None and path.value == "immediate_followup"
+        naive = {"override_until": datetime(2026, 1, 1, 0, 0, 0)}
+        path = _tick_path(chat, naive, [], datetime(2026, 1, 1, 1, 0, tzinfo=UTC))
+        assert path is not None and path.value == "immediate_followup"
+    finally:
+        await db.dispose()

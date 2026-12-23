@@ -166,6 +166,7 @@ async def test_queue_timeout_drops_waiter_and_notifies() -> None:
     started = asyncio.Event()
     release = asyncio.Event()
     dropped: list[list[str]] = []
+    timed_out = asyncio.Event()
 
     async def handler(batch: Batch) -> None:
         started.set()
@@ -174,6 +175,7 @@ async def test_queue_timeout_drops_waiter_and_notifies() -> None:
     async def on_timeout(events, reason: str) -> None:
         dropped.append([e.text for e in events])
         assert reason == "timeout"
+        timed_out.set()
 
     d = Dispatcher(
         handler,
@@ -186,7 +188,46 @@ async def test_queue_timeout_drops_waiter_and_notifies() -> None:
     await d.submit(event("c1", "a"))
     await started.wait()
     await d.submit(event("c2", "late"))
-    await asyncio.sleep(0.1)
+    await asyncio.wait_for(timed_out.wait(), timeout=2.0)
     release.set()
     await d.join()
     assert dropped == [["late"]]
+
+
+async def test_same_chat_queue_wait_counts_while_running() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    batches: list[list[str]] = []
+    dropped: list[list[str]] = []
+    timed_out = asyncio.Event()
+
+    async def handler(batch: Batch) -> None:
+        batches.append([e.text for e in batch.events])
+        started.set()
+        await release.wait()
+
+    async def on_timeout(events, reason: str) -> None:
+        assert reason == "timeout"
+        dropped.append([e.text for e in events])
+        timed_out.set()
+
+    d = Dispatcher(
+        handler,
+        concurrency=1,
+        queue_limit=10,
+        debounce_seconds=0,
+        queue_wait_seconds=0.05,
+        on_timeout=on_timeout,
+    )
+    try:
+        await d.submit(event("c1", "a"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await d.submit(event("c1", "late"))
+        await asyncio.wait_for(timed_out.wait(), timeout=2.0)
+        release.set()
+        await d.join()
+    finally:
+        release.set()
+        await d.close()
+    assert dropped == [["late"]]
+    assert batches == [["a"]]

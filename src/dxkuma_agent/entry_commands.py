@@ -453,14 +453,15 @@ async def _on_why_query(bot: Bot, event: Event) -> None:
         )
         mood = (state.valence, state.energy)
     if er._cost is not None:
-        if await er._cost.over("embedding", er.SETTINGS.cost_cap_embedding):
-            if er._audit is not None:
-                await er._audit.write(
-                    "cost_rejected",
-                    chat_id=str(inbound.chat),
-                    pool="embedding",
-                    path="why_query",
-                )
+        from dxkuma_agent.memory.embedding import admit_embedding
+
+        if not await admit_embedding(
+            er._cost,
+            cap=er.SETTINGS.cost_cap_embedding,
+            chat_id=str(inbound.chat),
+            path="why_query",
+            audit=er._audit,
+        ):
             rows = await er._memory.search_text(
                 inbound.chat,
                 inbound.sender_id,
@@ -469,16 +470,17 @@ async def _on_why_query(bot: Bot, event: Event) -> None:
             )
             await why_query_cmd.finish(render_offline(rows))
             return
-        await er._cost.add("embedding", chat_id=str(inbound.chat))
     try:
-        from dxkuma_agent.memory.embedding import embed_meter
+        from dxkuma_agent.memory.embedding import charge_embedding, embed_meter
 
         with embed_meter() as meter:
             vector = (await er._embedder.embed([query[:200]]))[0]
-        if meter[0] and er._cost is not None:
-            await er._cost.add(
-                "embedding", amount=0.0, tokens=meter[0], chat_id=str(inbound.chat)
-            )
+        await charge_embedding(
+            er._cost,
+            chat_id=str(inbound.chat),
+            tokens=meter[0],
+            calls=1,
+        )
     except Exception:
         rows = await er._memory.search_text(
             inbound.chat,

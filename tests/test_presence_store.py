@@ -135,3 +135,27 @@ async def test_escalation_and_circadian(pres: SqlPresence, db: Database) -> None
     )
     assert late.energy < noon.energy
     assert isinstance(late, AffectState)
+
+
+async def test_empty_speaker_private_polarity_falls_back_to_native_user(
+    db: Database,
+) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.tables import affect_slow
+
+    affect = SqlAffect(db)
+    await affect.apply_polarity(
+        "onebot11:private:u1", polarity=0.8, speaker_id="", label="praise", rates=R
+    )
+    async with db.session() as s:
+        rows = (
+            (
+                await s.execute(
+                    select(affect_slow).where(affect_slow.c.subject_kind == "user")
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [row["subject_id"] for row in rows] == ["u1"]

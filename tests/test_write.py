@@ -338,3 +338,27 @@ async def test_knowledge_category_forces_sensitive(db: Database) -> None:
         row = (await s.execute(select(knowledge_t))).mappings().one()
     assert row["sensitivity"] == "sensitive"
     assert row["sensitive_category"] == "医疗"
+
+
+async def test_synthetic_empty_senders_use_private_target_for_polarity(
+    db: Database,
+) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.storage.tables import affect_slow
+
+    await write_commit(
+        db,
+        CommitPayload(interaction_polarity=0.5),
+        "test:private:123",
+        senders=[("", "")],
+    )
+    async with db.session() as s:
+        rows = (await s.execute(select(affect_slow))).mappings().all()
+    subjects = {
+        (row["subject_kind"], row["subject_id"])
+        for row in rows
+        if row["subject_kind"] == "user"
+    }
+    assert ("user", "123") in subjects
+    assert ("user", "test:private:123") not in subjects

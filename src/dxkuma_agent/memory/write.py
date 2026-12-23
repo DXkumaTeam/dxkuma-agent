@@ -15,6 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.config import SETTINGS
+from dxkuma_agent.domain import ChatKey, Scope
 from dxkuma_agent.memory.commit import CommitPayload, KnowledgeEntry, Sensitivity
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import (
@@ -290,6 +291,7 @@ async def write_commit(
     *,
     round_id: str = "",
     senders: list[tuple[str, str]] | None = None,
+    speaker_id: str | None = None,
     promotion_days: int = 2,
     today: date | None = None,
     session: AsyncSession | None = None,
@@ -600,10 +602,24 @@ async def write_commit(
         if payload.interaction_polarity:
             from dxkuma_agent.storage.affect import SqlAffect
 
+            resolved_speaker = _resolve(speaker_id) if speaker_id else None
+            if resolved_speaker is None:
+                for sender_id, _sender_name in reversed(senders or []):
+                    candidate = _resolve(sender_id)
+                    if candidate is not None:
+                        resolved_speaker = candidate
+                        break
+            if resolved_speaker is None:
+                try:
+                    parsed_chat = ChatKey.parse(chat_id)
+                except ValueError:
+                    parsed_chat = None
+                if parsed_chat is not None and parsed_chat.scope is Scope.PRIVATE:
+                    resolved_speaker = parsed_chat.native_id
             await SqlAffect(db, params=SETTINGS.affect).apply_polarity(
                 chat_id,
                 polarity=payload.interaction_polarity,
-                speaker_id=senders[-1][0] if senders else None,
+                speaker_id=resolved_speaker,
                 label="delta",
                 session=s,
             )

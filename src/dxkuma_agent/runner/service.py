@@ -34,7 +34,12 @@ from dxkuma_agent.memory.commit import (
     profiles_from_json,
     profiles_to_json,
 )
-from dxkuma_agent.memory.embedding import Embedder, embed_meter
+from dxkuma_agent.memory.embedding import (
+    Embedder,
+    admit_embedding,
+    charge_embedding,
+    embed_meter,
+)
 from dxkuma_agent.memory.ingest import embed_commit
 from dxkuma_agent.memory.sent_log import (
     LEGACY_INDEX_SEARCH_CAP,
@@ -62,6 +67,7 @@ from dxkuma_agent.runner.callback_scan import CallbackResult
 from dxkuma_agent.runner.dispatcher import Batch, Dispatcher
 from dxkuma_agent.runner.outcome import RunOutcome
 from dxkuma_agent.runner.pipeline import Phase, Pipeline
+from dxkuma_agent.runner.retention import persists, retention_for
 from dxkuma_agent.runner.round_config import RoundConfig
 from dxkuma_agent.runner.self_control import RateBudget
 from dxkuma_agent.runner.state import Round, TriggerKind
@@ -69,6 +75,7 @@ from dxkuma_agent.runner.transaction import JobInvalidated, RoundTransaction
 from dxkuma_agent.storage import claims as claim_cfg
 from dxkuma_agent.storage.affect import SqlAffect
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+from dxkuma_agent.storage.audit import scrub_round_transcript
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cleanup import forget_version
 from dxkuma_agent.storage.decision import SqlDecisions
@@ -88,6 +95,19 @@ from dxkuma_agent.storage.schedule import SqlSchedule
 from dxkuma_agent.storage.slow_interrupt import SqlSlowInterrupt
 from dxkuma_agent.storage.status import SqlTyping
 from dxkuma_agent.storage.tables import event as event_t
+
+_POOL_BY_PATH = {
+    TriggerPath.REACTIVE: "reply",
+    TriggerPath.CALLBACK: "reply",
+    TriggerPath.SLOW_INTERRUPT: "reply",
+    TriggerPath.DRIVE_TICK: "proactive",
+    TriggerPath.IMMEDIATE_FOLLOWUP: "proactive",
+    TriggerPath.ENVIRONMENT_SIGNAL: "proactive",
+}
+
+
+def _cost_pool(path: TriggerPath) -> str:
+    return _POOL_BY_PATH[path]
 
 
 @dataclass(slots=True)
@@ -421,13 +441,12 @@ class RoundService:
                     with embed_meter() as meter:
                         vector = (await self._embedder.embed([query]))[0]
                     if not await is_forgotten():
-                        if meter[0] and self._cost is not None:
-                            await self._cost.add(
-                                "embedding",
-                                amount=0.0,
-                                tokens=meter[0],
-                                chat_id=str(chat),
-                            )
+                        await charge_embedding(
+                            self._cost,
+                            chat_id=str(chat),
+                            tokens=meter[0],
+                            calls=1,
+                        )
                         if not await is_forgotten():
                             recalled = await memory.recall(
                                 chat,
@@ -1244,148 +1263,178 @@ class RoundService:
         chat = ChatKey(
             payload["platform"], Scope(payload["scope"]), payload["native_id"]
         )
-        async with self._dispatcher.exclusive(job["chat_id"]) as admitted:
-            if not admitted:
+        schedule = self._schedule
+        token: str | None = None
+        if schedule is not None:
+            # 先认领到期作业，排队/等待超时后放弃本次过时评估，避免后续扫描
+            # 再把同一条已过时作业重新执行。
+            token = await schedule.claim(job_id)
+            if token is None:
                 return
-            transport, ready = self._resolve_transport(chat)
-            if not ready:
-                return
-            schedule = self._schedule
-            token: str | None = None
-            if schedule is not None:
-                token = await schedule.claim(job_id)
-                if token is None:
-                    return
-            lost = asyncio.Event()
-            owner_check: Callable[[], Awaitable[bool]] | None = None
-            owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None
-            linger_guard: _OwnerGuard | None = None
+        transport, ready = self._resolve_transport(chat)
+        if not ready:
             if schedule is not None and token is not None:
-                current_token = token
-
-                async def linger_owner() -> bool:
-                    if lost.is_set():
-                        return False
-                    return await schedule.owned(job_id, current_token)
-
-                async def linger_owner_in(session: AsyncSession) -> bool:
-                    if lost.is_set():
-                        return False
-                    return await schedule.owned(job_id, current_token, session=session)
-
-                owner_check = linger_owner
-                owner_check_in = linger_owner_in
-                linger_guard = _OwnerGuard(
-                    linger_owner, linger_owner_in, token=current_token
-                )
-            if schedule is not None and token is not None:
-                completion = await self._load_completion(job_id, linger_guard)
-                if completion is not None:
-                    if completion.outcome in RECOVERABLE_OUTCOMES:
-                        if not await schedule.owned(job_id, token):
-                            return
-                        final = await self._recover_job_memory(completion, linger_guard)
-                        await self._audit.write(
-                            "linger_recovered",
-                            chat_id=job["chat_id"],
-                            job_id=job_id,
-                            send_state=self._recovery_send_state(
-                                final, completion.payload
-                            ),
-                        )
-                        if final is None:
-                            await schedule.finish(job_id, state="pending", token=token)
-                        else:
-                            await schedule.finish(job_id, token=token)
-                        return
-                    await self._audit.write(
-                        "linger_recovered",
-                        chat_id=job["chat_id"],
-                        job_id=job_id,
-                        send_state=completion.outcome,
-                    )
-                    await schedule.finish(job_id, token=token)
-                    return
-                state = await self._job_send_state(job["chat_id"], job_id)
-                if state is not None:
-                    await self._audit.write(
-                        "linger_recovered",
-                        chat_id=job["chat_id"],
-                        job_id=job_id,
-                        send_state=state,
-                    )
-                    if state in {"sent", "uncertain"}:
+                await schedule.finish(job_id, state="pending", token=token)
+            return
+        try:
+            async with self._dispatcher.exclusive(job["chat_id"]) as admitted:
+                if not admitted:
+                    if schedule is not None and token is not None:
                         await schedule.finish(job_id, token=token)
-                    elif state == "missing":
-                        await schedule.finish(job_id, state="pending", token=token)
                     return
-            actor = payload.get("actor") or ""
-            event = self._synthetic(chat, actor, "linger", "", transport=transport)
-            batch = Batch(job["chat_id"], [event])
-            renew_task: asyncio.Task[bool] | None = None
-            run_task: asyncio.Task[RunOutcome] | None = None
-            lost_task: asyncio.Task[bool] | None = None
+                return await self._linger_admitted(
+                    payload,
+                    job_id,
+                    chat,
+                    transport,
+                    schedule=schedule,
+                    token=token,
+                )
+        except BaseException:
             if schedule is not None and token is not None:
-                assert owner_check is not None
-                assert owner_check_in is not None
-                assert linger_guard is not None
-                renew_task = asyncio.create_task(
-                    claim_cfg.renew_until_lost(
-                        lambda: schedule.renew(job_id, token),
-                        lost=lost,
+                with suppress(Exception):
+                    await schedule.finish(job_id, state="pending", token=token)
+            raise
+
+    async def _linger_admitted(
+        self,
+        payload: dict,
+        job_id: str,
+        chat: ChatKey,
+        transport: object,
+        *,
+        schedule: SqlSchedule | None,
+        token: str | None,
+    ) -> None:
+        job_chat_id = str(chat)
+        lost = asyncio.Event()
+        owner_check: Callable[[], Awaitable[bool]] | None = None
+        owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None
+        linger_guard: _OwnerGuard | None = None
+        if schedule is not None and token is not None:
+            current_token = token
+
+            async def linger_owner() -> bool:
+                if lost.is_set():
+                    return False
+                return await schedule.owned(job_id, current_token)
+
+            async def linger_owner_in(session: AsyncSession) -> bool:
+                if lost.is_set():
+                    return False
+                return await schedule.owned(job_id, current_token, session=session)
+
+            owner_check = linger_owner
+            owner_check_in = linger_owner_in
+            linger_guard = _OwnerGuard(
+                linger_owner, linger_owner_in, token=current_token
+            )
+        if schedule is not None and token is not None:
+            completion = await self._load_completion(job_id, linger_guard)
+            if completion is not None:
+                if completion.outcome in RECOVERABLE_OUTCOMES:
+                    if not await schedule.owned(job_id, token):
+                        return
+                    final = await self._recover_job_memory(completion, linger_guard)
+                    await self._audit.write(
+                        "linger_recovered",
+                        chat_id=job_chat_id,
+                        job_id=job_id,
+                        send_state=self._recovery_send_state(final, completion.payload),
                     )
-                )
-            outcome: RunOutcome | None = None
-            try:
-                run_task = asyncio.create_task(
-                    self._run(
-                        batch,
-                        chat,
-                        actor,
-                        GateKind.PERIODIC,
-                        TriggerPath.SLOW_INTERRUPT,
-                        round_trigger=TriggerKind.FOLLOWUP,
-                        skip_delay=True,
-                        idempotency_scope=job_id,
-                        owner_check=owner_check,
-                        owner_check_in=owner_check_in,
-                        owner_token=token,
-                        linger_claim=((job_id, token) if token is not None else None),
-                    )
-                )
-                if renew_task is not None:
-                    lost_task = asyncio.create_task(lost.wait())
-                    await asyncio.wait(
-                        {run_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if lost.is_set():
-                        if not run_task.done():
-                            run_task.cancel()
-                        with suppress(BaseException):
-                            await run_task
-                        outcome = None
+                    if final is None:
+                        await schedule.finish(job_id, state="pending", token=token)
                     else:
-                        outcome = await run_task
-                else:
-                    outcome = await run_task
-            finally:
-                if lost_task is not None:
-                    lost_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await lost_task
-                if renew_task is not None:
-                    renew_task.cancel()
-                    with suppress(BaseException):
-                        await renew_task
-                if run_task is not None and not run_task.done():
-                    run_task.cancel()
+                        await schedule.finish(job_id, token=token)
+                    return
+                await self._audit.write(
+                    "linger_recovered",
+                    chat_id=job_chat_id,
+                    job_id=job_id,
+                    send_state=completion.outcome,
+                )
+                await schedule.finish(job_id, token=token)
+                return
+            state = await self._job_send_state(job_chat_id, job_id)
+            if state is not None:
+                await self._audit.write(
+                    "linger_recovered",
+                    chat_id=job_chat_id,
+                    job_id=job_id,
+                    send_state=state,
+                )
+                if state in {"sent", "uncertain"}:
+                    await schedule.finish(job_id, token=token)
+                elif state == "missing":
+                    await schedule.finish(job_id, state="pending", token=token)
+                return
+        actor = payload.get("actor") or ""
+        event = self._synthetic(chat, actor, "linger", "", transport=transport)
+        batch = Batch(job_chat_id, [event])
+        renew_task: asyncio.Task[bool] | None = None
+        run_task: asyncio.Task[RunOutcome] | None = None
+        lost_task: asyncio.Task[bool] | None = None
+        if schedule is not None and token is not None:
+            assert owner_check is not None
+            assert owner_check_in is not None
+            assert linger_guard is not None
+            renew_task = asyncio.create_task(
+                claim_cfg.renew_until_lost(
+                    lambda: schedule.renew(job_id, token),
+                    lost=lost,
+                )
+            )
+        outcome: RunOutcome | None = None
+        try:
+            run_task = asyncio.create_task(
+                self._run(
+                    batch,
+                    chat,
+                    actor,
+                    GateKind.PERIODIC,
+                    TriggerPath.SLOW_INTERRUPT,
+                    round_trigger=TriggerKind.FOLLOWUP,
+                    skip_delay=True,
+                    idempotency_scope=job_id,
+                    owner_check=owner_check,
+                    owner_check_in=owner_check_in,
+                    owner_token=token,
+                    linger_claim=((job_id, token) if token is not None else None),
+                )
+            )
+            if renew_task is not None:
+                lost_task = asyncio.create_task(lost.wait())
+                await asyncio.wait(
+                    {run_task, lost_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if lost.is_set():
+                    if not run_task.done():
+                        run_task.cancel()
                     with suppress(BaseException):
                         await run_task
-            if self._schedule and token is not None:
-                if outcome is None or outcome.ownership_lost or outcome.memory_failed:
-                    await self._schedule.finish(job_id, state="pending", token=token)
+                    outcome = None
                 else:
-                    await self._schedule.finish(job_id, token=token)
+                    outcome = await run_task
+            else:
+                outcome = await run_task
+        finally:
+            if lost_task is not None:
+                lost_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await lost_task
+            if renew_task is not None:
+                renew_task.cancel()
+                with suppress(BaseException):
+                    await renew_task
+            if run_task is not None and not run_task.done():
+                run_task.cancel()
+                with suppress(BaseException):
+                    await run_task
+        if self._schedule and token is not None:
+            if outcome is None or outcome.ownership_lost or outcome.memory_failed:
+                await self._schedule.finish(job_id, state="pending", token=token)
+            else:
+                await self._schedule.finish(job_id, token=token)
 
     async def _gate(
         self,
@@ -1497,7 +1546,7 @@ class RoundService:
             affect = replace(
                 affect, energy=min(1.0, max(-1.0, affect.energy + energy_boost))
             )
-        pool = "proactive" if kind is GateKind.PERIODIC else "reply"
+        pool = _cost_pool(path)
         decision_id: str | None = None
         budget_remaining: float | None = None
         if self._presence and kind is not None:
@@ -1597,7 +1646,10 @@ class RoundService:
             owner_check=owner_check,
             owner_check_in=owner_check_in,
         )
+        tx.db = self._db
         tx.forget_version = forget_version_start
+        retention = retention_for(round_trigger)
+        tx.retention = retention
         if self._round_store:
             await self._round_store.create(rnd)
         transcript = [
@@ -1758,11 +1810,8 @@ class RoundService:
                     await self._presence.add_unanswered(rnd.chat_id, r.message_id)
         pipeline.enter(Phase.COMMIT)
         written = False
-        # 未接话的插句嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
-        ephemeral = (
-            round_trigger in {TriggerKind.SLOW_INTERRUPT, TriggerKind.ENVIRONMENT}
-            and not delivered_records
-        )
+        # 未接话的插嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
+        ephemeral = not persists(retention, bool(delivered_records))
         persist_required = bool(
             rnd.committed and tx.payload and self._db and not ephemeral
         )
@@ -1855,8 +1904,11 @@ class RoundService:
                             rnd.chat_id,
                             round_id=rnd.id,
                             senders=[
-                                (e.sender_id, e.sender_name) for e in batch.events
+                                (e.sender_id, e.sender_name)
+                                for e in batch.events
+                                if e.sender_id
                             ],
+                            speaker_id=actor or None,
                             promotion_days=self._cfg.profile_promotion_days,
                             session=s,
                         )
@@ -1917,7 +1969,13 @@ class RoundService:
                     rnd.chat_id,
                     events=len(tx.payload.events),
                     facts=len(tx.payload.facts),
-                    senders=len({e.sender_id for e in batch.events}),
+                    senders=len(
+                        {
+                            e.sender_id
+                            for e in batch.events
+                            if e.sender_id and not e.synthetic
+                        }
+                    ),
                 )
             except Exception as exc:
                 with suppress(Exception):
@@ -1932,16 +1990,13 @@ class RoundService:
         ):
             embed_ok = True
             if self._cost is not None:
-                if await self._cost.over("embedding", self._caps.get("embedding", 0)):
-                    await self._audit.write(
-                        "cost_rejected",
-                        chat_id=rnd.chat_id,
-                        pool="embedding",
-                        path=path.value,
-                    )
-                    embed_ok = False
-                else:
-                    await self._cost.add("embedding", chat_id=rnd.chat_id)
+                embed_ok = await admit_embedding(
+                    self._cost,
+                    cap=self._caps.get("embedding", 0),
+                    chat_id=rnd.chat_id,
+                    path=path.value,
+                    audit=self._audit,
+                )
             if embed_ok:
                 try:
                     async with asyncio.timeout(self._cfg.embed_seconds):
@@ -1956,12 +2011,12 @@ class RoundService:
                                 model=self._cfg.embed_model,
                                 batch_limit=self._cfg.embed_batch_limit,
                             )
-                    if meter[0] and self._cost is not None:
-                        await self._cost.add(
-                            "embedding",
-                            amount=0.0,
-                            tokens=meter[0],
+                    if n:
+                        await charge_embedding(
+                            self._cost,
                             chat_id=rnd.chat_id,
+                            tokens=meter[0],
+                            calls=1,
                         )
                     if n and self._db:
                         async with self._db.session() as s:
@@ -2032,12 +2087,12 @@ class RoundService:
                     )
                 if entries and archived == 0:
                     forgotten = True
-                if meter[0] and self._cost is not None:
-                    await self._cost.add(
-                        "embedding",
-                        amount=0.0,
-                        tokens=meter[0],
+                if embed_archive and entries:
+                    await charge_embedding(
+                        self._cost,
                         chat_id=rnd.chat_id,
+                        tokens=meter[0],
+                        calls=1,
                     )
             except Exception as exc:
                 await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
@@ -2133,19 +2188,43 @@ class RoundService:
         await tx.close(braked=rnd.braked)
         if self._round_store:
             await self._round_store.close(rnd)
-        if self._db is not None and not rnd.committed:
-            from dxkuma_agent.runner.recovery import recover_round_ingest
-            from dxkuma_agent.storage.ingest import SqlIngestJobs
-
+        if ephemeral:
+            # 未接话的过后即焚输入不留在持久审计的 ACK 转录里。
             with suppress(Exception):
-                await SqlIngestJobs(self._db).enqueue(rnd.id, rnd.chat_id, "no_commit")
-                await recover_round_ingest(
-                    self._db,
-                    self._audit,
-                    rnd.id,
-                    rnd.chat_id,
-                    write_audit=False,
-                )
+                scrub = getattr(self._audit, "scrub_transcript", None)
+                if callable(scrub):
+                    await scrub(rnd.id, rnd.chat_id)
+                elif self._db is not None:
+                    async with self._db.session() as s:
+                        await scrub_round_transcript(s, rnd.id, rnd.chat_id)
+        if self._db is not None and not ownership_lost and not forgotten:
+            recover_needed = (
+                rnd.committed
+                and persist_required
+                and not written
+                and idempotency_scope is None
+            ) or (not rnd.committed and persists(retention, bool(delivered_records)))
+            if recover_needed:
+                from dxkuma_agent.runner.recovery import recover_round_ingest
+                from dxkuma_agent.storage.ingest import SqlIngestJobs
+
+                jobs = SqlIngestJobs(self._db)
+                reason = "write_failed" if rnd.committed else "no_commit"
+                job_id: str | None = None
+                with suppress(Exception):
+                    job_id = await jobs.enqueue(rnd.id, rnd.chat_id, reason)
+                if job_id is not None:
+                    try:
+                        await recover_round_ingest(
+                            self._db,
+                            self._audit,
+                            rnd.id,
+                            rnd.chat_id,
+                            write_audit=False,
+                        )
+                    except Exception as exc:
+                        with suppress(Exception):
+                            await jobs.mark_failed(job_id, type(exc).__name__)
         return outcome
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:

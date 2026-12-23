@@ -413,6 +413,7 @@ ingest_job = Table(
     Column("round_id", String(32), nullable=False, index=True),
     _chat(),
     Column("state", String(16), nullable=False, default="pending"),
+    Column("noted", Boolean, nullable=False, default=False, server_default=false()),
     Column("attempts", Integer, nullable=False, default=0),
     Column("last_error", Text),
     _created(),
@@ -478,6 +479,19 @@ pending_cost_legacy = Table(
     Column("cutoff_at", DateTime(timezone=True)),
     _created(),
     _updated(),
+)
+
+# 0047/启动回填显式暴露的台账损坏（同键金额不一致、维度超额等）。
+pending_cost_conflict = Table(
+    "pending_cost_conflict",
+    metadata,
+    _pk(),
+    Column("task_id", String(64), nullable=False, index=True),
+    Column("charge_key", String(32), nullable=False),
+    Column("kind", String(32), nullable=False),
+    Column("event_key", String(64)),
+    Column("detail", JSONType, nullable=False),
+    _created(),
 )
 
 scheduled_job = Table(

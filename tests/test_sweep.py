@@ -161,3 +161,72 @@ async def test_sweep_embeddings_respects_cost_cap() -> None:
         assert emb.texts == []
     finally:
         await db.dispose()
+
+
+async def test_sweep_embedding_cost_attribution_is_per_chat() -> None:
+    from dxkuma_agent.memory.embedding import report_tokens
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    class MeterEmb(Emb):
+        async def embed(self, texts):
+            self.texts.extend(texts)
+            for text in texts:
+                report_tokens(len(text))
+            return [[1.0] for _ in texts]
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    now = datetime.now(UTC)
+    try:
+        async with db.session() as s:
+            await s.execute(
+                insert(event_t),
+                [
+                    {
+                        "id": "e1",
+                        "chat_id": "g:1",
+                        "participants": ["u1"],
+                        "description": "甲事件",
+                        "importance": 5,
+                        "source_ctx": "g:1",
+                        "occurred_at": now,
+                        "embedded": False,
+                    },
+                    {
+                        "id": "e2",
+                        "chat_id": "g:2",
+                        "participants": ["u2"],
+                        "description": "乙事件",
+                        "importance": 5,
+                        "source_ctx": "g:2",
+                        "occurred_at": now,
+                        "embedded": False,
+                    },
+                ],
+            )
+        emb = MeterEmb()
+        n = await sweep_embeddings(
+            db,
+            Vecs(),
+            emb,
+            episodic="ep",
+            checkpoint="ck",
+            model="m1",
+            cost=cost,
+            cap=10,
+        )
+        async with db.session() as s:
+            rows = (
+                (await s.execute(select(cost_t).where(cost_t.c.pool == "embedding")))
+                .mappings()
+                .all()
+            )
+    finally:
+        await db.dispose()
+    assert n == 2
+    assert {row["chat_id"] for row in rows} == {"g:1", "g:2"}
+    assert len(rows) == 2
+    assert all(float(row["amount"]) == 1.0 for row in rows)
+    assert all(int(row["tokens"]) > 0 for row in rows)

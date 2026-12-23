@@ -11,18 +11,28 @@ from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.memory.commit import CommitPayload, EventEntry, Sensitivity
 from dxkuma_agent.memory.write import write_commit
 from dxkuma_agent.ops.audit import AuditSink
+from dxkuma_agent.runner.retention import persists, retention_from
+from dxkuma_agent.runner.state import TriggerKind
 from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+from dxkuma_agent.storage.audit import scrub_round_transcript as scrub_ack_transcript
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.ingest import SqlIngestJobs
 from dxkuma_agent.storage.rounds import SqlRoundStore
+from dxkuma_agent.storage.tables import action as action_t
+from dxkuma_agent.storage.tables import alias as alias_t
 from dxkuma_agent.storage.tables import archive as archive_t
 from dxkuma_agent.storage.tables import audit as audit_t
 from dxkuma_agent.storage.tables import event as event_t
+from dxkuma_agent.storage.tables import fact as fact_t
+from dxkuma_agent.storage.tables import knowledge as knowledge_t
+from dxkuma_agent.storage.tables import relation as relation_t
 from dxkuma_agent.storage.tables import round as round_t
 from dxkuma_agent.storage.tables import sent as sent_t
+
+_CORE_ROUND_TABLES = (event_t, fact_t, relation_t, alias_t, knowledge_t, action_t)
 
 
 def _utc(value: datetime) -> datetime:
@@ -41,7 +51,9 @@ async def _recover_round(
         round_row = (
             (
                 await s.execute(
-                    select(round_t.c.created_at).where(round_t.c.id == round_id)
+                    select(round_t.c.created_at, round_t.c.trigger).where(
+                        round_t.c.id == round_id
+                    )
                 )
             )
             .mappings()
@@ -83,8 +95,15 @@ async def _recover_round(
     created_at = (
         _utc(round_row["created_at"]) if round_row is not None else datetime.now(UTC)
     )
+    trigger: TriggerKind | None = None
+    if round_row is not None:
+        try:
+            trigger = TriggerKind(str(round_row["trigger"]))
+        except ValueError:
+            trigger = None
     transcript: list[dict] = []
     forget_version: int | None = None
+    retention_value: object = None
     for row in audit_rows:
         payload = row["payload"] or {}
         if (
@@ -92,15 +111,39 @@ async def _recover_round(
             or str(payload.get("round_id", "")) != round_id
         ):
             continue
-        if row["kind"] == "round_ack" and payload.get("forget_version") is not None:
-            try:
-                forget_version = int(payload["forget_version"])
-            except TypeError, ValueError:
-                forget_version = None
+        if row["kind"] == "round_ack":
+            if payload.get("forget_version") is not None:
+                try:
+                    forget_version = int(payload["forget_version"])
+                except TypeError, ValueError:
+                    forget_version = None
+            if payload.get("retention") is not None:
+                retention_value = payload.get("retention")
         events = payload.get("transcript") or payload.get("events")
-        if isinstance(events, list):
+        if isinstance(events, list) and not transcript:
             transcript = [item for item in events if isinstance(item, dict)]
-            break
+    retention = retention_from(retention_value, trigger)
+    if not persists(retention, bool(sent_rows)):
+        if audit is not None:
+            scrub = getattr(audit, "scrub_transcript", None)
+            if callable(scrub):
+                await scrub(round_id, chat_id)
+            else:
+                async with db.session() as s:
+                    await scrub_ack_transcript(s, round_id, chat_id)
+        else:
+            async with db.session() as s:
+                await scrub_ack_transcript(s, round_id, chat_id)
+        if audit_event and audit is not None:
+            await audit.write(
+                "ingest_recovered",
+                round_id=round_id,
+                chat_id=chat_id,
+                events=0,
+                archived=0,
+                ephemeral_dropped=True,
+            )
+        return 0
     entries: list[ArchiveEntry] = []
     user_lines: list[str] = []
     participants: list[str] = []
@@ -165,6 +208,15 @@ async def _recover_round(
         except ValueError:
             participants = [chat_id]
     committed = 0
+    speaker_id = next(
+        (
+            str(item.get("sender_id"))
+            for item in reversed(transcript)
+            if item.get("sender_id") and not item.get("synthetic")
+        ),
+        None,
+    )
+    version_for_archive = forget_version
     async with db.transaction() as s:
         current_forget = await lock_forget_version(db, s, chat_id)
         if forget_version is not None and current_forget != forget_version:
@@ -172,10 +224,20 @@ async def _recover_round(
         else:
             version_for_archive = forget_version
             event_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-recovery:{round_id}").hex
+            core_committed = False
+            for table in _CORE_ROUND_TABLES:
+                found = (
+                    await s.execute(
+                        select(table.c.id).where(table.c.round_id == round_id).limit(1)
+                    )
+                ).first()
+                if found is not None:
+                    core_committed = True
+                    break
             existing = (
                 await s.execute(select(event_t.c.id).where(event_t.c.id == event_id))
             ).first()
-            if existing is None and user_lines:
+            if not core_committed and existing is None and user_lines:
                 payload = CommitPayload(
                     events=[
                         EventEntry(
@@ -189,8 +251,16 @@ async def _recover_round(
                         )
                     ]
                 )
-                await write_commit(db, payload, chat_id, round_id=round_id, session=s)
+                await write_commit(
+                    db,
+                    payload,
+                    chat_id,
+                    round_id=round_id,
+                    speaker_id=speaker_id,
+                    session=s,
+                )
                 committed = 1
+    archived_count = 0
     if entries:
         async with db.session() as s:
             existing_archive = (
@@ -201,14 +271,16 @@ async def _recover_round(
                 )
             ).first()
         if existing_archive is None:
-            await write_archive(db, entries, forget_version=version_for_archive)
+            archived_count = await write_archive(
+                db, entries, forget_version=version_for_archive
+            )
     if audit_event and audit is not None:
         await audit.write(
             "ingest_recovered",
             round_id=round_id,
             chat_id=chat_id,
             events=committed,
-            archived=len(entries),
+            archived=archived_count,
         )
     return committed
 

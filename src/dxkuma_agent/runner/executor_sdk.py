@@ -26,7 +26,7 @@ from claude_agent_sdk import (
 from dxkuma_agent.domain import ChatKey, InboundEvent, Scope
 from dxkuma_agent.memory.commit import CommitPayload, Sensitivity
 from dxkuma_agent.memory.commit_parse import parse_payload
-from dxkuma_agent.memory.embedding import embed_meter
+from dxkuma_agent.memory.embedding import charge_embedding, embed_meter
 from dxkuma_agent.memory.media import route
 from dxkuma_agent.memory.recall import RecallWeights
 from dxkuma_agent.memory.trigger import sanitize_query
@@ -1433,13 +1433,12 @@ class SdkRoundExecutor:
                         await tx.ensure_active()
                     except RoundForgotten:
                         return fail("会话已遗忘，未检索记忆")
-                    if meter[0] and self._cost is not None:
-                        await self._cost.add(
-                            "embedding",
-                            amount=0.0,
-                            tokens=meter[0],
-                            chat_id=str(events[-1].chat),
-                        )
+                    await charge_embedding(
+                        self._cost,
+                        chat_id=str(events[-1].chat),
+                        tokens=meter[0],
+                        calls=1,
+                    )
                     try:
                         await tx.ensure_active()
                     except RoundForgotten:
@@ -2127,10 +2126,12 @@ class SdkRoundExecutor:
                     vector = (await self._embedder.embed([query]))[0]
                 if before_cost is not None:
                     await before_cost()
-                if meter[0] and self._cost is not None:
-                    await self._cost.add(
-                        "embedding", amount=0.0, tokens=meter[0], chat_id=chat_id
-                    )
+                await charge_embedding(
+                    self._cost,
+                    chat_id=chat_id,
+                    tokens=meter[0],
+                    calls=1,
+                )
                 if before_cost is not None:
                     await before_cost()
                 hits = await self._vectors.search(

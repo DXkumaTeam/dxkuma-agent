@@ -2695,3 +2695,242 @@ async def test_postgres_0047_conflict_event_preserves_uncovered_pending_balance(
             await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await admin.close()
+
+
+async def test_postgres_0048_repairs_ledger_stamped_after_old_0047() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r21_0048_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        ok, err = await _pg_alembic("upgrade", "0046", schema)
+        assert ok, err
+        now = datetime.now(UTC)
+        cost_id = uuid.uuid5(uuid.NAMESPACE_URL, "dxkuma-cost:amount:base:known").hex
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('amount', 'c1', 'p', 'done', 9, 0, 0, 0, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+                "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+                "VALUES ('amount', 'base', 'c1', 42, 0, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at, "
+                "created_at, updated_at) "
+                "VALUES ('amount', 'base', 'known', 'c1', 1, 0, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
+                "created_at) VALUES ($1, 'delegate', 0.0, 9, 'amount', 'c1', $2)",
+                cost_id,
+                now,
+            )
+            # 模拟旧版 0047 已经执行过：跳过 0047 正文，直接让 head 走 0048。
+            await conn.execute("UPDATE alembic_version SET version_num = '0047'")
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            version = await conn.fetchval("SELECT version_num FROM alembic_version")
+            pending = await conn.fetchval(
+                "SELECT tokens FROM pending_cost WHERE task_id = 'amount'"
+            )
+            kinds = [
+                row["kind"]
+                for row in await conn.fetch(
+                    "SELECT kind FROM pending_cost_conflict WHERE task_id = 'amount'"
+                )
+            ]
+        finally:
+            await conn.close()
+        assert version == "0048"
+        assert pending == 33
+        assert kinds == ["event_amount_mismatch"]
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
+async def test_postgres_0047_conflicting_amount_and_dims_preserve_balance() -> None:
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r21_conflict_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        ok, err = await _pg_alembic("upgrade", "0046", schema)
+        assert ok, err
+        now = datetime.now(UTC)
+        amount_cost_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, "dxkuma-cost:amount:base:known"
+        ).hex
+        dims_cost_id = uuid.uuid5(uuid.NAMESPACE_URL, "dxkuma-cost:dims:base:paid").hex
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('amount', 'c1', 'p', 'done', 9, 0, 0, 0, $1), "
+                "('dims', 'c2', 'p', 'done', 1, 0, 0, 0, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+                "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+                "VALUES ('amount', 'base', 'c1', 42, 0, 0, $1, $1, $1), "
+                "('dims', 'base', 'c2', 42, 6, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at, "
+                "created_at, updated_at) VALUES "
+                "('amount', 'base', 'known', 'c1', 1, 0, 0, $1, $1, $1), "
+                "('dims', 'base', 'paid', 'c2', 1, 0, 0, $1, $1, $1), "
+                "('dims', 'base', 'rest', 'c2', 2, 7, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
+                "created_at) VALUES ($1, 'delegate', 0.0, 9, 'amount', 'c1', $3), "
+                "($2, 'delegate', 0.0, 1, 'dims', 'c2', $3)",
+                amount_cost_id,
+                dims_cost_id,
+                now,
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            pending = {
+                row["task_id"]: (
+                    row["tokens"],
+                    row["cache_read"],
+                    row["cache_creation"],
+                )
+                for row in await conn.fetch(
+                    "SELECT task_id, tokens, cache_read, cache_creation "
+                    "FROM pending_cost"
+                )
+            }
+            event_sums = {
+                row["task_id"]: (
+                    int(row["tokens"]),
+                    int(row["cache_read"]),
+                    int(row["cache_creation"]),
+                )
+                for row in await conn.fetch(
+                    "SELECT task_id, coalesce(sum(tokens), 0) AS tokens, "
+                    "coalesce(sum(cache_read), 0) AS cache_read, "
+                    "coalesce(sum(cache_creation), 0) AS cache_creation "
+                    "FROM pending_cost_event GROUP BY task_id"
+                )
+            }
+            conflicts = {
+                (row["task_id"], row["kind"])
+                for row in await conn.fetch(
+                    "SELECT task_id, kind FROM pending_cost_conflict"
+                )
+            }
+        finally:
+            await conn.close()
+        assert pending == {"amount": (33, 0, 0), "dims": (41, 7, 0)}
+        assert event_sums == {"amount": (33, 0, 0), "dims": (41, 7, 0)}
+        assert ("amount", "event_amount_mismatch") in conflicts
+        assert ("dims", "dimension_overage") in conflicts
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()
+
+
+async def test_postgres_ack_transcript_scrubbed_when_forget_wins_race(
+    monkeypatch,
+) -> None:
+    from sqlalchemy import select
+
+    from dxkuma_agent.runner.state import Round, TriggerKind
+    from dxkuma_agent.runner.transaction import RoundTransaction
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.engine import Database
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import audit as audit_t
+
+    class NoopVectors:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    alembic("upgrade", "head")
+    db = Database(PG_DSN)
+    audit = SqlAudit(db)
+    chat_id = f"onebot12:group:race-{uuid.uuid4().hex[:8]}"
+    round_ = Round(chat_id=chat_id, trigger=TriggerKind.MESSAGE)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_write = SqlAudit.write
+
+    async def gated_write(self, kind: str, **fields) -> None:
+        if kind == "round_ack":
+            entered.set()
+            await release.wait()
+        await original_write(self, kind, **fields)
+
+    monkeypatch.setattr(SqlAudit, "write", gated_write)
+    tx = RoundTransaction(round_, SqlSentLog(db), audit)
+    tx.db = db
+    try:
+        ack_task = asyncio.create_task(
+            tx.ack(
+                transcript=[{"message_id": "m1", "text": "FORGOTTEN_ACK"}],
+                forget_version=0,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await forget_chat(db, NoopVectors(), chat_id)
+        release.set()
+        await asyncio.wait_for(ack_task, timeout=5)
+        async with db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(audit_t.c.payload)
+                        .where(audit_t.c.kind == "round_ack")
+                        .where(audit_t.c.payload["chat_id"].as_string() == chat_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        release.set()
+        await db.dispose()
+    assert len(rows) == 1
+    assert "transcript" not in rows[0]
+    assert rows[0].get("transcript_purged") is True

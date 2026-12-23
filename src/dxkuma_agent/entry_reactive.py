@@ -6,7 +6,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -559,9 +559,15 @@ def _tick_path(
     chat: ChatKey, state: Mapping[str, Any], intents: list, now: datetime
 ) -> TriggerPath | None:
     """到期状态 → 触发路径；群聊无意图的普通 tick 直接跳过。"""
+    override = state.get("override_until")
+    if isinstance(override, datetime):
+        if override.tzinfo is None:
+            override = override.replace(tzinfo=UTC)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
     path = (
         TriggerPath.IMMEDIATE_FOLLOWUP
-        if state["override_until"] and state["override_until"] <= now
+        if override and override <= now
         else TriggerPath.DRIVE_TICK
     )
     if chat.scope is Scope.GROUP and not intents and path is TriggerPath.DRIVE_TICK:

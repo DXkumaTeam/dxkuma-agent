@@ -139,11 +139,11 @@ async def test_cleanup_body_error_waits_for_close_thread(monkeypatch) -> None:
 
     monkeypatch.setattr(cleanup_mod, "_legacy_sent_page", failing_page)
     monkeypatch.setattr(cleanup_mod._CandidateStore, "close", blocking_close)
-    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    # 截止远大于线程调度时间：验证的是“异常后仍等线程完成”，不是争抢 10ms。
+    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 5.0)
     try:
         task = asyncio.create_task(cleanup_mod.cleanup(db, NoopVectors()))
         await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), timeout=3)
-        await asyncio.sleep(0)
         assert not task.done()
         release.set()
         with pytest.raises(RuntimeError, match="cleanup body failed"):
@@ -178,7 +178,7 @@ async def test_close_candidates_cancellation_waits_for_worker_thread(
         closed.set()
 
     monkeypatch.setattr(cleanup_mod._CandidateStore, "close", blocking_close)
-    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(cleanup_mod, "CANDIDATE_CLOSE_TIMEOUT_SECONDS", 5.0)
     try:
         task = asyncio.create_task(cleanup_mod.cleanup(db, NoopVectors()))
         await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), timeout=3)

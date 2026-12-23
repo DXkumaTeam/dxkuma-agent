@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import hashlib
+import json
 import logging
+import os
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, TypedDict, cast
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, SandboxSettings
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +47,10 @@ SDK_INTERRUPT_TIMEOUT = 2.0
 SDK_RESULT_DRAIN_TIMEOUT = 2.0
 SDK_READER_CANCEL_TIMEOUT = 0.5
 SDK_LATE_RESULT_TIMEOUT = 2.0
+DELEGATE_PERSIST_BUDGET_SECONDS = 1.0
+DELEGATE_COMPENSATION_WAIT_SECONDS = 2.0
+DELEGATE_CLEANUP_WAIT_SECONDS = 0.5
+DELEGATE_FINISH_WAIT_SECONDS = 1.0
 
 # 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
 # 工作目录与 Callback 元数据据此区分不同代次。
@@ -116,24 +126,38 @@ async def _wait_task_until(task: asyncio.Future[Any], limit: float) -> bool:
     return True
 
 
-async def _wait_task_uncancellable(task: asyncio.Task[Any]) -> bool:
-    """等待任务自然结束；返回任务是否无异常完成，重复取消不打断落库。"""
+async def _wait_task_uncancellable(
+    task: asyncio.Task[Any], *, limit: float | None = None
+) -> bool:
+    """等待任务自然结束；重复取消不打断落库，给了 limit 则有自身截止。"""
+    loop = asyncio.get_running_loop()
+    deadline = None if limit is None else loop.time() + max(0.0, limit)
     while not task.done():
+        timeout: float | None = None
+        if deadline is not None:
+            timeout = deadline - loop.time()
+            if timeout <= 0:
+                return False
         try:
-            await asyncio.shield(task)
+            await asyncio.wait({task}, timeout=timeout)
         except asyncio.CancelledError:
             if task.done():
                 break
             continue
-        except BaseException:
-            if task.done():
-                break
     if not task.done() or task.cancelled():
         return False
     try:
         return task.exception() is None
     except BaseException:
         return False
+
+
+async def _wait_task_bounded(task: asyncio.Task[Any], limit: float) -> bool:
+    finished = await _wait_task_uncancellable(task, limit=limit)
+    if not task.done():
+        task.cancel()
+        _silence_reader(task)
+    return finished
 
 
 async def _cancel_reader_bounded(reader: asyncio.Task[Any]) -> None:
@@ -641,6 +665,7 @@ class Delegator:
         cap: int = 0,
         audit: AuditSink | None = None,
         callback_max_pending: int = 0,
+        outbox_dir: str | None = None,
     ) -> None:
         self._db = db
         self._callbacks = callbacks
@@ -658,6 +683,116 @@ class Delegator:
         self._late_tasks: set[asyncio.Task[None]] = set()
         self._unpersisted_pending = _UNPERSISTED_PENDING
         self._instance_id = uuid.uuid4().hex
+        self._outbox_dir = self._resolve_outbox_dir(outbox_dir)
+
+    def _resolve_outbox_dir(self, explicit: str | None) -> Path:
+        if explicit:
+            return Path(explicit)
+        configured = os.environ.get("DXKUMA_DELEGATE_OUTBOX_DIR")
+        if configured:
+            return Path(configured)
+        db_obj = getattr(self._db, "_db", None)
+        dsn = getattr(db_obj, "dsn", None)
+        if isinstance(dsn, str) and dsn:
+            try:
+                url = make_url(dsn)
+            except Exception:
+                url = None
+            if url is not None and url.get_backend_name() == "sqlite":
+                database = url.database
+                if database and database != ":memory:":
+                    path = Path(database)
+                    return path.parent / f".{path.name}.delegate-cost-outbox"
+            digest = hashlib.sha256(dsn.encode("utf-8")).hexdigest()[:16]
+            return Path(tempfile.gettempdir()) / f"dxkuma-delegate-cost-outbox-{digest}"
+        return Path(tempfile.gettempdir()) / "dxkuma-delegate-cost-outbox"
+
+    def _outbox_path(self, task_id: str) -> Path:
+        return self._outbox_dir / f"{task_id}.json"
+
+    def _write_outbox(
+        self,
+        chat_id: str,
+        task_id: str,
+        events: list[dict[str, Any]],
+        fallback_at: datetime | None,
+    ) -> None:
+        try:
+            self._outbox_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "task_id": task_id,
+                "chat_id": chat_id,
+                "fallback_at": fallback_at.isoformat() if fallback_at else None,
+                "events": [
+                    {
+                        "event_key": str(event.get("event_key") or "base"),
+                        "tokens": int(event.get("tokens") or 0),
+                        "cache_read": int(event.get("cache_read") or 0),
+                        "cache_creation": int(event.get("cache_creation") or 0),
+                        "incurred_at": (
+                            event["incurred_at"].isoformat()
+                            if isinstance(event.get("incurred_at"), datetime)
+                            else None
+                        ),
+                    }
+                    for event in events
+                ],
+            }
+            path = self._outbox_path(task_id)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            logger.warning("delegate cost outbox write failed: task_id=%s", task_id)
+
+    def _clear_outbox(self, task_id: str) -> None:
+        with suppress(Exception):
+            self._outbox_path(task_id).unlink(missing_ok=True)
+
+    def _read_outbox(
+        self,
+    ) -> list[tuple[str, str, list[dict[str, Any]], datetime | None]]:
+        if not self._outbox_dir.is_dir():
+            return []
+        result: list[tuple[str, str, list[dict[str, Any]], datetime | None]] = []
+        for path in sorted(self._outbox_dir.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                task_id = str(raw["task_id"])
+                chat_id = str(raw["chat_id"])
+                fallback_raw = raw.get("fallback_at")
+                fallback_at = (
+                    datetime.fromisoformat(str(fallback_raw)) if fallback_raw else None
+                )
+                events: list[dict[str, Any]] = []
+                for item in raw.get("events") or []:
+                    at_raw = item.get("incurred_at")
+                    at = datetime.fromisoformat(str(at_raw)) if at_raw else None
+                    events.append(
+                        {
+                            "event_key": str(item.get("event_key") or "base"),
+                            "tokens": int(item.get("tokens") or 0),
+                            "cache_read": int(item.get("cache_read") or 0),
+                            "cache_creation": int(item.get("cache_creation") or 0),
+                            "incurred_at": at,
+                        }
+                    )
+                if task_id and chat_id and events:
+                    result.append((task_id, chat_id, events, fallback_at))
+            except Exception:
+                continue
+        return result
+
+    def _load_outbox(self, chat_id: str | None = None) -> None:
+        for task_id, record_chat, events, fallback_at in self._read_outbox():
+            if chat_id is not None and record_chat != chat_id:
+                continue
+            if task_id not in self._unpersisted_pending:
+                self._unpersisted_pending[task_id] = (
+                    record_chat,
+                    events,
+                    fallback_at,
+                )
 
     def _lock(self, chat_id: str) -> asyncio.Lock:
         return self._locks.setdefault(chat_id, asyncio.Lock())
@@ -750,6 +885,7 @@ class Delegator:
                 return await self._flush_pending_callbacks(chat_id)
         rows = await self._db.pending_callbacks()
         delivered = 0
+        self._load_outbox()
         cost_rows = await self._db.pending_cost_rows()
         ledger_chats = set(await self._db.pending_cost_chats())
         chats = (
@@ -1008,6 +1144,7 @@ class Delegator:
         return cleared
 
     async def _flush_pending_callbacks(self, chat_id: str) -> int:
+        self._load_outbox(chat_id)
         for pending_task_id, (pending_chat, pending_events, pending_at) in list(
             self._unpersisted_pending.items()
         ):
@@ -1017,6 +1154,7 @@ class Delegator:
                 pending_chat, pending_task_id, pending_events, pending_at
             ):
                 self._unpersisted_pending.pop(pending_task_id, None)
+                self._clear_outbox(pending_task_id)
                 row = await self._db.by_id(pending_task_id)
                 if row is not None and row["state"] == "running":
                     totals = (
@@ -1185,6 +1323,7 @@ class Delegator:
     async def _finish_with_unpersisted_usage(
         self, task_id: str, chat_id: str
     ) -> CancelStatus | None:
+        self._load_outbox(chat_id)
         unpersisted = self._unpersisted_pending.get(task_id)
         if unpersisted is None:
             return None
@@ -1214,6 +1353,7 @@ class Delegator:
         except BaseException:
             return CancelStatus.TIMEOUT
         self._unpersisted_pending.pop(task_id, None)
+        self._clear_outbox(task_id)
         row = await self._db.by_id(task_id)
         return _status_for_state(row["state"] if row else None)
 
@@ -1857,25 +1997,33 @@ class Delegator:
                 ok = ok and bool(result)
             return ok
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DELEGATE_PERSIST_BUDGET_SECONDS
+        persisted = False
         for attempt in range(3):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
             task = asyncio.create_task(persist())
-            if await _wait_task_uncancellable(task):
+            slice_seconds = remaining / (3 - attempt)
+            if await _wait_task_bounded(task, slice_seconds):
                 try:
                     if bool(task.result()):
-                        return True
+                        persisted = True
+                        break
                 except BaseException:
                     pass
             if attempt < 2:
                 await asyncio.sleep(0)
-        if isinstance(self._db, SqlDelegate):
+        if not persisted and isinstance(self._db, SqlDelegate):
             # 持久待账是取消用量的独立兜底；上层方法故障时直接落到基础
             # 仓储写入，避免进程重启后只剩内存集合而丢失已发生费用。
-            try:
+            async def fallback() -> bool:
                 if await self._db.by_id(task_id) is None:
                     return False
                 base_add = _BASE_ADD_PENDING_COST
                 for event in events:
-                    persisted = await base_add(
+                    written = await base_add(
                         self._db,
                         task_id,
                         tokens=int(event.get("tokens") or 0),
@@ -1886,11 +2034,23 @@ class Delegator:
                         incurred_at=event.get("incurred_at") or at,
                         event_key=str(event.get("event_key") or "base"),
                     )
-                    if not persisted:
+                    if not written:
                         return False
                 return True
-            except BaseException:
-                return False
+
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                task = asyncio.create_task(fallback())
+                if await _wait_task_bounded(task, remaining):
+                    try:
+                        persisted = bool(task.result())
+                    except BaseException:
+                        persisted = False
+        if persisted:
+            self._clear_outbox(task_id)
+            return True
+        # 数据库整体不可写时，本地磁盘 outbox 是跨进程恢复的独立事实载体。
+        self._write_outbox(chat_id, task_id, events, at)
         return False
 
     def _schedule_late_usage(
@@ -2277,19 +2437,29 @@ class Delegator:
                 await self._persist_pending_usage(chat_id, task_id, usage_events, at)
             if not charge_attempted:
                 charge_attempted = True
-                try:
-                    charged = await self._charge_tokens(
+                charge_task = asyncio.create_task(
+                    self._charge_tokens(
                         chat_id,
                         task_id,
                         usage_source if usage_source is not None else exc,
                         values=usage,
                         occurred_at=at,
                     )
-                except asyncio.CancelledError:
+                )
+                if await _wait_task_bounded(
+                    charge_task, DELEGATE_PERSIST_BUDGET_SECONDS
+                ):
+                    try:
+                        charged = bool(charge_task.result())
+                    except asyncio.CancelledError:
+                        charged = False
+                    except BaseException:
+                        charged = False
+                else:
                     charged = False
             if charged:
                 clear_task = asyncio.create_task(self._db.clear_pending_cost(task_id))
-                await _wait_task_uncancellable(clear_task)
+                await _wait_task_bounded(clear_task, DELEGATE_CLEANUP_WAIT_SECONDS)
             self._schedule_late_usage(chat_id, task_id, exc, usage, occurred_at=at)
             cost_pending = usage if not charged and any(usage) else None
             cost_events = usage_events if cost_pending else None
@@ -2309,7 +2479,9 @@ class Delegator:
                     **finish_kwargs,
                 )
             )
-            finish_ok = await _wait_task_uncancellable(finish_task)
+            finish_ok = await _wait_task_bounded(
+                finish_task, DELEGATE_FINISH_WAIT_SECONDS
+            )
             changed = False
             error: BaseException | None = None
             if finish_ok and not finish_task.cancelled():
@@ -2363,7 +2535,9 @@ class Delegator:
                         )
 
                 compensation = asyncio.create_task(compensate())
-                await _wait_task_uncancellable(compensation)
+                await _wait_task_bounded(
+                    compensation, DELEGATE_COMPENSATION_WAIT_SECONDS
+                )
                 if compensation.done() and not compensation.cancelled():
                     with suppress(BaseException):
                         compensation.exception()

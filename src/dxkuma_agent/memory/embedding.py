@@ -29,3 +29,48 @@ def report_tokens(tokens: int) -> None:
     sink = METER.get()
     if sink is not None and tokens > 0:
         sink[0] += tokens
+
+
+async def admit_embedding(
+    cost,
+    *,
+    cap: int,
+    chat_id: str,
+    path: str = "",
+    audit=None,
+) -> bool:
+    """embedding 池统一准入：超预算写审计并拒绝，不改变原有预算语义。"""
+    if cost is None:
+        return True
+    if await cost.over("embedding", cap):
+        if audit is not None:
+            await audit.write(
+                "cost_rejected",
+                chat_id=chat_id,
+                pool="embedding",
+                path=path,
+            )
+        return False
+    return True
+
+
+async def charge_embedding(
+    cost,
+    *,
+    chat_id: str,
+    tokens: int = 0,
+    calls: int = 1,
+) -> None:
+    """每次实际 embedding 调用按会话归属同时记次数与 tokens。"""
+    if cost is None:
+        return
+    token_count = max(0, int(tokens))
+    call_count = max(0, int(calls))
+    if token_count <= 0 and call_count <= 0:
+        return
+    await cost.add(
+        "embedding",
+        amount=float(call_count),
+        tokens=token_count,
+        chat_id=chat_id,
+    )

@@ -1009,3 +1009,69 @@ async def test_sqlite_upgrade_marks_old_synthetic_and_absorbs_replay(
         assert await cost.used_tokens("delegate", days=30) == 42
     finally:
         await db.dispose()
+
+
+async def test_sqlite_upgrade_backfill_preserves_conflicting_event_balance(
+    tmp_path: Path,
+) -> None:
+    import uuid
+
+    path = tmp_path / "conflict-backfill.db"
+    dsn = f"sqlite+aiosqlite:///{path.as_posix()}"
+    db = Database(dsn)
+    await db.create_all()
+    await db.dispose()
+    now = "2026-12-20 12:00:00"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+        "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+        "VALUES ('amount', 'base', 'c1', 42, 0, 0, ?, ?, ?)",
+        (now, now, now),
+    )
+    conn.execute(
+        "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+        "chat_id, tokens, cache_read, cache_creation, incurred_at, created_at, "
+        "updated_at) VALUES ('amount', 'base', 'known', 'c1', 1, 0, 0, ?, ?, ?)",
+        (now, now, now),
+    )
+    cost_id = uuid.uuid5(uuid.NAMESPACE_URL, "dxkuma-cost:amount:base:known").hex
+    conn.execute(
+        "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, created_at) "
+        "VALUES (?, 'delegate', 0.0, 9, 'amount', 'c1', ?)",
+        (cost_id, now),
+    )
+    conn.commit()
+    conn.close()
+    db = Database(dsn)
+    try:
+        await db.create_all()
+        async with db.session() as s:
+            from sqlalchemy import text
+
+            pending = (
+                await s.execute(
+                    text("SELECT tokens FROM pending_cost WHERE task_id = 'amount'")
+                )
+            ).scalar_one()
+            events = (
+                await s.execute(
+                    text(
+                        "SELECT sum(tokens) FROM pending_cost_event "
+                        "WHERE task_id = 'amount'"
+                    )
+                )
+            ).scalar_one()
+            conflicts = (
+                await s.execute(
+                    text(
+                        "SELECT kind FROM pending_cost_conflict "
+                        "WHERE task_id = 'amount'"
+                    )
+                )
+            ).all()
+    finally:
+        await db.dispose()
+    assert pending == 33
+    assert events == 33
+    assert [row[0] for row in conflicts] == ["event_amount_mismatch"]

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dxkuma_agent.domain import ChatKey
+from dxkuma_agent.domain import ChatKey, Scope
 from dxkuma_agent.memory.affect import (
     DEFAULT_PARAMS,
     AffectParams,
@@ -167,10 +167,22 @@ class SqlAffect:
                 polarity * polarity_scale, repeat=repeat, factor=repeat_factor
             )
             is_group = ChatKey.is_group(chat_id)
+            if speaker_id:
+                subject = speaker_id
+            else:
+                try:
+                    parsed_chat = ChatKey.parse(chat_id)
+                except ValueError:
+                    parsed_chat = None
+                subject = (
+                    parsed_chat.native_id
+                    if parsed_chat is not None and parsed_chat.scope is Scope.PRIVATE
+                    else chat_id
+                )
             slow = (
                 await self._slow(s, "group", chat_id)
                 if is_group
-                else (await self._slow(s, "user", speaker_id or chat_id))
+                else (await self._slow(s, "user", subject))
             )
             updated = update_fast(
                 fast,
@@ -205,9 +217,9 @@ class SqlAffect:
                 await self._write_slow(
                     s,
                     "user",
-                    speaker_id or chat_id,
+                    subject,
                     update_slow_user(
-                        await self._slow(s, "user", speaker_id or chat_id),
+                        await self._slow(s, "user", subject),
                         valence_delta=delta,
                         energy_delta=delta,
                         k_slow=rate,

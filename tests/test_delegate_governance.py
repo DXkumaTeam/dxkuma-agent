@@ -4702,3 +4702,75 @@ async def test_legacy_synthetic_marker_absorbs_old_event_replay(tmp_path) -> Non
         assert len(events) == 1
     finally:
         await db.dispose()
+
+
+async def test_cancel_usage_outbox_recovers_when_database_rejects_pending(
+    tmp_path,
+) -> None:
+    from sqlalchemy import text
+
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-outbox.db'}")
+    await db.create_all()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCost(SqlCost):
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens") and not blocked.is_set():
+                blocked.set()
+                await release.wait()
+                raise RuntimeError("cost db down")
+            await super().add(pool, **kwargs)
+
+    class FailingFinish(SqlDelegate):
+        async def finish(self, *args, **kwargs) -> bool:
+            raise RuntimeError("finish down")
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42, cache_read=5, cache_creation=3)
+
+    store = FailingFinish(db)
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=BlockingCost(db))
+    recovered = None
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        async with db.session() as s:
+            await s.execute(
+                text(
+                    "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_cost "
+                    "BEGIN SELECT RAISE(ABORT, 'pending rejected'); END"
+                )
+            )
+        await asyncio.wait_for(delegator.cancel("c"), timeout=7.0)
+        outbox = delegator._outbox_dir / f"{task_id}.json"
+        assert outbox.is_file()
+        release.set()
+        async with db.session() as s:
+            await s.execute(text("DROP TRIGGER reject_pending"))
+        cost = SqlCost(db)
+        from dxkuma_agent.runner import delegator as delegator_mod
+
+        delegator_mod._UNPERSISTED_PENDING.pop(task_id, None)
+        fresh = Delegator(SqlDelegate(db), SqlCallbacks(db), run, cost=cost)
+        assert fresh._outbox_dir == delegator._outbox_dir
+        await fresh.flush_pending_callbacks("c")
+        recovered_row = await SqlDelegate(db).by_id(task_id)
+        recovered = (
+            await cost.used_tokens("delegate", days=30),
+            await SqlDelegate(db).pending_cost_entries(task_id=task_id),
+            recovered_row["state"] if recovered_row is not None else None,
+        )
+    finally:
+        release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert recovered == (42, [], "cancelled")
+    assert not (delegator._outbox_dir / f"{task_id}.json").exists()

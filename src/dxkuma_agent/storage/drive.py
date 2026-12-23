@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import RowMapping, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,17 +22,47 @@ from dxkuma_agent.storage.tables import recall_state as st_t
 from dxkuma_agent.storage.tables import reflection_state as refl_t
 from dxkuma_agent.storage.upsert import upsert
 
+_TIME_COLUMNS = frozenset(
+    {
+        "next_due_at",
+        "override_until",
+        "created_at",
+        "updated_at",
+        "sent_at",
+        "outcome_at",
+        "last_run_at",
+        "fire_at",
+    }
+)
+
+
+def _utc(value: Any) -> Any:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    return value
+
+
+def _aware_row(row: Any) -> Any:
+    data = dict(row)
+    for key in _TIME_COLUMNS:
+        if key in data:
+            data[key] = _utc(data[key])
+    return data
+
 
 class SqlDrive:
     def __init__(self, db: Database) -> None:
         self._db = db
 
     async def _state(self, s, chat_id: str):
-        return (
+        row = (
             (await s.execute(select(st_t).where(st_t.c.chat_id == chat_id)))
             .mappings()
             .first()
         )
+        return _aware_row(row) if row is not None else row
 
     async def _set(self, s, chat_id: str, values: dict) -> None:
         values["updated_at"] = datetime.now(UTC)
@@ -106,7 +137,7 @@ class SqlDrive:
                 .mappings()
                 .all()
             )
-        return list(rows)
+        return [_aware_row(row) for row in rows]
 
     async def add_attempt(
         self, chat_id: str, round_id: str, *, now: datetime | None = None
@@ -164,7 +195,7 @@ class SqlDrive:
                 .mappings()
                 .all()
             )
-        return list(rows)
+        return [_aware_row(row) for row in rows]
 
     async def mark(self, attempt_id: str, outcome: str) -> None:
         async with self._db.session() as s:
@@ -225,7 +256,7 @@ class SqlDrive:
                 .mappings()
                 .all()
             )
-        return [dict(row, _forget_version=version) for row in rows]
+        return [_aware_row(dict(row, _forget_version=version)) for row in rows]
 
     async def take_intent(self, intent_id: str) -> None:
         async with self._db.session() as s:
@@ -258,7 +289,7 @@ class SqlDrive:
                 .mappings()
                 .all()
             )
-        return list(rows)
+        return [_aware_row(row) for row in rows]
 
     async def mark_reflected(self, ids: list[str]) -> None:
         if not ids:
@@ -268,11 +299,12 @@ class SqlDrive:
 
     async def last_run(self) -> datetime | None:
         async with self._db.session() as s:
-            return (
+            value = (
                 await s.execute(
                     select(refl_t.c.last_run_at).where(refl_t.c.id == "singleton")
                 )
             ).scalar_one_or_none()
+        return _utc(value) if value is not None else None  # type: ignore[return-value]
 
     async def set_last_run(self, now: datetime) -> None:
         async with self._db.session() as s:

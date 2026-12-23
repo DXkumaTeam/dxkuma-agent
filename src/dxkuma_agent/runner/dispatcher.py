@@ -30,8 +30,10 @@ TimeoutHandler = Callable[[list[InboundEvent], str], Awaitable[None]]
 @dataclass(slots=True)
 class _Slot:
     pending: list[InboundEvent] = field(default_factory=list)
+    deadlines: dict[int, float] = field(default_factory=dict)
     running: bool = False
     timer: asyncio.Task[None] | None = None
+    expiry: asyncio.Task[None] | None = None
 
 
 class Dispatcher:
@@ -76,9 +78,68 @@ class Dispatcher:
             slot = _Slot()
             self._slots[chat_id] = slot
         slot.pending.append(event)
+        if self._queue_wait > 0:
+            slot.deadlines[id(event)] = (
+                asyncio.get_running_loop().time() + self._queue_wait
+            )
+            self._schedule_expiry(chat_id)
         if slot.running or slot.timer is not None:
             return
         slot.timer = self._spawn(self._debounced(chat_id))
+
+    def _schedule_expiry(self, chat_id: str) -> None:
+        slot = self._slots.get(chat_id)
+        if slot is None or self._queue_wait <= 0:
+            return
+        if slot.expiry is not None and not slot.expiry.done():
+            slot.expiry.cancel()
+        slot.expiry = None
+        deadlines = [
+            slot.deadlines[id(e)] for e in slot.pending if id(e) in slot.deadlines
+        ]
+        if not deadlines:
+            return
+        delay = max(0.0, min(deadlines) - asyncio.get_running_loop().time())
+        slot.expiry = self._spawn(self._expire_pending(chat_id, delay))
+
+    def _cancel_expiry(self, slot: _Slot) -> None:
+        if slot.expiry is not None and not slot.expiry.done():
+            slot.expiry.cancel()
+        slot.expiry = None
+
+    def _pop_expired(self, slot: _Slot, now: float) -> list[InboundEvent]:
+        if self._queue_wait <= 0:
+            return []
+        expired: list[InboundEvent] = []
+        kept: list[InboundEvent] = []
+        for event in slot.pending:
+            deadline = slot.deadlines.get(id(event))
+            slot.deadlines.pop(id(event), None)
+            if deadline is not None and deadline <= now:
+                expired.append(event)
+            else:
+                kept.append(event)
+        slot.pending = kept
+        return expired
+
+    async def _expire_pending(self, chat_id: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if self._closed:
+            return
+        slot = self._slots.get(chat_id)
+        if slot is None:
+            return
+        slot.expiry = None
+        expired = self._pop_expired(slot, asyncio.get_running_loop().time())
+        if expired:
+            await self._timed_out(expired, "timeout")
+        if slot.pending:
+            self._schedule_expiry(chat_id)
+        elif not slot.running and slot.timer is None:
+            self._slots.pop(chat_id, None)
 
     def busy(self, chat_id: str) -> bool:
         slot = self._slots.get(chat_id)
@@ -157,14 +218,20 @@ class Dispatcher:
             return []
         events = list(slot.pending)
         slot.pending = []
+        for event in events:
+            slot.deadlines.pop(id(event), None)
+        if not slot.pending:
+            self._cancel_expiry(slot)
         return events
 
     async def _debounced(self, chat_id: str) -> None:
-        slot = self._slots[chat_id]
+        slot = self._slots.get(chat_id)
+        if slot is None:
+            return
         try:
             await asyncio.sleep(self._debounce)
             slot.timer = None
-            if slot.pending and not slot.running:
+            if slot.pending and not slot.running and not self._closed:
                 slot.running = True
                 self._spawn(self._run(chat_id))
         finally:
@@ -172,15 +239,84 @@ class Dispatcher:
 
     async def _run(self, chat_id: str) -> None:
         slot = self._slots[chat_id]
+        loop = asyncio.get_running_loop()
         try:
             while slot.pending and not self._closed:
-                batch = Batch(chat_id, slot.pending)
+                self._cancel_expiry(slot)
+                expired = self._pop_expired(slot, loop.time())
+                if expired:
+                    await self._timed_out(expired, "timeout")
+                if not slot.pending:
+                    break
+                batch_events = list(slot.pending)
                 slot.pending = []
-                try:
-                    await self._acquire_slot()
-                except TimeoutError:
-                    await self._timed_out(batch.events, "timeout")
+                deadlines: dict[int, float] = {}
+                for event in batch_events:
+                    deadline = slot.deadlines.pop(id(event), None)
+                    if deadline is not None:
+                        deadlines[id(event)] = deadline
+                admitted = False
+                while batch_events:
+                    if self._queue_wait > 0 and deadlines:
+                        now = loop.time()
+                        expired_now = [
+                            event
+                            for event in batch_events
+                            if deadlines.get(id(event), now + 1.0) <= now
+                        ]
+                        if expired_now:
+                            expired_ids = {id(event) for event in expired_now}
+                            batch_events = [
+                                event
+                                for event in batch_events
+                                if id(event) not in expired_ids
+                            ]
+                            await self._timed_out(expired_now, "timeout")
+                            continue
+                        remaining = min(
+                            deadlines.get(id(event), now + self._queue_wait) - now
+                            for event in batch_events
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                self._sem.acquire(), timeout=max(0.0, remaining)
+                            )
+                            admitted = True
+                        except TimeoutError:
+                            now = loop.time()
+                            expired_now = [
+                                event
+                                for event in batch_events
+                                if deadlines.get(id(event), now + 1.0) <= now
+                            ]
+                            if not expired_now:
+                                # 时钟/调度精度导致最早截止尚未过线：按已等待
+                                # 最久者丢弃，避免无界重试。
+                                earliest = min(
+                                    batch_events,
+                                    key=lambda event: deadlines.get(id(event), now),
+                                )
+                                expired_now = [earliest]
+                            expired_ids = {id(event) for event in expired_now}
+                            batch_events = [
+                                event
+                                for event in batch_events
+                                if id(event) not in expired_ids
+                            ]
+                            await self._timed_out(expired_now, "timeout")
+                            continue
+                        break
+                    try:
+                        await self._acquire_slot()
+                        admitted = True
+                        break
+                    except TimeoutError:
+                        await self._timed_out(batch_events, "timeout")
+                        batch_events = []
+                        break
+                if not admitted or not batch_events:
                     continue
+                batch = Batch(chat_id, batch_events)
                 try:
                     await self._handler(batch)
                 except asyncio.CancelledError:
@@ -196,6 +332,7 @@ class Dispatcher:
             self.errors.append(exc)
             logger.warning("回合处理失败：%s", exc, exc_info=True)
         finally:
+            self._cancel_expiry(slot)
             slot.running = False
             if not slot.pending:
                 self._slots.pop(chat_id, None)

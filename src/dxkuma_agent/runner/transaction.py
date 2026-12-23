@@ -56,6 +56,8 @@ class RoundTransaction:
         self.payload: CommitPayload | None = None
         self.profiles: list[dict[str, Any]] = []
         self.transcript: list[dict[str, Any]] | None = None
+        self.retention: str | None = None
+        self.db: Any | None = None
 
     async def ack(
         self,
@@ -70,10 +72,32 @@ class RoundTransaction:
         version = forget_version if forget_version is not None else self.forget_version
         if version is not None:
             fields["forget_version"] = version
+        if self.retention is not None:
+            fields["retention"] = self.retention
         saved = transcript if transcript is not None else self.transcript
         if saved is not None:
             fields["transcript"] = saved
+        # 先按普通审计出口写入（既有写入口可被观察），再在遗忘版本锁内确认；
+        # 若 /forget 已推进版本，则在锁内清掉该回合转录正文，避免旧输入
+        # 在遗忘完成后重新留在持久审计里。
         await self.audit.write("round_ack", **fields)
+        db = self.db
+        if db is not None and version is not None:
+            from dxkuma_agent.storage.audit import scrub_round_transcript
+            from dxkuma_agent.storage.forget import lock_forget_version
+
+            stale = False
+            async with db.transaction() as session:
+                current = await lock_forget_version(db, session, self.round.chat_id)
+                if current != version:
+                    stale = True
+                    await scrub_round_transcript(
+                        session, self.round.id, self.round.chat_id
+                    )
+            if stale:
+                scrub = getattr(self.audit, "scrub_transcript", None)
+                if callable(scrub) and not hasattr(self.audit, "_db"):
+                    await scrub(self.round.id, self.round.chat_id)
 
     @property
     def has_owner(self) -> bool:

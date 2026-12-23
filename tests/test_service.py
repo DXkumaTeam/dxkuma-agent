@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -138,8 +139,9 @@ def service(
     concurrency: int = 2,
     sent_log=None,
     max_sends: int = 4,
-) -> tuple[RoundService, MemoryAudit]:
-    audit = MemoryAudit()
+    audit=None,
+) -> tuple[RoundService, Any]:
+    audit = audit if audit is not None else MemoryAudit()
     return (
         RoundService(
             executor,
@@ -8838,3 +8840,293 @@ async def test_queue_timeout_sends_busy_reply_to_human() -> None:
         release.set()
         await svc._dispatcher.join()
         await svc.close()
+
+
+async def test_unreplied_slow_interrupt_failure_drops_memory_and_transcript() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.ingest import SqlIngestJobs
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    class Boom:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            raise RuntimeError("model down")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    try:
+        await pres.bump_unlock("test:private:c1", events=30)
+        svc, audit = service(Boom(), db=db, presence=pres)
+        ev = event()
+        ev.text = "EPHEMERAL"
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.EVENT,
+            TriggerPath.SLOW_INTERRUPT,
+            round_trigger=TriggerKind.SLOW_INTERRUPT,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            assert (await s.execute(select(event_t))).all() == []
+            assert (await s.execute(select(archive_t))).all() == []
+        acks = [r for r in audit.rows if r["kind"] == "round_ack"]
+        assert len(acks) == 1
+        assert "transcript" not in acks[0]
+        assert acks[0].get("retention") == "ephemeral"
+        assert await SqlIngestJobs(db).pending() == []
+    finally:
+        await db.dispose()
+
+
+async def test_silent_slow_interrupt_scrubs_ack_transcript() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import archive as archive_t
+
+    class Silent:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="hi",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    try:
+        await pres.bump_unlock("test:private:c1", events=30)
+        svc, audit = service(Silent(), db=db, presence=pres)
+        ev = event()
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.EVENT,
+            TriggerPath.SLOW_INTERRUPT,
+            round_trigger=TriggerKind.SLOW_INTERRUPT,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            assert (await s.execute(select(event_t))).all() == []
+            assert (await s.execute(select(archive_t))).all() == []
+        acks = [r for r in audit.rows if r["kind"] == "round_ack"]
+        assert len(acks) == 1
+        assert "transcript" not in acks[0]
+        assert acks[0].get("transcript_purged") is True
+    finally:
+        await db.dispose()
+
+
+async def test_write_failure_enqueues_retryable_recovery_job(monkeypatch) -> None:
+    from dxkuma_agent.runner.recovery import consume_ingest_jobs
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.ingest import SqlIngestJobs
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    audit = SqlAudit(db)
+    svc, _ = service(Committer(), db=db, audit=audit)
+    try:
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("write down")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("dxkuma_agent.runner.service.write_commit", boom)
+            mp.setattr("dxkuma_agent.runner.recovery.write_commit", boom)
+            await svc.submit(event())
+            await svc._dispatcher.join()
+        jobs = SqlIngestJobs(db)
+        pending = await jobs.pending()
+        assert len(pending) == 1
+        assert pending[0]["last_error"] == "RuntimeError"
+        await consume_ingest_jobs(db, audit)
+        async with db.session() as s:
+            rows = (await s.execute(select(event_t))).all()
+        assert len(rows) == 1
+        assert await jobs.pending() == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_cost_pool_follows_trigger_path() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.cost import SqlCost
+
+    class Boom:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            raise RuntimeError("stop after admission")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    cases = [
+        (TriggerPath.REACTIVE, TriggerKind.MESSAGE, "reply"),
+        (TriggerPath.CALLBACK, TriggerKind.CALLBACK, "reply"),
+        (TriggerPath.DRIVE_TICK, TriggerKind.DRIVE, "proactive"),
+        (TriggerPath.IMMEDIATE_FOLLOWUP, TriggerKind.FOLLOWUP, "proactive"),
+        (TriggerPath.ENVIRONMENT_SIGNAL, TriggerKind.ENVIRONMENT, "proactive"),
+    ]
+    try:
+        for path, trigger, pool in cases:
+            before_reply = await cost.used("reply")
+            before_proactive = await cost.used("proactive")
+            svc, _ = service(Boom(), cost=cost)
+            await svc._run(
+                Batch(str(event().chat), [event()]),
+                event().chat,
+                "u1",
+                None,
+                path,
+                round_trigger=trigger,
+                skip_delay=True,
+            )
+            assert await cost.used("reply") == before_reply + (
+                1.0 if pool == "reply" else 0.0
+            ), path
+            assert await cost.used("proactive") == before_proactive + (
+                1.0 if pool == "proactive" else 0.0
+            ), path
+    finally:
+        await db.dispose()
+
+
+async def test_service_embedding_metering_counts_calls_and_tokens() -> None:
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.memory_read import SqlMemory
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    emb, vec = FakeEmbedder(), FakeVectors()
+    svc, _ = service(
+        Committer(),
+        db=db,
+        embedder=emb,
+        vectors=vec,
+        memory=SqlMemory(db, vec),
+        cost=cost,
+    )
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            rows = (
+                (await s.execute(select(cost_t).where(cost_t.c.pool == "embedding")))
+                .mappings()
+                .all()
+            )
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert len(emb.calls) == 3
+    assert tokens_positive(rows)
+    assert sum(float(row["amount"]) for row in rows) == 3.0
+    assert {row["chat_id"] for row in rows} == {str(event().chat)}
+
+
+def tokens_positive(rows) -> bool:
+    return all(int(row["tokens"]) > 0 for row in rows)
+
+
+async def test_synthetic_events_do_not_increase_sender_count() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.presence import SqlPresence
+    from dxkuma_agent.storage.tables import chat_unlock as unlock_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    pres = SqlPresence(db)
+    chat = ChatKey("test", Scope.PRIVATE, "c1")
+    synthetic = InboundEvent(
+        message_id="sys:1",
+        chat=chat,
+        sender_id="",
+        sender_name="",
+        text="poke",
+        synthetic=True,
+    )
+    svc, _ = service(Committer(), db=db, presence=pres)
+    try:
+        await svc._run(
+            Batch(str(chat), [synthetic]),
+            chat,
+            "",
+            None,
+            TriggerPath.ENVIRONMENT_SIGNAL,
+            round_trigger=TriggerKind.ENVIRONMENT,
+            skip_delay=True,
+        )
+        async with db.session() as s:
+            row = (
+                (
+                    await s.execute(
+                        select(unlock_t).where(unlock_t.c.chat_id == str(chat))
+                    )
+                )
+                .mappings()
+                .one()
+            )
+    finally:
+        await db.dispose()
+    assert row["sender_count"] == 0
+
+
+async def test_linger_tick_timeout_drops_claimed_job_instead_of_retrying() -> None:
+    from datetime import timedelta
+
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    now = datetime.now(UTC)
+    svc, _ = service(Committer(), db=db, schedule=sch, rng=lambda: 0.0)
+    try:
+        job_id = await sch.schedule_linger(
+            str(chat),
+            fire_at=now - timedelta(seconds=1),
+            payload={
+                "platform": chat.platform,
+                "scope": chat.scope.value,
+                "native_id": chat.native_id,
+                "actor": "u1",
+            },
+        )
+        jobs = await sch.due(now)
+        async with svc._dispatcher.exclusive(str(chat)) as admitted:
+            assert admitted
+            await svc.linger_tick(dict(jobs[0]))
+        assert await sch.due(now + timedelta(seconds=1)) == []
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert state == "done"

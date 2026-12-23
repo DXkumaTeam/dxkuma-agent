@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -22,8 +23,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from dxkuma_agent.storage.pending_repair import cost_paid_dims, plan_pending_repair
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
 from dxkuma_agent.storage.tables import metadata, pending_cost_clause
+
+logger = logging.getLogger(__name__)
 
 
 def json_strict(obj: Any) -> str:
@@ -614,6 +618,7 @@ def _backfill_sqlite_pending_events(
     cost = metadata.tables.get("cost")
     delegate = metadata.tables.get("delegate_task")
     legacy = metadata.tables.get("pending_cost_legacy")
+    conflict = metadata.tables.get("pending_cost_conflict")
     now = datetime.now(UTC)
     last_task: str | None = None
     last_key: str | None = None
@@ -643,7 +648,7 @@ def _backfill_sqlite_pending_events(
         )
         if not rows:
             break
-        task_ids = list({str(row["task_id"]) for row in rows})
+        task_ids = list({str(item["task_id"]) for item in rows})
         existing: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for start in range(0, len(task_ids), 500):
             chunk = task_ids[start : start + 500]
@@ -668,203 +673,158 @@ def _backfill_sqlite_pending_events(
             )
             created_at = _pending_row_time(row["created_at"], now)
             event_rows = existing.get((task_id, charge_key), [])
-            conflict_keys: set[str] = set()
+            paid_by_key: dict[str, tuple[int, int, int]] = {}
             if event_rows and cost is not None:
-                cost_ids = [
-                    _pending_cost_id(task_id, charge_key, str(ev["event_key"]))
+                cost_ids = {
+                    _pending_cost_id(task_id, charge_key, str(ev["event_key"])): str(
+                        ev["event_key"]
+                    )
                     for ev in event_rows
-                ]
-                present = set(
-                    str(value)
-                    for value in conn.execute(
-                        select(cost.c.id).where(cost.c.id.in_(cost_ids))
-                    ).scalars()
-                )
-                conflict_keys = {
-                    str(ev["event_key"])
-                    for ev, cost_id in zip(event_rows, cost_ids, strict=True)
-                    if cost_id in present
                 }
-                if conflict_keys:
-                    conflict_events = [
-                        ev for ev in event_rows if str(ev["event_key"]) in conflict_keys
-                    ]
-                    conflict_totals = (
-                        sum(max(0, int(ev["tokens"] or 0)) for ev in conflict_events),
-                        sum(
-                            max(0, int(ev["cache_read"] or 0)) for ev in conflict_events
-                        ),
-                        sum(
-                            max(0, int(ev["cache_creation"] or 0))
-                            for ev in conflict_events
-                        ),
-                    )
+                found = (
                     conn.execute(
-                        event.delete()
-                        .where(event.c.task_id == task_id)
-                        .where(event.c.charge_key == charge_key)
-                        .where(event.c.event_key.in_(sorted(conflict_keys)))
+                        select(
+                            cost.c.id,
+                            cost.c.tokens,
+                            cost.c.cache_read_tokens,
+                            cost.c.cache_creation_tokens,
+                        ).where(cost.c.id.in_(list(cost_ids)))
                     )
-                    event_rows = [
-                        ev
-                        for ev in event_rows
-                        if str(ev["event_key"]) not in conflict_keys
-                    ]
-                    # 冲突事件已由既有 cost 结算，只扣除其数量；未由明细
-                    # 覆盖的余额仍保留在待账汇总中。
-                    expected = (
-                        max(0, expected[0] - conflict_totals[0]),
-                        max(0, expected[1] - conflict_totals[1]),
-                        max(0, expected[2] - conflict_totals[2]),
-                    )
-                    affected_tasks.add(task_id)
-                    conn.execute(
-                        pending.update()
-                        .where(pending.c.task_id == task_id)
-                        .where(pending.c.charge_key == charge_key)
-                        .values(
-                            tokens=expected[0],
-                            cache_read=expected[1],
-                            cache_creation=expected[2],
-                            updated_at=now,
-                        )
-                    )
-                    if not event_rows and not any(expected):
-                        conn.execute(
-                            pending.delete()
-                            .where(pending.c.task_id == task_id)
-                            .where(pending.c.charge_key == charge_key)
-                        )
-                        continue
-            if event_rows:
-                totals = (
-                    sum(max(0, int(ev["tokens"] or 0)) for ev in event_rows),
-                    sum(max(0, int(ev["cache_read"] or 0)) for ev in event_rows),
-                    sum(max(0, int(ev["cache_creation"] or 0)) for ev in event_rows),
+                    .mappings()
+                    .all()
                 )
-                if totals != expected:
-                    if all(totals[index] <= expected[index] for index in range(3)):
-                        residual = (
-                            expected[0] - totals[0],
-                            expected[1] - totals[1],
-                            expected[2] - totals[2],
-                        )
-                        existing_keys = {
-                            str(ev["event_key"]) for ev in event_rows
-                        } | conflict_keys
-                        residual_key = _pending_residual_key(
-                            charge_key, residual, existing_keys
-                        )
-                        new_event = {
-                            "task_id": task_id,
-                            "charge_key": charge_key,
-                            "event_key": residual_key,
-                            "chat_id": chat_id,
-                            "tokens": residual[0],
-                            "cache_read": residual[1],
-                            "cache_creation": residual[2],
-                            "incurred_at": _pending_row_time(
-                                row["incurred_at"], created_at
-                            ),
-                            "created_at": created_at,
-                            "updated_at": now,
-                        }
-                        inserts.append(new_event)
-                        event_rows.append(new_event)
-                        affected_tasks.add(task_id)
-                    else:
+                for item in found:
+                    event_key = cost_ids.get(str(item["id"]))
+                    if event_key is not None:
+                        paid_by_key[event_key] = cost_paid_dims(item)
+            plan = plan_pending_repair(expected, event_rows, paid_by_key)
+            conflict_keys = set(plan.conflict_keys)
+            if conflict_keys:
+                conn.execute(
+                    event.delete()
+                    .where(event.c.task_id == task_id)
+                    .where(event.c.charge_key == charge_key)
+                    .where(event.c.event_key.in_(sorted(conflict_keys)))
+                )
+                event_rows = list(plan.remaining)
+                affected_tasks.add(task_id)
+            if conflict is not None and plan.conflicts:
+                for item in plan.conflicts:
+                    payload_key = json.dumps(
+                        [task_id, charge_key, item],
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    conflict_id = hashlib.sha256(
+                        payload_key.encode("utf-8")
+                    ).hexdigest()[:32]
+                    exists = conn.execute(
+                        select(conflict.c.id).where(conflict.c.id == conflict_id)
+                    ).first()
+                    if exists is None:
                         conn.execute(
-                            pending.update()
-                            .where(pending.c.task_id == task_id)
-                            .where(pending.c.charge_key == charge_key)
-                            .values(
-                                tokens=totals[0],
-                                cache_read=totals[1],
-                                cache_creation=totals[2],
-                                updated_at=now,
-                            )
-                        )
-                        expected = totals
-                        affected_tasks.add(task_id)
-                if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
-                    conn.execute(
-                        event.update()
-                        .where(event.c.task_id == task_id)
-                        .where(event.c.charge_key == charge_key)
-                        .values(chat_id=chat_id)
-                    )
-                    affected_tasks.add(task_id)
-                if mark_legacy and legacy is not None and len(event_rows) == 1:
-                    single = event_rows[0]
-                    values = (
-                        int(single["tokens"] or 0),
-                        int(single["cache_read"] or 0),
-                        int(single["cache_creation"] or 0),
-                    )
-                    if values == expected and str(
-                        single["event_key"]
-                    ) == _pending_event_key(charge_key, *expected):
-                        stmt = (
-                            sqlite_insert(legacy)
-                            .values(
+                            conflict.insert().values(
+                                id=conflict_id,
                                 task_id=task_id,
                                 charge_key=charge_key,
-                                chat_id=chat_id,
-                                tokens=expected[0],
-                                cache_read=expected[1],
-                                cache_creation=expected[2],
-                                cutoff_at=now,
+                                kind=str(item.get("kind")),
+                                event_key=(
+                                    str(item["event_key"])
+                                    if item.get("event_key") is not None
+                                    else None
+                                ),
+                                detail=item,
                                 created_at=now,
-                                updated_at=now,
-                            )
-                            .on_conflict_do_nothing(
-                                index_elements=[legacy.c.task_id, legacy.c.charge_key]
                             )
                         )
-                        conn.execute(stmt)
-                continue
-            if not any(expected):
-                continue
-            event_key = (
-                _pending_residual_key(charge_key, expected, conflict_keys)
-                if conflict_keys
-                else _pending_event_key(
-                    charge_key, expected[0], expected[1], expected[2]
+                    logger.warning(
+                        "pending_cost conflict exposed: task=%s charge=%s kind=%s",
+                        task_id,
+                        charge_key,
+                        item.get("kind"),
+                    )
+            final = plan.final
+            if plan.delete_pending:
+                conn.execute(
+                    pending.delete()
+                    .where(pending.c.task_id == task_id)
+                    .where(pending.c.charge_key == charge_key)
                 )
-            )
-            inserts.append(
-                {
+                continue
+            if any(plan.residual):
+                existing_keys = {str(ev["event_key"]) for ev in event_rows} | set(
+                    conflict_keys
+                )
+                residual_key = _pending_residual_key(
+                    charge_key, plan.residual, existing_keys
+                )
+                new_event = {
                     "task_id": task_id,
                     "charge_key": charge_key,
-                    "event_key": event_key,
+                    "event_key": residual_key,
                     "chat_id": chat_id,
-                    "tokens": expected[0],
-                    "cache_read": expected[1],
-                    "cache_creation": expected[2],
+                    "tokens": plan.residual[0],
+                    "cache_read": plan.residual[1],
+                    "cache_creation": plan.residual[2],
                     "incurred_at": _pending_row_time(row["incurred_at"], created_at),
                     "created_at": created_at,
                     "updated_at": now,
                 }
-            )
-            affected_tasks.add(task_id)
-            if mark_legacy and legacy is not None and not conflict_keys:
+                inserts.append(new_event)
+                event_rows.append(new_event)
+                affected_tasks.add(task_id)
+            if not event_rows and not any(final):
+                continue
+            if final != expected or conflict_keys or plan.conflicts:
                 conn.execute(
-                    sqlite_insert(legacy)
+                    pending.update()
+                    .where(pending.c.task_id == task_id)
+                    .where(pending.c.charge_key == charge_key)
                     .values(
-                        task_id=task_id,
-                        charge_key=charge_key,
-                        chat_id=chat_id,
-                        tokens=expected[0],
-                        cache_read=expected[1],
-                        cache_creation=expected[2],
-                        cutoff_at=now,
-                        created_at=now,
+                        tokens=final[0],
+                        cache_read=final[1],
+                        cache_creation=final[2],
                         updated_at=now,
                     )
-                    .on_conflict_do_nothing(
-                        index_elements=[legacy.c.task_id, legacy.c.charge_key]
-                    )
                 )
+                affected_tasks.add(task_id)
+            if any(str(ev["chat_id"]) != chat_id for ev in event_rows):
+                conn.execute(
+                    event.update()
+                    .where(event.c.task_id == task_id)
+                    .where(event.c.charge_key == charge_key)
+                    .values(chat_id=chat_id)
+                )
+                affected_tasks.add(task_id)
+            if mark_legacy and legacy is not None and len(event_rows) == 1:
+                single = event_rows[0]
+                values = (
+                    int(single["tokens"] or 0),
+                    int(single["cache_read"] or 0),
+                    int(single["cache_creation"] or 0),
+                )
+                if values == final and str(single["event_key"]) == _pending_event_key(
+                    charge_key, *final
+                ):
+                    stmt = (
+                        sqlite_insert(legacy)
+                        .values(
+                            task_id=task_id,
+                            charge_key=charge_key,
+                            chat_id=chat_id,
+                            tokens=final[0],
+                            cache_read=final[1],
+                            cache_creation=final[2],
+                            cutoff_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=[legacy.c.task_id, legacy.c.charge_key]
+                        )
+                    )
+                    conn.execute(stmt)
         if inserts:
             conn.execute(event.insert(), inserts)
         last_task = str(rows[-1]["task_id"])
@@ -978,6 +938,7 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
 
 class Database:
     def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
         engine_kwargs: dict[str, Any] = {
             "pool_pre_ping": True,
             "json_serializer": json_strict,
@@ -1053,6 +1014,10 @@ class Database:
     @property
     def dialect(self) -> str:
         return self._engine.dialect.name
+
+    @property
+    def dsn(self) -> str:
+        return self._dsn
 
     async def dispose(self) -> None:
         await self._engine.dispose()

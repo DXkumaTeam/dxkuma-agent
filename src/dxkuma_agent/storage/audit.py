@@ -5,10 +5,47 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from sqlalchemy import RowMapping, or_, select
+from sqlalchemy import RowMapping, or_, select, update
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import audit
+
+
+async def scrub_round_transcript(session: Any, round_id: str, chat_id: str) -> None:
+    rows = (
+        (
+            await session.execute(
+                select(audit.c.id, audit.c.payload)
+                .where(audit.c.kind == "round_ack")
+                .where(
+                    or_(
+                        audit.c.chat_id == chat_id,
+                        audit.c.payload["chat_id"].as_string() == chat_id,
+                    )
+                )
+            )
+        )
+        .mappings()
+        .all()
+    )
+    for row in rows:
+        payload = row["payload"]
+        if (
+            not isinstance(payload, dict)
+            or str(payload.get("round_id", "")) != round_id
+        ):
+            continue
+        if "transcript" not in payload and "events" not in payload:
+            continue
+        cleaned = {
+            key: value
+            for key, value in payload.items()
+            if key not in ("transcript", "events")
+        }
+        cleaned["transcript_purged"] = True
+        await session.execute(
+            update(audit).where(audit.c.id == row["id"]).values(payload=cleaned)
+        )
 
 
 def sanitize_audit_fields(fields: dict[str, Any]) -> dict[str, Any]:
@@ -28,18 +65,26 @@ class SqlAudit:
         self._db = db
 
     async def write(self, kind: str, **fields: Any) -> None:
+        async with self._db.session() as s:
+            await self.write_in(s, kind, **fields)
+
+    async def write_in(self, session: Any, kind: str, **fields: Any) -> None:
         payload = sanitize_audit_fields(fields)
         raw_chat = fields.get("chat_id")
         chat_id = str(raw_chat) if raw_chat is not None and str(raw_chat) else None
-        async with self._db.session() as s:
-            await s.execute(
-                audit.insert().values(
-                    kind=kind,
-                    chat_id=chat_id,
-                    ts=dt.datetime.now(dt.UTC),
-                    payload=payload,
-                )
+        await session.execute(
+            audit.insert().values(
+                kind=kind,
+                chat_id=chat_id,
+                ts=dt.datetime.now(dt.UTC),
+                payload=payload,
             )
+        )
+
+    async def scrub_transcript(self, round_id: str, chat_id: str) -> None:
+        """过后即焚：移除该回合 ACK 审计里的原始转录正文。"""
+        async with self._db.transaction() as s:
+            await scrub_round_transcript(s, round_id, chat_id)
 
     async def recent(
         self,

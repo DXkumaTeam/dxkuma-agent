@@ -14,16 +14,18 @@ class SqlIngestJobs:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    async def enqueue(self, round_id: str, chat_id: str, error: str) -> None:
+    async def enqueue(self, round_id: str, chat_id: str, error: str) -> str:
+        job_id = uuid.uuid4().hex
         async with self._db.session() as s:
             await s.execute(
                 ingest_job.insert().values(
-                    id=uuid.uuid4().hex,
+                    id=job_id,
                     round_id=round_id,
                     chat_id=chat_id,
                     last_error=error,
                 )
             )
+        return job_id
 
     async def pending(self, limit: int = 100) -> list[dict]:
         async with self._db.session() as s:
@@ -67,6 +69,7 @@ class SqlIngestJobs:
                     select(ingest_job.c.id)
                     .where(ingest_job.c.chat_id == chat_id)
                     .where(ingest_job.c.state.in_(("pending", "ingested")))
+                    .where(ingest_job.c.noted.is_(False))
                     .order_by(ingest_job.c.created_at, ingest_job.c.id)
                     .limit(1)
                 )
@@ -74,8 +77,6 @@ class SqlIngestJobs:
             if row is None:
                 return None
             await s.execute(
-                update(ingest_job)
-                .where(ingest_job.c.id == row[0])
-                .values(state="noted")
+                update(ingest_job).where(ingest_job.c.id == row[0]).values(noted=True)
             )
         return "上回合异常中断，部分记忆可能缺失"

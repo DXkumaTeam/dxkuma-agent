@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from sqlalchemy import or_, select
 
-from dxkuma_agent.memory.embedding import Embedder, embed_meter
+from dxkuma_agent.memory.embedding import (
+    Embedder,
+    admit_embedding,
+    charge_embedding,
+    embed_meter,
+)
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import archive as archive_t
@@ -28,18 +33,6 @@ async def sweep_embeddings(
     cost=None,
     cap: int = 0,
 ) -> int:
-    async def _admit(chat_id: str) -> bool:
-        if cost is None:
-            return True
-        if await cost.over("embedding", cap):
-            return False
-        await cost.add("embedding", chat_id=chat_id)
-        return True
-
-    async def _token_charge(tokens: int, chat_id: str) -> None:
-        if tokens and cost is not None:
-            await cost.add("embedding", amount=0.0, tokens=tokens, chat_id=chat_id)
-
     async with db.session() as s:
         events = (
             await s.execute(
@@ -58,12 +51,22 @@ async def sweep_embeddings(
             )
         ).all()
     total = 0
-    if events and await _admit(str(events[0].chat_id)):
+
+    def _by_chat(rows):
+        groups: dict[str, list] = {}
+        for row in rows:
+            groups.setdefault(str(row.chat_id), []).append(row)
+        return groups.items()
+
+    for chat_id, group in _by_chat(events):
+        items = list(group)
+        if not await admit_embedding(cost, cap=cap, chat_id=chat_id, path="sweep"):
+            continue
         with embed_meter() as meter:
-            vectors_batch = await embedder.embed([e.description for e in events])
-        await _token_charge(meter[0], str(events[0].chat_id))
+            vectors_batch = await embedder.embed([e.description for e in items])
+        await charge_embedding(cost, chat_id=chat_id, tokens=meter[0], calls=1)
         async with db.session() as s:
-            for e, vector in zip(events, vectors_batch, strict=True):
+            for e, vector in zip(items, vectors_batch, strict=True):
                 await vectors.upsert(
                     episodic,
                     e.id,
@@ -86,13 +89,16 @@ async def sweep_embeddings(
                     .where(event_t.c.id == e.id)
                     .values(embedded=True, embed_model=model)
                 )
-        total += len(events)
-    if archives and await _admit(str(archives[0].chat_id)):
+        total += len(items)
+    for chat_id, group in _by_chat(archives):
+        items = list(group)
+        if not await admit_embedding(cost, cap=cap, chat_id=chat_id, path="sweep"):
+            continue
         with embed_meter() as meter:
-            vectors_batch = await embedder.embed([a.content for a in archives])
-        await _token_charge(meter[0], str(archives[0].chat_id))
+            vectors_batch = await embedder.embed([a.content for a in items])
+        await charge_embedding(cost, chat_id=chat_id, tokens=meter[0], calls=1)
         async with db.session() as s:
-            for a, vector in zip(archives, vectors_batch, strict=True):
+            for a, vector in zip(items, vectors_batch, strict=True):
                 await vectors.upsert(
                     checkpoint,
                     a.id,
@@ -111,5 +117,5 @@ async def sweep_embeddings(
                     .where(archive_t.c.id == a.id)
                     .values(embedded=True, embed_model=model)
                 )
-        total += len(archives)
+        total += len(items)
     return total

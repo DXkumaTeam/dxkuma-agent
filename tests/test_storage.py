@@ -349,3 +349,203 @@ async def test_recover_stale_consumes_transcript_into_memory_and_archive() -> No
         assert any(row["kind"] == "ingest_recovered" for row in audit.rows)
     finally:
         await db.dispose()
+
+
+async def test_ephemeral_recovery_drops_unengaged_transcript_and_scrubs_audit() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.runner.recovery import recover_stale
+    from dxkuma_agent.runner.state import Round, RoundState, TriggerKind
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.rounds import SqlRoundStore
+    from dxkuma_agent.storage.tables import archive as archive_t
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    audit = SqlAudit(db)
+    try:
+        store = SqlRoundStore(db)
+        round_ = Round(chat_id="onebot11:group:g1", trigger=TriggerKind.SLOW_INTERRUPT)
+        await store.create(round_)
+        async with db.session() as s:
+            await s.execute(
+                round_t.update()
+                .where(round_t.c.id == round_.id)
+                .values(state=RoundState.RUNNING)
+            )
+        await audit.write(
+            "round_ack",
+            round_id=round_.id,
+            chat_id="onebot11:group:g1",
+            forget_version=0,
+            retention="ephemeral",
+            transcript=[
+                {
+                    "message_id": "m1",
+                    "sender_id": "u1",
+                    "sender_name": "阿一",
+                    "text": "EPHEMERAL",
+                    "at": datetime.now(UTC).timestamp(),
+                    "synthetic": False,
+                    "is_bot": False,
+                }
+            ],
+        )
+        await recover_stale(db, audit, minutes=0)
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).mappings().all()
+            archives = (await s.execute(select(archive_t))).mappings().all()
+            acks = (
+                (
+                    await s.execute(
+                        select(audit_t.c.payload).where(audit_t.c.kind == "round_ack")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            recovered = (
+                (
+                    await s.execute(
+                        select(audit_t.c.payload).where(
+                            audit_t.c.kind == "ingest_recovered"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        await db.dispose()
+    assert events == [] and archives == []
+    assert len(acks) == 1
+    assert "transcript" not in acks[0] and acks[0].get("transcript_purged") is True
+    assert len(recovered) == 1
+    assert recovered[0]["events"] == 0 and recovered[0]["archived"] == 0
+    assert recovered[0].get("ephemeral_dropped") is True
+
+
+async def test_recovery_skips_duplicate_event_when_round_core_committed() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.memory.commit import CommitPayload, EventEntry
+    from dxkuma_agent.memory.write import write_commit
+    from dxkuma_agent.runner.recovery import recover_stale
+    from dxkuma_agent.runner.state import Round, RoundState, TriggerKind
+    from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.rounds import SqlRoundStore
+    from dxkuma_agent.storage.tables import archive as archive_t
+    from dxkuma_agent.storage.tables import audit as audit_t
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    audit = SqlAudit(db)
+    try:
+        store = SqlRoundStore(db)
+        round_ = Round(chat_id="g:1", trigger=TriggerKind.MESSAGE)
+        await store.create(round_)
+        async with db.session() as s:
+            await s.execute(
+                round_t.update()
+                .where(round_t.c.id == round_.id)
+                .values(state=RoundState.RUNNING)
+            )
+        await audit.write(
+            "round_ack",
+            round_id=round_.id,
+            chat_id="g:1",
+            forget_version=0,
+            transcript=[
+                {
+                    "message_id": "m1",
+                    "sender_id": "u1",
+                    "sender_name": "阿一",
+                    "text": "崩溃前的用户消息",
+                    "at": datetime.now(UTC).timestamp(),
+                    "synthetic": False,
+                    "is_bot": False,
+                }
+            ],
+        )
+        await write_commit(
+            db,
+            CommitPayload(
+                events=[
+                    EventEntry(
+                        participants=["u1"],
+                        description="已正常提交",
+                        occurred_at=datetime.now(UTC),
+                    )
+                ]
+            ),
+            "g:1",
+            round_id=round_.id,
+            speaker_id="u1",
+        )
+        await write_archive(
+            db,
+            [
+                ArchiveEntry(
+                    chat_id="g:1",
+                    role="user",
+                    sender_id="u1",
+                    content="崩溃前的用户消息",
+                    occurred_at=datetime.now(UTC),
+                    round_id=round_.id,
+                    kind="turn",
+                    seq=0,
+                )
+            ],
+        )
+        await recover_stale(db, audit, minutes=0)
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).mappings().all()
+            archives = (await s.execute(select(archive_t))).mappings().all()
+            recovered = (
+                (
+                    await s.execute(
+                        select(audit_t.c.payload).where(
+                            audit_t.c.kind == "ingest_recovered"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        await db.dispose()
+    assert len(events) == 1
+    assert events[0]["description"] == "已正常提交"
+    assert len(archives) == 1
+    assert len(recovered) == 1
+    assert recovered[0]["events"] == 0
+    assert recovered[0]["archived"] == 0
+
+
+async def test_take_note_keeps_failed_ingest_job_pending() -> None:
+    from dxkuma_agent.storage.ingest import SqlIngestJobs
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    try:
+        jobs = SqlIngestJobs(db)
+        job_id = await jobs.enqueue("r1", "g:1", "no_commit")
+        await jobs.mark_failed(job_id, "RuntimeError")
+        pending = await jobs.pending()
+        assert [row["id"] for row in pending] == [job_id]
+        assert pending[0]["state"] == "pending"
+        assert await jobs.take_note("g:1") is not None
+        pending = await jobs.pending()
+        assert [row["id"] for row in pending] == [job_id]
+        assert pending[0]["noted"] is True
+        assert await jobs.take_note("g:1") is None
+        await jobs.mark_ingested(job_id)
+        assert await jobs.pending() == []
+    finally:
+        await db.dispose()
