@@ -1989,3 +1989,77 @@ def test_0046_creates_missing_event_table_and_validates_shape() -> None:
         ):
             migration.upgrade()
     bad.dispose()
+
+
+def test_0047_conflict_event_preserves_uncovered_pending_balance() -> None:
+    import uuid
+
+    engine = sa.create_engine("sqlite://")
+    with engine.connect() as conn:
+        conn.exec_driver_sql(_0045_delegate_ddl())
+        conn.exec_driver_sql(_0045_PENDING_DDL)
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_pending_cost_chat_id ON pending_cost (chat_id)"
+        )
+        conn.exec_driver_sql(_0045_EVENT_DDL)
+        conn.exec_driver_sql(
+            "CREATE TABLE cost (id VARCHAR(32) PRIMARY KEY, pool VARCHAR(16) "
+            "NOT NULL, amount FLOAT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, "
+            "input_tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_read_tokens INTEGER NOT NULL DEFAULT 0, "
+            "cache_creation_tokens INTEGER NOT NULL DEFAULT 0, "
+            "task_id VARCHAR(64), chat_id VARCHAR(128), created_at DATETIME)"
+        )
+        ts = "2026-12-20 12:00:00"
+        conn.execute(
+            sa.text(
+                "INSERT INTO delegate_task (id, chat_id, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('mix', 'c1', 42, 0, 0, 0, :ts)"
+            ),
+            {"ts": ts},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+                "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+                "VALUES ('mix', 'base', 'c1', 42, 0, 0, :ts, :ts, :ts)"
+            ),
+            {"ts": ts},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at, "
+                "created_at, updated_at) VALUES ('mix', 'base', 'known', "
+                "'c1', 1, 0, 0, :ts, :ts, :ts)"
+            ),
+            {"ts": ts},
+        )
+        cost_id = uuid.uuid5(uuid.NAMESPACE_URL, "dxkuma-cost:mix:base:known").hex
+        conn.execute(
+            sa.text(
+                "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
+                "created_at) VALUES (:id, 'delegate', 0.0, 1, 'mix', 'c1', :ts)"
+            ),
+            {"id": cost_id, "ts": ts},
+        )
+        migration = _load("0047_pending_cost_legacy_repair")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+        pending = conn.execute(
+            sa.text("SELECT tokens FROM pending_cost WHERE task_id = 'mix'")
+        ).all()
+        events = conn.execute(
+            sa.text(
+                "SELECT tokens, cache_read, cache_creation FROM "
+                "pending_cost_event WHERE task_id = 'mix'"
+            )
+        ).all()
+        mirror = conn.execute(
+            sa.text("SELECT cost_tokens FROM delegate_task WHERE id = 'mix'")
+        ).scalar_one()
+    engine.dispose()
+    assert pending == [(41,)]
+    assert [tuple(row) for row in events] == [(41, 0, 0)]
+    assert mirror == 41

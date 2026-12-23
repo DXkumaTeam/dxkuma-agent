@@ -55,11 +55,25 @@ class RoundTransaction:
         self.failed_keys: set[str] = set()
         self.payload: CommitPayload | None = None
         self.profiles: list[dict[str, Any]] = []
+        self.transcript: list[dict[str, Any]] | None = None
 
-    async def ack(self) -> None:
-        await self.audit.write(
-            "round_ack", round_id=self.round.id, chat_id=self.round.chat_id
-        )
+    async def ack(
+        self,
+        *,
+        transcript: list[dict[str, Any]] | None = None,
+        forget_version: int | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {
+            "round_id": self.round.id,
+            "chat_id": self.round.chat_id,
+        }
+        version = forget_version if forget_version is not None else self.forget_version
+        if version is not None:
+            fields["forget_version"] = version
+        saved = transcript if transcript is not None else self.transcript
+        if saved is not None:
+            fields["transcript"] = saved
+        await self.audit.write("round_ack", **fields)
 
     @property
     def has_owner(self) -> bool:

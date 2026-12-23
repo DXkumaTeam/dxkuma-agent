@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from sqlalchemy import RowMapping, select
+from sqlalchemy import RowMapping, or_, select
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import audit
@@ -29,10 +29,13 @@ class SqlAudit:
 
     async def write(self, kind: str, **fields: Any) -> None:
         payload = sanitize_audit_fields(fields)
+        raw_chat = fields.get("chat_id")
+        chat_id = str(raw_chat) if raw_chat is not None and str(raw_chat) else None
         async with self._db.session() as s:
             await s.execute(
                 audit.insert().values(
                     kind=kind,
+                    chat_id=chat_id,
                     ts=dt.datetime.now(dt.UTC),
                     payload=payload,
                 )
@@ -47,7 +50,12 @@ class SqlAudit:
     ) -> list[RowMapping]:
         stmt = select(audit)
         if chat_id:
-            stmt = stmt.where(audit.c.payload["chat_id"].as_string() == chat_id)
+            stmt = stmt.where(
+                or_(
+                    audit.c.chat_id == chat_id,
+                    audit.c.payload["chat_id"].as_string() == chat_id,
+                )
+            )
         if kind:
             stmt = stmt.where(audit.c.kind == kind)
         async with self._db.session() as s:

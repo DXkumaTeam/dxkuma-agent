@@ -140,8 +140,10 @@ class RoundService:
         concurrency: int,
         queue_limit: int,
         debounce_seconds: float,
+        queue_wait_seconds: float = 60.0,
         round_store: RoundStore | None = None,
         note_for: Callable[[str], Awaitable[str | None]] | None = None,
+        sender_for: Callable[[Any], Any] | None = None,
         embedder: Embedder | None = None,
         vectors: VectorStore | None = None,
         db: Database | None = None,
@@ -168,6 +170,7 @@ class RoundService:
         self._max_sends = max_sends
         self._round_store = round_store
         self._note_for = note_for
+        self._sender_for = sender_for
         self._embedder = embedder
         self._vectors = vectors
         self._db = db
@@ -225,6 +228,8 @@ class RoundService:
             concurrency=concurrency,
             queue_limit=queue_limit,
             debounce_seconds=debounce_seconds,
+            queue_wait_seconds=queue_wait_seconds,
+            on_timeout=self._on_queue_timeout,
         )
 
     @property
@@ -234,6 +239,49 @@ class RoundService:
     @property
     def presence(self) -> SqlPresence | None:
         return self._presence
+
+    async def _on_queue_timeout(self, events: list[InboundEvent], reason: str) -> None:
+        humans = [e for e in events if not e.synthetic and not e.is_bot]
+        if not humans:
+            return
+        event = humans[-1]
+        chat = event.chat
+        transport, ready = self._resolve_transport(chat, event.transport)
+        if not ready or transport is None:
+            return
+        try:
+            sender = (
+                self._sender_for(transport)
+                if self._sender_for is not None
+                else transport
+            )
+            send = getattr(sender, "send", None)
+            if callable(send):
+                await send(chat, "忙，稍等")
+            else:
+                call_api = getattr(transport, "call_api", None)
+                if not callable(call_api):
+                    raise RuntimeError("transport has no sender")
+                action = (
+                    "send_group_msg"
+                    if chat.scope is Scope.GROUP
+                    else "send_private_msg"
+                )
+                key = "group_id" if chat.scope is Scope.GROUP else "user_id"
+                await call_api(
+                    action,
+                    **{key: chat.native_id},
+                    message=[{"type": "text", "data": {"text": "忙，稍等"}}],
+                )
+            await self._audit.write("queue_busy", chat_id=str(chat), reason=reason)
+        except Exception as exc:
+            with suppress(Exception):
+                await self._audit.write(
+                    "queue_busy_failed",
+                    chat_id=str(chat),
+                    reason=reason,
+                    error_type=type(exc).__name__,
+                )
 
     async def submit(self, event: InboundEvent) -> None:
         if self._db is not None and event.forget_version is None:
@@ -279,7 +327,10 @@ class RoundService:
             )
             return text, _Injected()
         meta = _Injected()
-        senders = list(dict.fromkeys(e.sender_id for e in batch.events))
+        senders = list(dict.fromkeys(e.sender_id for e in batch.events if e.sender_id))
+        if not senders and actor_id:
+            # 合成事件不再占用用户发送者身份，但目标用户的画像/关系仍需装入上下文。
+            senders = [actor_id]
         show_relations = unlock >= self._cfg.relations_unlock_threshold
         now = datetime.now(UTC)
         since = time_since(
@@ -468,6 +519,14 @@ class RoundService:
     ) -> None:
         """Drive Tick：冷场/时机覆盖/未决意图到点后的周期评估。"""
         now = datetime.now(UTC)
+        if self._drive and intents:
+            current_version = await self._drive.current_forget_version(str(chat))
+            intents = [
+                intent
+                for intent in intents
+                if intent.get("_forget_version") is None
+                or intent.get("_forget_version") == current_version
+            ]
         async with self._dispatcher.exclusive(str(chat)) as admitted:
             if not admitted:
                 if self._drive:
@@ -477,6 +536,15 @@ class RoundService:
                         seconds=max(1.0, self._cfg.reconnect_base / 60),
                     )
                 return
+            if self._drive and intents:
+                # 排队期间也可能发生 /forget，占用后复核一次遗忘版本。
+                current_version = await self._drive.current_forget_version(str(chat))
+                intents = [
+                    intent
+                    for intent in intents
+                    if intent.get("_forget_version") is None
+                    or intent.get("_forget_version") == current_version
+                ]
             transport, ready = self._resolve_transport(chat)
             if not ready:
                 if self._drive:
@@ -485,7 +553,7 @@ class RoundService:
             event = InboundEvent(
                 message_id=f"drive:{uuid.uuid4().hex}",
                 chat=chat,
-                sender_id=actor,
+                sender_id="",
                 sender_name="",
                 text="",
                 synthetic=True,
@@ -517,7 +585,9 @@ class RoundService:
             if proceeded:
                 for intent in intents:
                     await self._drive.take_intent(intent["id"])
-                await self._drive.clear_override(str(chat))
+                # 只消费本轮开始前已经到期的覆盖；本轮新设的 expects_reply
+                # 覆盖保留到下一次评估。
+                await self._drive.clear_override(str(chat), before=now)
             else:
                 await self._drive.defer(
                     str(chat), now=now, seconds=max(1.0, self._cfg.reconnect_base / 2)
@@ -536,7 +606,7 @@ class RoundService:
         return InboundEvent(
             message_id=f"{prefix}:{uuid.uuid4().hex}",
             chat=chat,
-            sender_id=actor,
+            sender_id="",
             sender_name="",
             text=text,
             is_bot=is_bot,
@@ -1489,6 +1559,15 @@ class RoundService:
                 return RunOutcome(committed=False)
         else:
             forget_version_start = None
+        if intents and forget_version_start is not None:
+            # 装配前以本回合绑定的遗忘版本再核一次预读取意图。
+            intents = [
+                intent
+                for intent in intents
+                if not isinstance(intent, dict)
+                or intent.get("_forget_version") is None
+                or intent.get("_forget_version") == forget_version_start
+            ]
         pipeline.enter(Phase.ASSEMBLE)
         rnd = Round(chat_id=batch.chat_id, trigger=round_trigger)
 
@@ -1521,6 +1600,20 @@ class RoundService:
         tx.forget_version = forget_version_start
         if self._round_store:
             await self._round_store.create(rnd)
+        transcript = [
+            {
+                "message_id": e.message_id,
+                "sender_id": e.sender_id,
+                "sender_name": e.sender_name,
+                "text": e.text,
+                "at": e.at,
+                "synthetic": e.synthetic,
+                "is_bot": e.is_bot,
+                "reply_to": e.reply_to,
+            }
+            for e in batch.events
+        ]
+        tx.transcript = transcript
         await tx.ack()
         rnd.start(self._wall_seconds)
         note = await self._note_for(batch.chat_id) if self._note_for else None
@@ -1948,26 +2041,41 @@ class RoundService:
                     )
             except Exception as exc:
                 await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
-        if (
-            self._drive
-            and kind is GateKind.PERIODIC
-            and delivered_records
-            and not ownership_lost
-        ):
-            await self._drive.add_attempt(str(chat), rnd.id)
-            if any(r.expects_reply for r in delivered_records):
+        if self._drive and delivered_records and not ownership_lost and not forgotten:
+            expects_reply = any(r.expects_reply for r in delivered_records)
+            if expects_reply:
                 await self._drive.arm_override(
                     str(chat),
                     now=datetime.now(UTC),
                     seconds=self._cfg.override_seconds,
                 )
-            else:
-                await self._drive.partial(
-                    str(chat),
-                    now=datetime.now(UTC),
-                    base_seconds=self._cfg.reconnect_base,
-                    ratio=self._cfg.reconnect_partial_ratio,
-                )
+            if kind is GateKind.PERIODIC:
+                await self._drive.add_attempt(str(chat), rnd.id)
+                if not expects_reply:
+                    await self._drive.partial(
+                        str(chat),
+                        now=datetime.now(UTC),
+                        base_seconds=self._cfg.reconnect_base,
+                        ratio=self._cfg.reconnect_partial_ratio,
+                    )
+        elif (
+            self._drive
+            and kind is GateKind.PERIODIC
+            and not ownership_lost
+            and not forgotten
+            and rnd.committed
+            and not executor_failed
+            and not records
+            and not (persist_required and not written)
+        ):
+            # 合法沉默（已提交、无发送）同样消费了这次周期评估，不能继续
+            # 停留在此前已经到期的 next_due_at 上被下一轮扫描立刻重选。
+            await self._drive.partial(
+                str(chat),
+                now=datetime.now(UTC),
+                base_seconds=self._cfg.reconnect_base,
+                ratio=self._cfg.reconnect_partial_ratio,
+            )
         if self._decisions and not ownership_lost and not forgotten:
             await self._decisions.write(
                 str(chat),
@@ -2025,6 +2133,19 @@ class RoundService:
         await tx.close(braked=rnd.braked)
         if self._round_store:
             await self._round_store.close(rnd)
+        if self._db is not None and not rnd.committed:
+            from dxkuma_agent.runner.recovery import recover_round_ingest
+            from dxkuma_agent.storage.ingest import SqlIngestJobs
+
+            with suppress(Exception):
+                await SqlIngestJobs(self._db).enqueue(rnd.id, rnd.chat_id, "no_commit")
+                await recover_round_ingest(
+                    self._db,
+                    self._audit,
+                    rnd.id,
+                    rnd.chat_id,
+                    write_audit=False,
+                )
         return outcome
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:

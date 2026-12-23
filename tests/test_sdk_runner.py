@@ -816,6 +816,9 @@ async def test_sdk_runner_late_settlement_bounds_reader_and_exit(
     usage_task = getattr(exc, "usage_task", None)
     assert isinstance(usage_task, asyncio.Task)
     await asyncio.wait_for(usage_task, timeout=1.0)
+    late = getattr(exc, "late_reader_task", None)
+    assert isinstance(late, asyncio.Task)
+    await asyncio.wait_for(late, timeout=1.0)
     assert client.closed is True
     assert getattr(exc, "result_drained", None) is False
     assert getattr(exc, "result_error", None) is not None
@@ -1206,6 +1209,8 @@ async def test_sdk_runner_late_abandoned_reader_swallowing_cancel_settles_usage(
                 except asyncio.CancelledError:
                     reader_cancelled.set()
                     await release_reader.wait()
+                if self.closed:
+                    raise ConnectionError("closed by client exit")
                 yield FakeMessage()
 
             return stream()
@@ -1231,8 +1236,8 @@ async def test_sdk_runner_late_abandoned_reader_swallowing_cancel_settles_usage(
     assert isinstance(cleanup, asyncio.Task)
     client.block.set()
     await asyncio.wait_for(cleanup, timeout=1.0)
-    assert client.closed is True
-    assert getattr(exc, "client_exited", None) is True
+    assert client.closed is False
+    assert getattr(exc, "client_exited", None) is False
     assert getattr(exc, "tokens", 0) == 0
     assert getattr(exc, "result_drained", None) is False
     settled = getattr(exc, "usage_settled", None)
@@ -1244,6 +1249,8 @@ async def test_sdk_runner_late_abandoned_reader_swallowing_cancel_settles_usage(
     assert isinstance(late, asyncio.Task)
     await asyncio.wait_for(late, timeout=1.0)
     await asyncio.wait_for(settled, timeout=1.0)
+    assert client.closed is True
+    assert getattr(exc, "client_exited", None) is True
     assert getattr(exc, "tokens", 0) == 42
     assert getattr(exc, "result_drained", None) is True
     assert getattr(exc, "result_error", "missing") is None

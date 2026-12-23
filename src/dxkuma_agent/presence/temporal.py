@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def time_since(
@@ -10,7 +14,7 @@ def time_since(
 ) -> str:
     if last is None:
         return ""
-    seconds = (now - last).total_seconds()
+    seconds = (_utc(now) - _utc(last)).total_seconds()
     if seconds < min_seconds:
         return ""
     if seconds < 3600:

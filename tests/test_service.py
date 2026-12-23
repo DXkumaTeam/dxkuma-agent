@@ -4831,7 +4831,12 @@ async def test_uncommitted_mixed_sends_with_sdk_interrupt_is_uncertain(
         assert comp is not None and comp.outcome == "uncertain"
         assert state == "uncertain"
         assert exec1.calls == 1
-        assert await counts(db) == (2, 0)
+        assert await counts(db) == (2, 1)
+        async with db.session() as s:
+            descriptions = (
+                (await s.execute(select(event_t.c.description))).scalars().all()
+            )
+        assert any("confirmed" in text for text in descriptions)
     finally:
         await svc1.close()
         await db.dispose()
@@ -4848,7 +4853,7 @@ async def test_uncommitted_mixed_sends_with_sdk_interrupt_is_uncertain(
         assert comp is not None and comp.outcome == "uncertain"
         assert state == "uncertain"
         assert exec2.calls == 0
-        assert await counts(db2) == (2, 0)
+        assert await counts(db2) == (2, 1)
     finally:
         await svc2.close()
         await db2.dispose()
@@ -8615,3 +8620,221 @@ async def test_missing_observed_at_terminal_record_cannot_override_newer_source(
             assert stored is None
         assert selection.completion is not None
         assert selection.completion.round_id == "round-new"
+
+
+async def test_drive_tick_drops_forgotten_prefetched_intents() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.drive import SqlDrive
+
+    class Vec:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    seen: list[str] = []
+
+    class Capture:
+        async def execute(self, round, events, tx, note=None, preamble="", *a, **kw):
+            seen.append(preamble)
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="drive",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    drive = SqlDrive(db)
+    try:
+        chat_id = str(event().chat)
+        await drive.note_intent(chat_id, "OLDINTENT")
+        stale = await drive.due_intents(chat_id, datetime.now(UTC))
+        assert stale and "OLDINTENT" in stale[0]["content"]
+        await forget_chat(db, Vec(), chat_id)
+        svc, _ = service(Capture(), db=db, drive=drive)
+        await svc.drive_tick(event().chat, "u1", TriggerPath.DRIVE_TICK, stale)
+    finally:
+        await db.dispose()
+    assert seen and all("OLDINTENT" not in text for text in seen)
+
+
+async def test_drive_expects_reply_preserves_override_and_silent_advances_due() -> None:
+    from datetime import timedelta
+
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.drive import SqlDrive
+
+    class Ask:
+        async def execute(self, round, events, tx, note=None, preamble="", *a, **kw):
+            key = await tx.send("还在吗？", expects_reply=True)
+            await tx.sent(key, "out-ask")
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="ask",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ],
+                    sent=[
+                        SentEntry(
+                            message_id="out-ask",
+                            content="还在吗？",
+                            chat_id=round.chat_id,
+                            sent_at=datetime.now(UTC),
+                            expects_reply=True,
+                        )
+                    ],
+                )
+            )
+
+    class Silent:
+        async def execute(self, round, events, tx, note=None, preamble="", *a, **kw):
+            await tx.commit(
+                CommitPayload(
+                    events=[
+                        EventEntry(
+                            participants=["u1"],
+                            description="silent",
+                            occurred_at=datetime.now(UTC),
+                        )
+                    ]
+                )
+            )
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    drive = SqlDrive(db)
+    try:
+        now = datetime.now(UTC)
+        await drive.reset(str(event().chat), now=now, base_seconds=0)
+        svc, _ = service(Ask(), db=db, drive=drive)
+        await svc.drive_tick(event().chat, "u1", TriggerPath.DRIVE_TICK, [])
+        state = (await drive.due(now + timedelta(days=1)))[0]
+        assert state["override_until"] is not None
+
+        # 普通 reactive 回复同样应保留 expects_reply 的短窗 override。
+        await drive.reset(str(event().chat), now=now, base_seconds=3600)
+        await svc._run(
+            Batch(str(event().chat), [event()]),
+            event().chat,
+            "u1",
+            GateKind.EVENT,
+            TriggerPath.REACTIVE,
+            round_trigger=TriggerKind.MESSAGE,
+            skip_delay=True,
+        )
+        state = (await drive.due(now + timedelta(days=1)))[0]
+        assert state["override_until"] is not None
+
+        # 合法沉默也要推进 next_due_at，不能继续停在已到期时间上。
+        db2 = Database("sqlite+aiosqlite://")
+        await db2.create_all()
+        drive2 = SqlDrive(db2)
+        try:
+            await drive2.reset(str(event().chat), now=now, base_seconds=0)
+            svc2, _ = service(Silent(), db=db2, drive=drive2)
+            await svc2.drive_tick(event().chat, "u1", TriggerPath.DRIVE_TICK, [])
+            assert await drive2.due(now + timedelta(seconds=1)) == []
+        finally:
+            await db2.dispose()
+    finally:
+        await db.dispose()
+
+
+async def test_forget_keeps_settled_cost_budget() -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+    from dxkuma_agent.storage.cost import SqlCost
+
+    class Vec:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    try:
+        chat_id = str(event().chat)
+        await cost.add("proactive", amount=1.0, chat_id=chat_id)
+        assert await cost.over("proactive", 1)
+        await forget_chat(db, Vec(), chat_id)
+        assert await cost.over("proactive", 1)
+        assert await cost.used("proactive") == 1.0
+    finally:
+        await db.dispose()
+
+
+async def test_sqlite_second_ordinary_turn_has_no_timezone_error() -> None:
+    from dxkuma_agent.storage.memory_read import SqlMemory
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    svc, audit = service(Committer(), db=db, memory=SqlMemory(db, FakeVectors()))
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        second = event()
+        second.message_id = "m2"
+        second.text = "again"
+        await svc.submit(second)
+        await svc._dispatcher.join()
+        assert not svc._dispatcher.errors
+        kinds = [row["kind"] for row in audit.rows]
+        assert kinds.count("round_archived") == 2
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_queue_timeout_sends_busy_reply_to_human() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Blocking:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            started.set()
+            await release.wait()
+            await Committer().execute(round, events, tx)
+
+    class Bot:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call_api(self, action: str, **params):
+            self.calls.append((action, params))
+            return {"message_id": "busy"}
+
+    bot = Bot()
+    svc, audit = service(
+        Blocking(),
+        concurrency=1,
+        transport_for=lambda _chat: bot,
+    )
+    svc._dispatcher._queue_wait = 0.05
+    second = InboundEvent(
+        message_id="m2",
+        chat=ChatKey("test", Scope.PRIVATE, "c2"),
+        sender_id="u2",
+        sender_name="v",
+        text="在吗",
+    )
+    try:
+        await svc.submit(event())
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await svc.submit(second)
+        await asyncio.sleep(0.15)
+        assert bot.calls and bot.calls[0][0] == "send_private_msg"
+        assert bot.calls[0][1]["user_id"] == "c2"
+        assert any(row["kind"] == "queue_busy" for row in audit.rows)
+    finally:
+        release.set()
+        await svc._dispatcher.join()
+        await svc.close()

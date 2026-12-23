@@ -2,15 +2,250 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import or_, select
+
+from dxkuma_agent.domain import ChatKey
+from dxkuma_agent.memory.commit import CommitPayload, EventEntry, Sensitivity
+from dxkuma_agent.memory.write import write_commit
 from dxkuma_agent.ops.audit import AuditSink
+from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.ingest import SqlIngestJobs
 from dxkuma_agent.storage.rounds import SqlRoundStore
+from dxkuma_agent.storage.tables import archive as archive_t
+from dxkuma_agent.storage.tables import audit as audit_t
+from dxkuma_agent.storage.tables import event as event_t
 from dxkuma_agent.storage.tables import round as round_t
+from dxkuma_agent.storage.tables import sent as sent_t
+
+
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+async def _recover_round(
+    db: Database,
+    audit: AuditSink | None,
+    round_id: str,
+    chat_id: str,
+    *,
+    audit_event: bool = True,
+) -> int:
+    async with db.session() as s:
+        round_row = (
+            (
+                await s.execute(
+                    select(round_t.c.created_at).where(round_t.c.id == round_id)
+                )
+            )
+            .mappings()
+            .first()
+        )
+        audit_rows = (
+            (
+                await s.execute(
+                    select(audit_t.c.kind, audit_t.c.payload)
+                    .where(
+                        audit_t.c.kind.in_(
+                            ("round_ack", "round_transcript", "round_input")
+                        )
+                    )
+                    .where(
+                        or_(
+                            audit_t.c.chat_id == chat_id,
+                            audit_t.c.payload["chat_id"].as_string() == chat_id,
+                        )
+                    )
+                    .order_by(audit_t.c.ts, audit_t.c.id)
+                )
+            )
+            .mappings()
+            .all()
+        )
+        sent_rows = (
+            (
+                await s.execute(
+                    select(sent_t)
+                    .where(sent_t.c.round_id == round_id)
+                    .where(sent_t.c.delivered.is_(True))
+                    .order_by(sent_t.c.created_at, sent_t.c.key)
+                )
+            )
+            .mappings()
+            .all()
+        )
+    created_at = (
+        _utc(round_row["created_at"]) if round_row is not None else datetime.now(UTC)
+    )
+    transcript: list[dict] = []
+    forget_version: int | None = None
+    for row in audit_rows:
+        payload = row["payload"] or {}
+        if (
+            not isinstance(payload, dict)
+            or str(payload.get("round_id", "")) != round_id
+        ):
+            continue
+        if row["kind"] == "round_ack" and payload.get("forget_version") is not None:
+            try:
+                forget_version = int(payload["forget_version"])
+            except TypeError, ValueError:
+                forget_version = None
+        events = payload.get("transcript") or payload.get("events")
+        if isinstance(events, list):
+            transcript = [item for item in events if isinstance(item, dict)]
+            break
+    entries: list[ArchiveEntry] = []
+    user_lines: list[str] = []
+    participants: list[str] = []
+    seq = 0
+    for item in transcript:
+        if item.get("synthetic") or item.get("is_bot"):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        sender_id = str(item.get("sender_id") or "")
+        sender_name = str(item.get("sender_name") or "")
+        raw_at = item.get("at")
+        occurred = created_at
+        if isinstance(raw_at, int | float | str):
+            try:
+                occurred = datetime.fromtimestamp(float(raw_at), UTC)
+            except TypeError, ValueError, OverflowError:
+                occurred = created_at
+        entries.append(
+            ArchiveEntry(
+                chat_id=chat_id,
+                role="user",
+                content=text,
+                occurred_at=occurred,
+                sender_id=sender_id or None,
+                round_id=round_id,
+                kind="turn",
+                seq=seq,
+            )
+        )
+        seq += 1
+        user_lines.append(
+            f"{sender_name or sender_id or '用户'}：{text}"
+            if sender_name or sender_id
+            else text
+        )
+        if sender_id and sender_id not in participants:
+            participants.append(sender_id)
+    for item in sent_rows:
+        text = str(item.get("content") or "").strip()
+        if not text:
+            continue
+        at_raw = item.get("created_at")
+        occurred = _utc(at_raw) if isinstance(at_raw, datetime) else created_at
+        entries.append(
+            ArchiveEntry(
+                chat_id=chat_id,
+                role="assistant",
+                content=text,
+                occurred_at=occurred,
+                round_id=round_id,
+                kind="sent",
+                seq=seq,
+            )
+        )
+        seq += 1
+        user_lines.append(f"我：{text}")
+    if not participants:
+        try:
+            participants = [ChatKey.parse(chat_id).native_id]
+        except ValueError:
+            participants = [chat_id]
+    committed = 0
+    async with db.transaction() as s:
+        current_forget = await lock_forget_version(db, s, chat_id)
+        if forget_version is not None and current_forget != forget_version:
+            version_for_archive = forget_version
+        else:
+            version_for_archive = forget_version
+            event_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-recovery:{round_id}").hex
+            existing = (
+                await s.execute(select(event_t.c.id).where(event_t.c.id == event_id))
+            ).first()
+            if existing is None and user_lines:
+                payload = CommitPayload(
+                    events=[
+                        EventEntry(
+                            id=event_id,
+                            participants=participants,
+                            description="\n".join(user_lines),
+                            occurred_at=created_at,
+                            importance=4,
+                            sensitivity=Sensitivity.NORMAL,
+                            source_chat_id=chat_id,
+                        )
+                    ]
+                )
+                await write_commit(db, payload, chat_id, round_id=round_id, session=s)
+                committed = 1
+    if entries:
+        async with db.session() as s:
+            existing_archive = (
+                await s.execute(
+                    select(archive_t.c.id)
+                    .where(archive_t.c.round_id == round_id)
+                    .limit(1)
+                )
+            ).first()
+        if existing_archive is None:
+            await write_archive(db, entries, forget_version=version_for_archive)
+    if audit_event and audit is not None:
+        await audit.write(
+            "ingest_recovered",
+            round_id=round_id,
+            chat_id=chat_id,
+            events=committed,
+            archived=len(entries),
+        )
+    return committed
+
+
+async def recover_round_ingest(
+    db: Database,
+    audit: AuditSink | None,
+    round_id: str,
+    chat_id: str,
+    *,
+    write_audit: bool = True,
+) -> int:
+    """从审计转录补写一次普通回合的记忆/归档；幂等，可安全重试。"""
+    return await _recover_round(db, audit, round_id, chat_id, audit_event=write_audit)
+
+
+async def consume_ingest_jobs(
+    db: Database, audit: AuditSink, *, limit: int = 100
+) -> int:
+    jobs = SqlIngestJobs(db)
+    processed = 0
+    for job in await jobs.pending(limit):
+        try:
+            await recover_round_ingest(
+                db, audit, str(job["round_id"]), str(job["chat_id"])
+            )
+            await jobs.mark_ingested(str(job["id"]))
+            processed += 1
+        except Exception as exc:
+            await jobs.mark_failed(str(job["id"]), type(exc).__name__)
+            await audit.write(
+                "ingest_failed",
+                round_id=job["round_id"],
+                chat_id=job["chat_id"],
+                error_type=type(exc).__name__,
+            )
+    return processed
 
 
 async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) -> int:
@@ -26,6 +261,7 @@ async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) ->
         # 另开会话：SQLite 文件库下嵌套事务会自锁。
         await jobs.enqueue(round_id, chat_id, "stale_round")
         await audit.write("round_recovered", round_id=round_id, chat_id=chat_id)
+    await consume_ingest_jobs(db, audit)
     return len(rows)
 
 

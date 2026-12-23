@@ -114,7 +114,6 @@ SHORT_TABLES = (
     decision_t,
     ingest_t,
     audit_t,
-    cost_t,
     callback_t,
     completion_t,
     recovery_t,
@@ -159,9 +158,16 @@ async def forget_chat(db: Database, vectors, chat_id: str) -> dict[str, int]:
         ]
         counts: dict[str, int] = {}
         for table in (*SHORT_TABLES, *FORGET_STATE_TABLES, archive_t):
+            if table is audit_t:
+                condition = or_(
+                    audit_t.c.chat_id == chat_id,
+                    audit_t.c.payload["chat_id"].as_string() == chat_id,
+                )
+            else:
+                condition = table.c.chat_id == chat_id
             result = cast(
                 "CursorResult[Any]",
-                await s.execute(delete(table).where(table.c.chat_id == chat_id)),
+                await s.execute(delete(table).where(condition)),
             )
             counts[table.name] = result.rowcount or 0
     db.notify_forget(chat_id)

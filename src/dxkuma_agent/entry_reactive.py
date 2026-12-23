@@ -403,8 +403,10 @@ async def _start() -> None:
         concurrency=SETTINGS.max_concurrency,
         queue_limit=SETTINGS.queue_limit,
         debounce_seconds=SETTINGS.debounce_seconds,
+        queue_wait_seconds=SETTINGS.queue_wait_seconds,
         round_store=SqlRoundStore(_db),
         note_for=jobs.take_note,
+        sender_for=lambda bot: OneBot11Sender(bot),
         embedder=_embedder,
         vectors=_vectors,
         db=_db,
@@ -417,6 +419,7 @@ async def _start() -> None:
         offsets=_offsets,
         slow=_slow,
         status=_status,
+        cost=_cost,
         transport_for=_router.resolve,
         config=RoundConfig(
             embedding_collection=SETTINGS.episodic_collection,
@@ -732,6 +735,8 @@ async def _embedding_loop() -> None:
                     checkpoint=SETTINGS.checkpoint_collection,
                     model=SETTINGS.embedding_model,
                     batch_limit=SETTINGS.embedding_batch_limit,
+                    cost=_cost,
+                    cap=SETTINGS.cost_cap_embedding,
                 )
             if n and _audit is not None:
                 await _audit.write("embedding_swept", count=n)

@@ -32,6 +32,9 @@ Runner = Callable[[str, str], Awaitable[str]]
 
 logger = logging.getLogger(__name__)
 
+# 保存原始台账写入入口：取消兜底不能被上层覆写或测试故障注入一起挡住。
+_BASE_ADD_PENDING_COST = SqlDelegate.add_pending_cost
+
 DELEGATE_POLL_SECONDS = 0.05
 DELEGATE_CANCEL_WAIT_SECONDS = 5.0
 SDK_INTERRUPT_TIMEOUT = 2.0
@@ -254,18 +257,33 @@ def _watch_late_reader(
     usage: Usage,
     settled: asyncio.Future[Usage],
     target: Any,
+    *,
+    client: Any | None = None,
 ) -> asyncio.Task[Any]:
-    """reader 反复吞取消时继续等其真正结束，再把最终用量交给消费者。"""
+    """reader 吞取消时等其结束再交最终用量；客户端退出也延后到这里。"""
 
     async def watch() -> None:
-        with suppress(BaseException):
-            await reader
-        drained, reader_error = _reader_outcome(reader)
-        target.result_drained = drained
-        target.result_error = reader_error
-        _attach_usage(exc, usage)
-        if not settled.done():
-            settled.set_result(usage)
+        try:
+            with suppress(BaseException):
+                # 连接依赖型 reader 需要在客户端仍打开时读完最终 result；保留
+                # 宽限期后再退出连接，避免关闭连接抢先让 reader 失败。
+                grace = max(SDK_LATE_RESULT_TIMEOUT, 0.25)
+                finished = await _wait_task_until(reader, grace)
+                if finished:
+                    with suppress(BaseException):
+                        await reader
+                    drained, reader_error = _reader_outcome(reader)
+                    target.result_drained = drained
+                    target.result_error = reader_error
+                else:
+                    target.result_drained = False
+                    target.result_error = "TimeoutError: late reader still pending"
+                _attach_usage(exc, usage)
+                if not settled.done():
+                    settled.set_result(usage)
+        finally:
+            if client is not None:
+                target.client_exited = await _exit_client_bounded(client)
 
     watcher = asyncio.create_task(watch())
     target.late_reader_task = watcher
@@ -308,14 +326,14 @@ def _start_late_settlement(
             _attach_usage(exc, usage)
             if not settled.done():
                 settled.set_result(usage)
+            # 真实 SDK 连接必须保留到迟到结果被消费之后再退出；退出本身同样有界。
+            if client is not None:
+                target.client_exited = await _exit_client_bounded(client)
         else:
             target.result_drained = False
             target.result_error = error
             _attach_usage(exc, usage)
-            _watch_late_reader(reader, exc, usage, settled, target)
-        # 真实 SDK 连接必须保留到迟到结果被消费之后再退出；退出本身同样有界。
-        if client is not None:
-            target.client_exited = await _exit_client_bounded(client)
+            _watch_late_reader(reader, exc, usage, settled, target, client=client)
 
     task = asyncio.create_task(settle())
     target.usage_task = task
@@ -393,7 +411,9 @@ def _start_abandoned_settlement(
                         target.result_drained = False
                         target.result_error = error
                         _attach_usage(exc, usage)
-                        _watch_late_reader(reader, exc, usage, settled, target)
+                        _watch_late_reader(
+                            reader, exc, usage, settled, target, client=client
+                        )
         except BaseException as err:
             error = f"{type(err).__name__}: {err}"[:300]
         target.result_drained = drained
@@ -401,7 +421,8 @@ def _start_abandoned_settlement(
         _attach_usage(exc, usage)
         if not defer_settlement and not settled.done():
             settled.set_result(usage)
-        target.client_exited = await _exit_client_bounded(client)
+        if not defer_settlement:
+            target.client_exited = await _exit_client_bounded(client)
 
     cleanup = asyncio.create_task(settle())
     target.usage_task = cleanup
@@ -1846,6 +1867,30 @@ class Delegator:
                     pass
             if attempt < 2:
                 await asyncio.sleep(0)
+        if isinstance(self._db, SqlDelegate):
+            # 持久待账是取消用量的独立兜底；上层方法故障时直接落到基础
+            # 仓储写入，避免进程重启后只剩内存集合而丢失已发生费用。
+            try:
+                if await self._db.by_id(task_id) is None:
+                    return False
+                base_add = _BASE_ADD_PENDING_COST
+                for event in events:
+                    persisted = await base_add(
+                        self._db,
+                        task_id,
+                        tokens=int(event.get("tokens") or 0),
+                        cache_read=int(event.get("cache_read") or 0),
+                        cache_creation=int(event.get("cache_creation") or 0),
+                        chat_id=chat_id,
+                        cost_key="base",
+                        incurred_at=event.get("incurred_at") or at,
+                        event_key=str(event.get("event_key") or "base"),
+                    )
+                    if not persisted:
+                        return False
+                return True
+            except BaseException:
+                return False
         return False
 
     def _schedule_late_usage(
@@ -2224,6 +2269,12 @@ class Delegator:
                 usage_source = exc
             at = occurred_at or getattr(exc, "occurred_at", None) or datetime.now(UTC)
             occurred_at = at
+            source = usage_source if usage_source is not None else exc
+            usage_events = self._billing_events(source, usage, at)
+            # 取消用量先落入持久待账台账，使后续成本支付或终态事务失败
+            # 时仍能在跨进程恢复中结算；同进程内存集合只作兜底。
+            if usage_events and any(usage):
+                await self._persist_pending_usage(chat_id, task_id, usage_events, at)
             if not charge_attempted:
                 charge_attempted = True
                 try:
@@ -2236,8 +2287,9 @@ class Delegator:
                     )
                 except asyncio.CancelledError:
                     charged = False
-            source = usage_source if usage_source is not None else exc
-            usage_events = self._billing_events(source, usage, at)
+            if charged:
+                clear_task = asyncio.create_task(self._db.clear_pending_cost(task_id))
+                await _wait_task_uncancellable(clear_task)
             self._schedule_late_usage(chat_id, task_id, exc, usage, occurred_at=at)
             cost_pending = usage if not charged and any(usage) else None
             cost_events = usage_events if cost_pending else None

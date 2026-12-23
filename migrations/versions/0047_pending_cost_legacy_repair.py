@@ -235,6 +235,14 @@ def _repair(bind: Any, now: datetime) -> None:
             in existing_cost_ids
         ]
         if conflict_keys:
+            conflict_events = [
+                ev for ev in events if str(ev["event_key"]) in conflict_keys
+            ]
+            conflict_totals = (
+                sum(_nonneg(ev["tokens"]) for ev in conflict_events),
+                sum(_nonneg(ev["cache_read"]) for ev in conflict_events),
+                sum(_nonneg(ev["cache_creation"]) for ev in conflict_events),
+            )
             for key in conflict_keys:
                 bind.execute(
                     _EVENT.delete()
@@ -244,22 +252,44 @@ def _repair(bind: Any, now: datetime) -> None:
                 )
             events = [ev for ev in events if str(ev["event_key"]) not in conflict_keys]
             events_by_key[(task_id, charge_key)] = events
+            # 冲突事件已由既有 cost 结算，只从待账汇总里扣除它们的数量；
+            # 未由明细覆盖的余额仍必须保留为待结算用量。
+            expected = (
+                max(0, expected[0] - conflict_totals[0]),
+                max(0, expected[1] - conflict_totals[1]),
+                max(0, expected[2] - conflict_totals[2]),
+            )
+            bind.execute(
+                _PENDING.update()
+                .where(_PENDING.c.task_id == task_id)
+                .where(_PENDING.c.charge_key == charge_key)
+                .values(
+                    tokens=expected[0],
+                    cache_read=expected[1],
+                    cache_creation=expected[2],
+                    updated_at=now,
+                )
+            )
             affected_tasks.add(task_id)
-        if not events:
-            if conflict_keys:
+            if not events and not any(expected):
                 bind.execute(
                     _PENDING.delete()
                     .where(_PENDING.c.task_id == task_id)
                     .where(_PENDING.c.charge_key == charge_key)
                 )
                 continue
+        if not events:
             if not any(expected):
                 continue
+            if conflict_keys:
+                event_key = _residual_key(charge_key, expected, set(conflict_keys))
+            else:
+                event_key = _event_key(charge_key, *expected)
             events = [
                 {
                     "task_id": task_id,
                     "charge_key": charge_key,
-                    "event_key": _event_key(charge_key, *expected),
+                    "event_key": event_key,
                     "chat_id": chat_id,
                     "tokens": expected[0],
                     "cache_read": expected[1],
@@ -278,19 +308,6 @@ def _repair(bind: Any, now: datetime) -> None:
             sum(_nonneg(ev["cache_read"]) for ev in events),
             sum(_nonneg(ev["cache_creation"]) for ev in events),
         )
-        if conflict_keys and totals != expected:
-            bind.execute(
-                _PENDING.update()
-                .where(_PENDING.c.task_id == task_id)
-                .where(_PENDING.c.charge_key == charge_key)
-                .values(
-                    tokens=totals[0],
-                    cache_read=totals[1],
-                    cache_creation=totals[2],
-                    updated_at=now,
-                )
-            )
-            expected = totals
         if totals != expected:
             if all(totals[index] <= expected[index] for index in range(3)):
                 residual = (
@@ -298,7 +315,9 @@ def _repair(bind: Any, now: datetime) -> None:
                     expected[1] - totals[1],
                     expected[2] - totals[2],
                 )
-                existing_keys = {str(ev["event_key"]) for ev in events}
+                existing_keys = {str(ev["event_key"]) for ev in events} | set(
+                    conflict_keys
+                )
                 residual_key = _residual_key(charge_key, residual, existing_keys)
                 row = {
                     "task_id": task_id,

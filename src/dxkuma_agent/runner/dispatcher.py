@@ -24,6 +24,7 @@ class Batch:
 
 
 Handler = Callable[[Batch], Awaitable[None]]
+TimeoutHandler = Callable[[list[InboundEvent], str], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -43,11 +44,15 @@ class Dispatcher:
         concurrency: int,
         queue_limit: int,
         debounce_seconds: float,
+        queue_wait_seconds: float = 60.0,
+        on_timeout: TimeoutHandler | None = None,
     ) -> None:
         self._handler = handler
         self._concurrency = concurrency
         self._queue_limit = queue_limit
         self._debounce = debounce_seconds
+        self._queue_wait = queue_wait_seconds
+        self._on_timeout = on_timeout
         self._slots: dict[str, _Slot] = {}
         self._sem = asyncio.Semaphore(concurrency)
         self._tasks: set[asyncio.Task[None]] = set()
@@ -64,6 +69,9 @@ class Dispatcher:
         slot = self._slots.get(chat_id)
         if slot is None:
             if len(self._slots) >= self._queue_limit:
+                if self._on_timeout is not None:
+                    await self._on_timeout([event], "queue_full")
+                    return
                 raise QueueFull(chat_id)
             slot = _Slot()
             self._slots[chat_id] = slot
@@ -80,6 +88,19 @@ class Dispatcher:
         slot = self._slots.get(chat_id)
         return bool(slot and (slot.running or slot.timer is not None or slot.pending))
 
+    async def _acquire_slot(self) -> None:
+        if self._queue_wait > 0:
+            await asyncio.wait_for(self._sem.acquire(), timeout=self._queue_wait)
+        else:
+            await self._sem.acquire()
+
+    async def _timed_out(self, events: list[InboundEvent], reason: str) -> None:
+        if self._on_timeout is not None:
+            try:
+                await self._on_timeout(events, reason)
+            except Exception:
+                logger.warning("排队超时回调失败", exc_info=True)
+
     @asynccontextmanager
     async def exclusive(self, chat_id: str) -> AsyncGenerator[bool]:
         """后台回合的原子占用：同 chat 单飞并计入全局并发。
@@ -90,7 +111,11 @@ class Dispatcher:
         if self._closed or self._occupied(chat_id):
             yield False
             return
-        await self._sem.acquire()
+        try:
+            await self._acquire_slot()
+        except TimeoutError:
+            yield False
+            return
         slot: _Slot | None = None
         try:
             if self._closed or self._occupied(chat_id):
@@ -152,13 +177,19 @@ class Dispatcher:
                 batch = Batch(chat_id, slot.pending)
                 slot.pending = []
                 try:
-                    async with self._sem:
-                        await self._handler(batch)
+                    await self._acquire_slot()
+                except TimeoutError:
+                    await self._timed_out(batch.events, "timeout")
+                    continue
+                try:
+                    await self._handler(batch)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self.errors.append(exc)
                     logger.warning("回合处理失败：%s", exc, exc_info=True)
+                finally:
+                    self._sem.release()
         except asyncio.CancelledError as exc:
             self.errors.append(exc)
         except BaseException as exc:

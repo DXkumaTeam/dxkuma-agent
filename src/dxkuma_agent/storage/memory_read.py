@@ -95,6 +95,10 @@ class ArchiveRow:
     occurred_at: datetime
 
 
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def _event(row) -> EventRow:
     mood = row.mood if isinstance(row.mood, list | tuple) else None
     return EventRow(
@@ -106,7 +110,7 @@ def _event(row) -> EventRow:
         importance=row.importance,
         sensitivity=row.sensitivity,
         mood=(float(mood[0]), float(mood[1])) if mood else None,
-        occurred_at=row.occurred_at,
+        occurred_at=_utc(row.occurred_at),
         event_id=row.event_id,
     )
 
@@ -186,7 +190,7 @@ class SqlMemory:
                     sensitivity=row.sensitivity,
                     source_ctx=row.source_ctx,
                     scope_id=row.scope_id,
-                    updated_at=row.updated_at,
+                    updated_at=_utc(row.updated_at),
                 )
             )
         out.sort(
@@ -362,7 +366,17 @@ class SqlMemory:
                 .all()
             )
         return [
-            FactRow(**{k: r[k] for k in FactRow.__dataclass_fields__}) for r in rows
+            FactRow(
+                key=r["key"],
+                value=r["value"],
+                status=r["status"],
+                importance=r["importance"],
+                sensitivity=r["sensitivity"],
+                source_ctx=r["source_ctx"],
+                scope_id=r["scope_id"],
+                updated_at=_utc(r["updated_at"]),
+            )
+            for r in rows
         ]
 
     async def explain_recall(
@@ -468,7 +482,7 @@ class SqlMemory:
                     .where(participants_t.c.user_id == user_id)
                 )
             ).scalar_one_or_none()
-        return value
+        return _utc(value) if value is not None else None
 
     async def pending_intents(self, chat_id: str) -> list[RowMapping]:
         async with self._db.session() as s:
@@ -566,7 +580,7 @@ class SqlMemory:
                 role=row.role,
                 content=row.content,
                 sender_id=row.sender_id,
-                occurred_at=row.occurred_at,
+                occurred_at=_utc(row.occurred_at),
             )
             if not archive_visible(entry, str(chat), private_owner):
                 continue

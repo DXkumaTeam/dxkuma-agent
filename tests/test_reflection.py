@@ -243,3 +243,18 @@ async def test_cost_cap_skips_run(env) -> None:
     assert await loop.run_once() == 0
     assert audit.rows[0]["kind"] == "cost_rejected"
     assert await cost.used("reflection") == 1
+
+
+async def test_reflection_cap_enforced_per_chat(env) -> None:
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db, drive, _ = env
+    for chat_id, round_id in (("c2", "r2"), ("c3", "r3")):
+        aid = await drive.add_attempt(chat_id, round_id, now=datetime.now(UTC))
+        await drive.mark(aid, "fell_flat")
+    cost = SqlCost(db)
+    fake = FakeReflector([])
+    loop, _ = build(env, fake, cost=cost, cap=1)
+    assert await loop.run_once() == 0
+    assert len(fake.prompts) == 1
+    assert await cost.used("reflection") == 1

@@ -25,13 +25,49 @@ class SqlIngestJobs:
                 )
             )
 
+    async def pending(self, limit: int = 100) -> list[dict]:
+        async with self._db.session() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(ingest_job)
+                        .where(ingest_job.c.state == "pending")
+                        .order_by(ingest_job.c.created_at, ingest_job.c.id)
+                        .limit(limit)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        return [dict(row) for row in rows]
+
+    async def mark_ingested(self, job_id: str, *, error: str | None = None) -> None:
+        async with self._db.session() as s:
+            await s.execute(
+                update(ingest_job)
+                .where(ingest_job.c.id == job_id)
+                .values(state="ingested", attempts=ingest_job.c.attempts + 1)
+            )
+
+    async def mark_failed(self, job_id: str, error: str) -> None:
+        async with self._db.session() as s:
+            await s.execute(
+                update(ingest_job)
+                .where(ingest_job.c.id == job_id)
+                .values(
+                    attempts=ingest_job.c.attempts + 1,
+                    last_error=error,
+                )
+            )
+
     async def take_note(self, chat_id: str) -> str | None:
         async with self._db.session() as s:
             row = (
                 await s.execute(
                     select(ingest_job.c.id)
                     .where(ingest_job.c.chat_id == chat_id)
-                    .where(ingest_job.c.state == "pending")
+                    .where(ingest_job.c.state.in_(("pending", "ingested")))
+                    .order_by(ingest_job.c.created_at, ingest_job.c.id)
                     .limit(1)
                 )
             ).first()

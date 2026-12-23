@@ -160,3 +160,33 @@ async def test_close_waits_for_exclusive_holder() -> None:
     finally:
         release.set()
         await holder_task
+
+
+async def test_queue_timeout_drops_waiter_and_notifies() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    dropped: list[list[str]] = []
+
+    async def handler(batch: Batch) -> None:
+        started.set()
+        await release.wait()
+
+    async def on_timeout(events, reason: str) -> None:
+        dropped.append([e.text for e in events])
+        assert reason == "timeout"
+
+    d = Dispatcher(
+        handler,
+        concurrency=1,
+        queue_limit=10,
+        debounce_seconds=0,
+        queue_wait_seconds=0.05,
+        on_timeout=on_timeout,
+    )
+    await d.submit(event("c1", "a"))
+    await started.wait()
+    await d.submit(event("c2", "late"))
+    await asyncio.sleep(0.1)
+    release.set()
+    await d.join()
+    assert dropped == [["late"]]

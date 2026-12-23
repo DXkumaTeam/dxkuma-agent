@@ -135,3 +135,29 @@ async def test_sweep_reembeds_old_model_but_skips_current(db: Database) -> None:
             (await s.execute(select(event_t.c.id, event_t.c.embed_model))).all()
         )
     assert models == {"old": "m1", "new": "m1"}
+
+
+async def test_sweep_embeddings_respects_cost_cap() -> None:
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    emb = Emb()
+    try:
+        await seed(db)
+        await cost.add("embedding", amount=1.0)
+        n = await sweep_embeddings(
+            db,
+            Vecs(),
+            emb,
+            episodic="episodic",
+            checkpoint="checkpoint",
+            model="m1",
+            cost=cost,
+            cap=1,
+        )
+        assert n == 0
+        assert emb.texts == []
+    finally:
+        await db.dispose()

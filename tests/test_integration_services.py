@@ -2620,3 +2620,78 @@ async def test_postgres_0045_rejects_bad_shapes_and_roundtrips_ledger() -> None:
                 await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await admin.close()
+
+
+async def test_postgres_0047_conflict_event_preserves_uncovered_pending_balance() -> (
+    None
+):
+    admin_url = PG_DSN.replace("postgresql+asyncpg", "postgresql")
+    schema = f"dxkuma_r20_0047_{uuid.uuid4().hex[:8]}"
+    admin = await asyncpg.connect(admin_url)
+    try:
+        await admin.execute(f'CREATE SCHEMA "{schema}"')
+    finally:
+        await admin.close()
+    try:
+        ok, err = await _pg_alembic("upgrade", "0046", schema)
+        assert ok, err
+        now = datetime.now(UTC)
+        known_cost_id = uuid.uuid5(uuid.NAMESPACE_URL, "dxkuma-cost:mix:base:known").hex
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            await conn.execute(
+                "INSERT INTO delegate_task (id, chat_id, prompt, state, cost_tokens, "
+                "cost_cache_read, cost_cache_creation, forget_version, updated_at) "
+                "VALUES ('mix', 'c1', 'p', 'done', 42, 0, 0, 0, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost (task_id, charge_key, chat_id, tokens, "
+                "cache_read, cache_creation, incurred_at, created_at, updated_at) "
+                "VALUES ('mix', 'base', 'c1', 42, 0, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO pending_cost_event (task_id, charge_key, event_key, "
+                "chat_id, tokens, cache_read, cache_creation, incurred_at, "
+                "created_at, updated_at) "
+                "VALUES ('mix', 'base', 'known', 'c1', 1, 0, 0, $1, $1, $1)",
+                now,
+            )
+            await conn.execute(
+                "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
+                "created_at) VALUES ($1, 'delegate', 0.0, 1, 'mix', 'c1', $2)",
+                known_cost_id,
+                now,
+            )
+        finally:
+            await conn.close()
+        ok, err = await _pg_alembic("upgrade", "head", schema)
+        assert ok, err
+        conn = await asyncpg.connect(admin_url)
+        try:
+            await conn.execute(f'SET search_path TO "{schema}"')
+            pending = await conn.fetchval(
+                "SELECT tokens FROM pending_cost WHERE task_id = 'mix' "
+                "AND charge_key = 'base'"
+            )
+            events = await conn.fetch(
+                "SELECT tokens FROM pending_cost_event WHERE task_id = 'mix'"
+            )
+            mirror = await conn.fetchval(
+                "SELECT cost_tokens FROM delegate_task WHERE id = 'mix'"
+            )
+            settled = await conn.fetchval("SELECT sum(tokens) FROM cost")
+        finally:
+            await conn.close()
+        assert pending == 41
+        assert sum(row["tokens"] for row in events) == 41
+        assert mirror == 41
+        assert settled == 1
+    finally:
+        admin = await asyncpg.connect(admin_url)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await admin.close()

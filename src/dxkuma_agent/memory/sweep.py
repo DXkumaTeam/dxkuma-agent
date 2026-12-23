@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy import or_, select
 
-from dxkuma_agent.memory.embedding import Embedder
+from dxkuma_agent.memory.embedding import Embedder, embed_meter
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import archive as archive_t
@@ -25,7 +25,21 @@ async def sweep_embeddings(
     checkpoint: str,
     model: str,
     batch_limit: int = 16,
+    cost=None,
+    cap: int = 0,
 ) -> int:
+    async def _admit(chat_id: str) -> bool:
+        if cost is None:
+            return True
+        if await cost.over("embedding", cap):
+            return False
+        await cost.add("embedding", chat_id=chat_id)
+        return True
+
+    async def _token_charge(tokens: int, chat_id: str) -> None:
+        if tokens and cost is not None:
+            await cost.add("embedding", amount=0.0, tokens=tokens, chat_id=chat_id)
+
     async with db.session() as s:
         events = (
             await s.execute(
@@ -44,8 +58,10 @@ async def sweep_embeddings(
             )
         ).all()
     total = 0
-    if events:
-        vectors_batch = await embedder.embed([e.description for e in events])
+    if events and await _admit(str(events[0].chat_id)):
+        with embed_meter() as meter:
+            vectors_batch = await embedder.embed([e.description for e in events])
+        await _token_charge(meter[0], str(events[0].chat_id))
         async with db.session() as s:
             for e, vector in zip(events, vectors_batch, strict=True):
                 await vectors.upsert(
@@ -71,8 +87,10 @@ async def sweep_embeddings(
                     .values(embedded=True, embed_model=model)
                 )
         total += len(events)
-    if archives:
-        vectors_batch = await embedder.embed([a.content for a in archives])
+    if archives and await _admit(str(archives[0].chat_id)):
+        with embed_meter() as meter:
+            vectors_batch = await embedder.embed([a.content for a in archives])
+        await _token_charge(meter[0], str(archives[0].chat_id))
         async with db.session() as s:
             for a, vector in zip(archives, vectors_batch, strict=True):
                 await vectors.upsert(

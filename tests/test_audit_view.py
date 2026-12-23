@@ -59,3 +59,25 @@ async def test_recent_filters(audit: SqlAudit) -> None:
     assert len(await audit.recent(10, kind="other")) == 1
     rows = await audit.recent(10, chat_id="a", kind="k")
     assert len(rows) == 1 and rows[0]["payload"]["chat_id"] == "a"
+
+
+async def test_audit_chat_column_matches_query_and_forget_cleanup(
+    audit: SqlAudit,
+) -> None:
+    from dxkuma_agent.storage.cleanup import forget_chat
+
+    class Vec:
+        async def delete(self, collection: str, id: str) -> None: ...
+
+    await audit.write("k", chat_id="c1")
+    async with audit._db.session() as s:
+        from sqlalchemy import select
+
+        from dxkuma_agent.storage.tables import audit as audit_t
+
+        row = (await s.execute(select(audit_t.c.chat_id))).scalar_one()
+    assert row == "c1"
+    assert len(await audit.recent(10, chat_id="c1")) == 1
+    counts = await forget_chat(audit._db, Vec(), "c1")
+    assert counts["audit"] == 1
+    assert await audit.recent(10, chat_id="c1") == []

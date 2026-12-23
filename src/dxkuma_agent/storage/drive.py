@@ -10,7 +10,11 @@ from sqlalchemy import RowMapping, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
-from dxkuma_agent.storage.forget import check_forget_version, lock_forget_version
+from dxkuma_agent.storage.forget import (
+    check_forget_version,
+    lock_forget_version,
+    read_forget_version_in,
+)
 from dxkuma_agent.storage.tables import intent as intent_t
 from dxkuma_agent.storage.tables import proactive_attempt as att_t
 from dxkuma_agent.storage.tables import recall_state as st_t
@@ -73,14 +77,21 @@ class SqlDrive:
                 },
             )
 
-    async def clear_override(self, chat_id: str) -> None:
+    async def clear_override(
+        self, chat_id: str, *, before: datetime | None = None
+    ) -> None:
         async with self._db.session() as s:
-            if await self._state(s, chat_id):
-                await s.execute(
-                    st_t.update()
-                    .where(st_t.c.chat_id == chat_id)
-                    .values(override_until=None, updated_at=datetime.now(UTC))
+            if not await self._state(s, chat_id):
+                return
+            stmt = st_t.update().where(st_t.c.chat_id == chat_id)
+            if before is not None:
+                stmt = stmt.where(
+                    st_t.c.override_until.is_not(None),
+                    st_t.c.override_until <= before,
                 )
+            await s.execute(
+                stmt.values(override_until=None, updated_at=datetime.now(UTC))
+            )
 
     async def due(self, now: datetime) -> list[RowMapping]:
         async with self._db.session() as s:
@@ -192,8 +203,13 @@ class SqlDrive:
             )
         return intent_id
 
-    async def due_intents(self, chat_id: str, now: datetime) -> list[RowMapping]:
+    async def current_forget_version(self, chat_id: str) -> int:
         async with self._db.session() as s:
+            return await read_forget_version_in(s, chat_id)
+
+    async def due_intents(self, chat_id: str, now: datetime) -> list[dict]:
+        async with self._db.session() as s:
+            version = await read_forget_version_in(s, chat_id)
             rows = (
                 (
                     await s.execute(
@@ -209,7 +225,7 @@ class SqlDrive:
                 .mappings()
                 .all()
             )
-        return list(rows)
+        return [dict(row, _forget_version=version) for row in rows]
 
     async def take_intent(self, intent_id: str) -> None:
         async with self._db.session() as s:

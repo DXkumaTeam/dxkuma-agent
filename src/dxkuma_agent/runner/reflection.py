@@ -158,6 +158,13 @@ class ReflectionLoop:
         for chat_id, rows in grouped.items():
             if allow is not None and not await allow(chat_id):
                 continue
+            if self._cost is not None and await self._cost.over(
+                "reflection", self._cap
+            ):
+                await self._audit_write(
+                    "cost_rejected", chat_id=chat_id, pool="reflection"
+                )
+                break
             evidence = [
                 f"{r['outcome']} @ {r['sent_at'].isoformat(timespec='minutes')}"
                 for r in rows[-50:]

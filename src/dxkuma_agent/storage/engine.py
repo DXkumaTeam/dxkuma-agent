@@ -686,6 +686,19 @@ def _backfill_sqlite_pending_events(
                     if cost_id in present
                 }
                 if conflict_keys:
+                    conflict_events = [
+                        ev for ev in event_rows if str(ev["event_key"]) in conflict_keys
+                    ]
+                    conflict_totals = (
+                        sum(max(0, int(ev["tokens"] or 0)) for ev in conflict_events),
+                        sum(
+                            max(0, int(ev["cache_read"] or 0)) for ev in conflict_events
+                        ),
+                        sum(
+                            max(0, int(ev["cache_creation"] or 0))
+                            for ev in conflict_events
+                        ),
+                    )
                     conn.execute(
                         event.delete()
                         .where(event.c.task_id == task_id)
@@ -697,34 +710,32 @@ def _backfill_sqlite_pending_events(
                         for ev in event_rows
                         if str(ev["event_key"]) not in conflict_keys
                     ]
+                    # 冲突事件已由既有 cost 结算，只扣除其数量；未由明细
+                    # 覆盖的余额仍保留在待账汇总中。
+                    expected = (
+                        max(0, expected[0] - conflict_totals[0]),
+                        max(0, expected[1] - conflict_totals[1]),
+                        max(0, expected[2] - conflict_totals[2]),
+                    )
                     affected_tasks.add(task_id)
-                    if not event_rows:
+                    conn.execute(
+                        pending.update()
+                        .where(pending.c.task_id == task_id)
+                        .where(pending.c.charge_key == charge_key)
+                        .values(
+                            tokens=expected[0],
+                            cache_read=expected[1],
+                            cache_creation=expected[2],
+                            updated_at=now,
+                        )
+                    )
+                    if not event_rows and not any(expected):
                         conn.execute(
                             pending.delete()
                             .where(pending.c.task_id == task_id)
                             .where(pending.c.charge_key == charge_key)
                         )
                         continue
-                    remaining_totals = (
-                        sum(max(0, int(ev["tokens"] or 0)) for ev in event_rows),
-                        sum(max(0, int(ev["cache_read"] or 0)) for ev in event_rows),
-                        sum(
-                            max(0, int(ev["cache_creation"] or 0)) for ev in event_rows
-                        ),
-                    )
-                    if remaining_totals != expected:
-                        conn.execute(
-                            pending.update()
-                            .where(pending.c.task_id == task_id)
-                            .where(pending.c.charge_key == charge_key)
-                            .values(
-                                tokens=remaining_totals[0],
-                                cache_read=remaining_totals[1],
-                                cache_creation=remaining_totals[2],
-                                updated_at=now,
-                            )
-                        )
-                        expected = remaining_totals
             if event_rows:
                 totals = (
                     sum(max(0, int(ev["tokens"] or 0)) for ev in event_rows),
@@ -738,7 +749,9 @@ def _backfill_sqlite_pending_events(
                             expected[1] - totals[1],
                             expected[2] - totals[2],
                         )
-                        existing_keys = {str(ev["event_key"]) for ev in event_rows}
+                        existing_keys = {
+                            str(ev["event_key"]) for ev in event_rows
+                        } | conflict_keys
                         residual_key = _pending_residual_key(
                             charge_key, residual, existing_keys
                         )
@@ -812,13 +825,18 @@ def _backfill_sqlite_pending_events(
                 continue
             if not any(expected):
                 continue
+            event_key = (
+                _pending_residual_key(charge_key, expected, conflict_keys)
+                if conflict_keys
+                else _pending_event_key(
+                    charge_key, expected[0], expected[1], expected[2]
+                )
+            )
             inserts.append(
                 {
                     "task_id": task_id,
                     "charge_key": charge_key,
-                    "event_key": _pending_event_key(
-                        charge_key, expected[0], expected[1], expected[2]
-                    ),
+                    "event_key": event_key,
                     "chat_id": chat_id,
                     "tokens": expected[0],
                     "cache_read": expected[1],
@@ -829,7 +847,7 @@ def _backfill_sqlite_pending_events(
                 }
             )
             affected_tasks.add(task_id)
-            if mark_legacy and legacy is not None:
+            if mark_legacy and legacy is not None and not conflict_keys:
                 conn.execute(
                     sqlite_insert(legacy)
                     .values(

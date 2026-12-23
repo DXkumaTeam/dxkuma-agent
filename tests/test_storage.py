@@ -287,3 +287,65 @@ async def test_audit_sanitizes_exception_text_without_colon(db: Database) -> Non
     assert all(
         "reason" not in payload and "error" not in payload for payload in payloads
     )
+
+
+async def test_recover_stale_consumes_transcript_into_memory_and_archive() -> None:
+    from datetime import UTC, datetime
+
+    from dxkuma_agent.ops.audit import MemoryAudit
+    from dxkuma_agent.runner.recovery import recover_stale
+    from dxkuma_agent.runner.state import Round, RoundState, TriggerKind
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.ingest import SqlIngestJobs
+    from dxkuma_agent.storage.rounds import SqlRoundStore
+    from dxkuma_agent.storage.tables import archive as archive_t
+    from dxkuma_agent.storage.tables import event as event_t
+    from dxkuma_agent.storage.tables import round as round_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    store = SqlRoundStore(db)
+    round_ = Round(chat_id="g:1", trigger=TriggerKind.MESSAGE)
+    await store.create(round_)
+    async with db.session() as s:
+        await s.execute(
+            round_t.update()
+            .where(round_t.c.id == round_.id)
+            .values(state=RoundState.RUNNING)
+        )
+    await SqlAudit(db).write(
+        "round_ack",
+        round_id=round_.id,
+        chat_id="g:1",
+        forget_version=0,
+        transcript=[
+            {
+                "message_id": "m1",
+                "sender_id": "u1",
+                "sender_name": "阿一",
+                "text": "崩溃前的用户消息",
+                "at": datetime.now(UTC).timestamp(),
+                "synthetic": False,
+                "is_bot": False,
+            }
+        ],
+    )
+    log = SqlSentLog(db)
+    await log.reserve("k1", round_id=round_.id, chat_id="g:1", content="已发回复")
+    await log.commit("k1", "out1")
+    try:
+        audit = MemoryAudit()
+        assert await recover_stale(db, audit, minutes=0) == 1
+        async with db.session() as s:
+            events = (await s.execute(select(event_t))).mappings().all()
+            archives = (await s.execute(select(archive_t))).mappings().all()
+        assert any("崩溃前的用户消息" in row["description"] for row in events)
+        assert sorted(row["content"] for row in archives) == sorted(
+            ["已发回复", "崩溃前的用户消息"]
+        )
+        jobs = SqlIngestJobs(db)
+        assert await jobs.take_note("g:1") == "上回合异常中断，部分记忆可能缺失"
+        assert await jobs.take_note("g:1") is None
+        assert any(row["kind"] == "ingest_recovered" for row in audit.rows)
+    finally:
+        await db.dispose()

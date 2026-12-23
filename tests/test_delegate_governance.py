@@ -3437,6 +3437,69 @@ async def test_cancel_during_normal_result_charge_keeps_usage_in_pending_ledger(
     assert remaining == []
 
 
+async def test_cancel_usage_fallback_persists_pending_when_store_overrides_fail(
+    tmp_path,
+) -> None:
+    from dxkuma_agent.runner.sdk_text import RunText
+    from dxkuma_agent.storage.cost import SqlCost
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'delegate-cancel-fallback.db'}")
+    await db.create_all()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingCost(SqlCost):
+        async def add(self, pool: str, **kwargs) -> None:
+            if kwargs.get("tokens") and not blocked.is_set():
+                blocked.set()
+                await release.wait()
+                raise RuntimeError("cost db down")
+            await super().add(pool, **kwargs)
+
+    class FailingStore(SqlDelegate):
+        def __init__(self, db) -> None:
+            super().__init__(db)
+            self.finishes = 0
+
+        async def add_pending_cost(self, *args, **kwargs) -> bool:
+            raise RuntimeError("pending add down")
+
+        async def add_pending_events(self, *args, **kwargs) -> bool:
+            raise RuntimeError("pending events down")
+
+        async def finish(self, *args, **kwargs) -> bool:
+            self.finishes += 1
+            if self.finishes == 1:
+                raise RuntimeError("finish down")
+            return await super().finish(*args, **kwargs)
+
+    async def run(prompt: str, chat_id: str) -> str:
+        return RunText("ok", 42, cache_read=5, cache_creation=3)
+
+    store = FailingStore(db)
+    delegator = Delegator(store, SqlCallbacks(db), run, cost=BlockingCost(db))
+    try:
+        task_id = await delegator.start("c", "任务")
+        assert task_id is not None
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        status = await asyncio.wait_for(delegator.cancel("c"), timeout=1.0)
+        entries = await SqlDelegate(db).pending_cost_entries(task_id=task_id)
+    finally:
+        release.set()
+        if delegator._tasks:
+            await asyncio.gather(
+                *list(delegator._tasks.values()), return_exceptions=True
+            )
+        await db.dispose()
+    assert status == "cancelled"
+    assert len(entries) == 1
+    assert (
+        entries[0]["tokens"],
+        entries[0]["cache_read"],
+        entries[0]["cache_creation"],
+    ) == (42, 5, 3)
+
+
 async def test_pending_cost_add_is_replay_idempotent_and_accumulates_new_increment(
     tmp_path,
 ) -> None:

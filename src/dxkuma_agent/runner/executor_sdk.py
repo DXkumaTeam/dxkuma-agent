@@ -446,6 +446,15 @@ class SdkRoundExecutor:
                 next((e.transport for e in events if e.transport is not None), None)
             )
         )
+        actor_id = (
+            events[-1].sender_id
+            if events and events[-1].sender_id
+            else (
+                events[-1].chat.native_id
+                if events and events[-1].chat.scope is Scope.PRIVATE
+                else ""
+            )
+        )
         sent_ids: dict[str, str] = {}
         dirty = False
         stop_blocks = 0
@@ -761,7 +770,7 @@ class SdkRoundExecutor:
         async def like_profile(args: dict[str, Any]) -> dict[str, Any]:
             if like_send is None:
                 return fail("当前平台不支持主页点赞")
-            user_id = str(args.get("user_id", "")).strip() or events[-1].sender_id
+            user_id = str(args.get("user_id", "")).strip() or actor_id
             if not user_id:
                 return fail("没有可点赞的 user_id")
             try:
@@ -1043,7 +1052,7 @@ class SdkRoundExecutor:
             },
         )
         async def poke(args: dict[str, Any]) -> dict[str, Any]:
-            user_id = str(args.get("user_id", "")).strip() or events[-1].sender_id
+            user_id = str(args.get("user_id", "")).strip() or actor_id
             if not user_id:
                 return fail("没有可戳的 user_id")
             if poke_send is None:
@@ -1396,7 +1405,7 @@ class SdkRoundExecutor:
                     return fail("会话已遗忘，未检索记忆")
                 rows = await self._memory.search_text(
                     events[-1].chat,
-                    events[-1].sender_id,
+                    actor_id,
                     query,
                     pool=self._cfg.search_pool,
                 )
@@ -1437,7 +1446,7 @@ class SdkRoundExecutor:
                         return fail("会话已遗忘，未检索记忆")
                     recalled = await self._memory.recall(
                         events[-1].chat,
-                        events[-1].sender_id,
+                        actor_id,
                         vector,
                         limit=self._cfg.search_pool,
                         pool=self._cfg.search_pool,
@@ -1477,7 +1486,7 @@ class SdkRoundExecutor:
         async def update_profile(args: dict[str, Any]) -> dict[str, Any]:
             if self._db is None:
                 return fail("画像暂时不可用")
-            user_id = str(args.get("user_id") or events[-1].sender_id)
+            user_id = str(args.get("user_id") or actor_id)
             try:
                 resolve_subject(user_id)
             except ValueError as exc:
@@ -1516,7 +1525,7 @@ class SdkRoundExecutor:
             user_id = str(args.get("user_id", ""))
             if not user_id:
                 return fail("user_id 为空")
-            if user_id == events[-1].sender_id:
+            if user_id == actor_id:
                 return fail("不能查聊天对象自己")
             try:
                 await tx.ensure_active()
@@ -1524,7 +1533,7 @@ class SdkRoundExecutor:
                 return fail("会话已遗忘，关系未查")
             edges = await self._memory.edges_for(user_id)
             chat = events[-1].chat
-            actor = events[-1].sender_id
+            actor = actor_id
             visible = [
                 {"label": e["label"] or "认识", "knowing": e["knowing"]}
                 for e in edges
