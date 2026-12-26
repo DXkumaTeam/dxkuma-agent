@@ -77,17 +77,17 @@ class RoundTransaction:
         saved = transcript if transcript is not None else self.transcript
         if saved is not None:
             fields["transcript"] = saved
-        # 先按普通审计出口写入（既有写入口可被观察），再在遗忘版本锁内确认；
-        # 若 /forget 已推进版本，则在锁内清掉该回合转录正文，避免旧输入
-        # 在遗忘完成后重新留在持久审计里。
-        await self.audit.write("round_ack", **fields)
         db = self.db
         if db is not None and version is not None:
-            from dxkuma_agent.storage.audit import scrub_round_transcript
+            from dxkuma_agent.storage.audit import audit_session, scrub_round_transcript
             from dxkuma_agent.storage.forget import lock_forget_version
 
             stale = False
+            # 审计写入与遗忘版本复核必须在同一事务提交：否则 /forget 之后
+            # 完整转录会先对外可见，进程在复核前中断时还会永久留存。
             async with db.transaction() as session:
+                with audit_session(session):
+                    await self.audit.write("round_ack", **fields)
                 current = await lock_forget_version(db, session, self.round.chat_id)
                 if current != version:
                     stale = True
@@ -98,6 +98,9 @@ class RoundTransaction:
                 scrub = getattr(self.audit, "scrub_transcript", None)
                 if callable(scrub) and not hasattr(self.audit, "_db"):
                     await scrub(self.round.id, self.round.chat_id)
+            return
+        # 没有数据库/遗忘版本时（内存审计或纯单测）保持原有普通写入口。
+        await self.audit.write("round_ack", **fields)
 
     @property
     def has_owner(self) -> bool:

@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import RowMapping, or_, select, update
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import audit
+
+_AMBIENT_SESSION: ContextVar[Any | None] = ContextVar(
+    "dxkuma_audit_session", default=None
+)
+
+
+@contextmanager
+def audit_session(session: Any) -> Generator[None]:
+    """让 SqlAudit.write 在当前事务内落库，保证 ACK 与版本复核原子可见。"""
+    token = _AMBIENT_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _AMBIENT_SESSION.reset(token)
 
 
 async def scrub_round_transcript(session: Any, round_id: str, chat_id: str) -> None:
@@ -65,6 +82,10 @@ class SqlAudit:
         self._db = db
 
     async def write(self, kind: str, **fields: Any) -> None:
+        ambient = _AMBIENT_SESSION.get()
+        if ambient is not None:
+            await self.write_in(ambient, kind, **fields)
+            return
         async with self._db.session() as s:
             await self.write_in(s, kind, **fields)
 

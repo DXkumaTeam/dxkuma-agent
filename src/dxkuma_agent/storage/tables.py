@@ -381,6 +381,8 @@ round = Table(
     Column("degraded", Boolean, nullable=False, default=False),
     _created(),
     Column("closed_at", DateTime(timezone=True)),
+    Column("owner_id", String(64)),
+    Column("lease_until", DateTime(timezone=True)),
 )
 
 decision = Table(
@@ -416,6 +418,7 @@ ingest_job = Table(
     Column("noted", Boolean, nullable=False, default=False, server_default=false()),
     Column("attempts", Integer, nullable=False, default=0),
     Column("last_error", Text),
+    Column("next_attempt_at", DateTime(timezone=True)),
     _created(),
     _updated(),
 )

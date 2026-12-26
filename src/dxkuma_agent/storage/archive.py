@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import RowMapping, select
 
-from dxkuma_agent.memory.embedding import Embedder
+from dxkuma_agent.memory.embedding import Embedder, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import lock_forget_version
@@ -85,10 +85,12 @@ async def write_archive(
     threshold: int = 3,
     model: str = "",
     forget_version: int | None = None,
+    cost=None,
 ) -> int:
     if not entries:
         return 0
     chat_id = entries[0].chat_id
+    inserted = 0
     try:
         recorded = [(uuid.uuid4().hex, e) for e in entries]
         async with db.session() as s:
@@ -111,8 +113,14 @@ async def write_archive(
                     )
                 )
             await bump_hold(s, chat_id)
+        inserted = len(recorded)
         if vectors and embedder:
-            vectors_batch = await embedder.embed([e.content for e in entries])
+            vectors_batch = await embed_metered(
+                embedder,
+                [e.content for e in entries],
+                cost=cost,
+                chat_id=chat_id,
+            )
             if len(vectors_batch) != len(entries):
                 raise ValueError(
                     f"embedding 返回 {len(vectors_batch)} 条，期望 {len(entries)} 条"
@@ -151,7 +159,9 @@ async def write_archive(
         async with db.session() as s:
             failed = await _failure(s, chat_id, ok=False, threshold=threshold)
         if failed:
-            return len(entries)
+            # 达到阈值后只吞掉异常；返回值仍必须是实际已插入的归档条数，
+            # 不能把写入失败的 0 条伪装成成功。
+            return inserted
         raise
 
 

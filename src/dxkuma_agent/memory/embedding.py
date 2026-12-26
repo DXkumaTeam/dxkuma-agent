@@ -74,3 +74,23 @@ async def charge_embedding(
         tokens=token_count,
         chat_id=chat_id,
     )
+
+
+async def embed_metered(
+    embedder: Embedder,
+    texts: list[str],
+    *,
+    cost=None,
+    chat_id: str,
+    calls: int = 1,
+) -> list[list[float]]:
+    """调用供应商后立即记账：后续遗忘裁决或向量写入失败不改写已发生用量。"""
+    with embed_meter() as meter:
+        vectors = await embedder.embed(texts)
+    await charge_embedding(
+        cost,
+        chat_id=chat_id,
+        tokens=meter[0],
+        calls=calls,
+    )
+    return vectors

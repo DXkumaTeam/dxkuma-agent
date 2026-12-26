@@ -2759,7 +2759,7 @@ async def test_postgres_0048_repairs_ledger_stamped_after_old_0047() -> None:
             ]
         finally:
             await conn.close()
-        assert version == "0048"
+        assert version == "0049"
         assert pending == 33
         assert kinds == ["event_amount_mismatch"]
     finally:

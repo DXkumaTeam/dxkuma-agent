@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from sqlalchemy import or_, select
+from sqlalchemy.engine import CursorResult
 
 from dxkuma_agent.domain import ChatKey
 from dxkuma_agent.memory.commit import CommitPayload, EventEntry, Sensitivity
@@ -20,6 +23,10 @@ from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.ingest import SqlIngestJobs
+from dxkuma_agent.storage.retention_cleanup import (
+    delete_side_effects,
+    round_side_effect_ids,
+)
 from dxkuma_agent.storage.rounds import SqlRoundStore
 from dxkuma_agent.storage.tables import action as action_t
 from dxkuma_agent.storage.tables import alias as alias_t
@@ -124,6 +131,8 @@ async def _recover_round(
             transcript = [item for item in events if isinstance(item, dict)]
     retention = retention_from(retention_value, trigger)
     if not persists(retention, bool(sent_rows)):
+        side_effect_ids = await round_side_effect_ids(db, round_id, chat_id)
+        await delete_side_effects(db, chat_id, side_effect_ids)
         if audit is not None:
             scrub = getattr(audit, "scrub_transcript", None)
             if callable(scrub):
@@ -217,10 +226,15 @@ async def _recover_round(
         None,
     )
     version_for_archive = forget_version
+    stale_forgotten = False
     async with db.transaction() as s:
         current_forget = await lock_forget_version(db, s, chat_id)
         if forget_version is not None and current_forget != forget_version:
             version_for_archive = forget_version
+            stale_forgotten = True
+            # 遗忘已推进：旧 ACK 正文即使早先独立提交并跨重启留存，也在此
+            # 与核心记忆裁决同一事务内擦除，避免恢复后重新可导出。
+            await scrub_ack_transcript(s, round_id, chat_id)
         else:
             version_for_archive = forget_version
             event_id = uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-recovery:{round_id}").hex
@@ -261,19 +275,53 @@ async def _recover_round(
                 )
                 committed = 1
     archived_count = 0
-    if entries:
+    if entries and not stale_forgotten:
         async with db.session() as s:
-            existing_archive = (
-                await s.execute(
-                    select(archive_t.c.id)
-                    .where(archive_t.c.round_id == round_id)
-                    .limit(1)
+            existing_rows = (
+                (
+                    await s.execute(
+                        select(
+                            archive_t.c.role,
+                            archive_t.c.kind,
+                            archive_t.c.sender_id,
+                            archive_t.c.content,
+                        ).where(archive_t.c.round_id == round_id)
+                    )
                 )
-            ).first()
-        if existing_archive is None:
-            archived_count = await write_archive(
-                db, entries, forget_version=version_for_archive
+                .mappings()
+                .all()
             )
+
+        def _key(role: object, kind: object, sender: object, content: object):
+            sender_value = str(sender) if sender else None
+            return (str(role), str(kind), sender_value, str(content))
+
+        remaining = Counter(
+            _key(row["role"], row["kind"], row["sender_id"], row["content"])
+            for row in existing_rows
+        )
+        missing: list[ArchiveEntry] = []
+        for entry in entries:
+            key = _key(entry.role, entry.kind, entry.sender_id, entry.content)
+            if remaining[key] > 0:
+                remaining[key] -= 1
+                continue
+            missing.append(entry)
+        if missing:
+            archived_count = await write_archive(
+                db, missing, forget_version=version_for_archive
+            )
+            if archived_count < len(missing):
+                if audit_event and audit is not None:
+                    await audit.write(
+                        "ingest_recovered",
+                        round_id=round_id,
+                        chat_id=chat_id,
+                        events=committed,
+                        archived=archived_count,
+                        incomplete=True,
+                    )
+                raise RuntimeError("archive incomplete")
     if audit_event and audit is not None:
         await audit.write(
             "ingest_recovered",
@@ -302,39 +350,67 @@ async def consume_ingest_jobs(
 ) -> int:
     jobs = SqlIngestJobs(db)
     processed = 0
-    for job in await jobs.pending(limit):
-        try:
-            await recover_round_ingest(
-                db, audit, str(job["round_id"]), str(job["chat_id"])
-            )
-            await jobs.mark_ingested(str(job["id"]))
-            processed += 1
-        except Exception as exc:
-            await jobs.mark_failed(str(job["id"]), type(exc).__name__)
-            await audit.write(
-                "ingest_failed",
-                round_id=job["round_id"],
-                chat_id=job["chat_id"],
-                error_type=type(exc).__name__,
-            )
+    seen: set[str] = set()
+    while True:
+        batch = await jobs.pending(limit, exclude=seen)
+        if not batch:
+            break
+        for job in batch:
+            seen.add(str(job["id"]))
+            try:
+                await recover_round_ingest(
+                    db, audit, str(job["round_id"]), str(job["chat_id"])
+                )
+                await jobs.mark_ingested(str(job["id"]))
+                processed += 1
+            except Exception as exc:
+                await jobs.mark_failed(str(job["id"]), type(exc).__name__)
+                await audit.write(
+                    "ingest_failed",
+                    round_id=job["round_id"],
+                    chat_id=job["chat_id"],
+                    error_type=type(exc).__name__,
+                )
+        if len(batch) < limit:
+            break
     return processed
 
 
 async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) -> int:
     rows = await SqlRoundStore(db).stale(minutes)
     jobs = SqlIngestJobs(db)
+    claimed: list[tuple[str, str]] = []
     for round_id, chat_id in rows:
+        now = datetime.now(UTC)
         async with db.session() as s:
-            await s.execute(
-                round_t.update()
-                .where(round_t.c.id == round_id)
-                .values(state="failed", closed_at=datetime.now(UTC))
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    round_t.update()
+                    .where(round_t.c.id == round_id)
+                    .where(round_t.c.state.in_(["queued", "running"]))
+                    .where(
+                        or_(
+                            round_t.c.lease_until.is_(None),
+                            round_t.c.lease_until <= now,
+                        )
+                    )
+                    .values(
+                        state="failed",
+                        closed_at=now,
+                        owner_id=None,
+                        lease_until=None,
+                    )
+                ),
             )
+            if not result.rowcount:
+                continue
+        claimed.append((round_id, chat_id))
         # 另开会话：SQLite 文件库下嵌套事务会自锁。
         await jobs.enqueue(round_id, chat_id, "stale_round")
         await audit.write("round_recovered", round_id=round_id, chat_id=chat_id)
     await consume_ingest_jobs(db, audit)
-    return len(rows)
+    return len(claimed)
 
 
 async def recover_delegates(

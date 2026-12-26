@@ -114,10 +114,11 @@ class Dispatcher:
         kept: list[InboundEvent] = []
         for event in slot.pending:
             deadline = slot.deadlines.get(id(event))
-            slot.deadlines.pop(id(event), None)
             if deadline is not None and deadline <= now:
                 expired.append(event)
+                slot.deadlines.pop(id(event), None)
             else:
+                # 未过期消息的截止时间必须保留，后续同批/防抖/槽等待仍受约束。
                 kept.append(event)
         slot.pending = kept
         return expired
@@ -138,8 +139,13 @@ class Dispatcher:
             await self._timed_out(expired, "timeout")
         if slot.pending:
             self._schedule_expiry(chat_id)
-        elif not slot.running and slot.timer is None:
-            self._slots.pop(chat_id, None)
+        elif not slot.running:
+            # 消息可能在防抖阶段就全部过期；空 slot 不能继续占用队列容量。
+            if slot.timer is not None and not slot.timer.done():
+                slot.timer.cancel()
+            slot.timer = None
+            if self._slots.get(chat_id) is slot:
+                self._slots.pop(chat_id, None)
 
     def busy(self, chat_id: str) -> bool:
         slot = self._slots.get(chat_id)
@@ -230,12 +236,21 @@ class Dispatcher:
             return
         try:
             await asyncio.sleep(self._debounce)
+            if self._slots.get(chat_id) is not slot:
+                return
             slot.timer = None
             if slot.pending and not slot.running and not self._closed:
                 slot.running = True
                 self._spawn(self._run(chat_id))
         finally:
             slot.timer = None
+            if (
+                not slot.running
+                and not slot.pending
+                and not slot.deadlines
+                and self._slots.get(chat_id) is slot
+            ):
+                self._slots.pop(chat_id, None)
 
     async def _run(self, chat_id: str) -> None:
         slot = self._slots[chat_id]

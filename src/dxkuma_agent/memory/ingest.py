@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dxkuma_agent.memory.commit import CommitPayload
-from dxkuma_agent.memory.embedding import Embedder
+from dxkuma_agent.memory.embedding import Embedder, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
 
 
@@ -43,11 +43,17 @@ async def embed_commit(
     collection: str,
     model: str = "",
     batch_limit: int = 16,
+    cost=None,
 ) -> int:
     items = _texts(payload)[:batch_limit]
     if not items:
         return 0
-    vectors_batch = await embedder.embed([text for _, text, _ in items])
+    vectors_batch = await embed_metered(
+        embedder,
+        [text for _, text, _ in items],
+        cost=cost,
+        chat_id=chat_id,
+    )
     for seq, ((kind, _, extra), vector) in enumerate(
         zip(items, vectors_batch, strict=True)
     ):

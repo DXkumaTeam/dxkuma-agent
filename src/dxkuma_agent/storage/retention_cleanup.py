@@ -1,0 +1,112 @@
+"""未接话回合的持久化副作用回收：意图与 Callback 必须与转录同生命周期。"""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
+
+from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.tables import audit as audit_t
+from dxkuma_agent.storage.tables import callback as callback_t
+from dxkuma_agent.storage.tables import intent as intent_t
+
+_ROUND_EXPORT_KINDS = ("intent_noted", "callback_registered")
+
+
+def _row_ids(rows: list[dict], round_id: str, chat_id: str) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for row in rows:
+        payload = row.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("round_id", "")) != round_id:
+            continue
+        if str(payload.get("chat_id", "")) != chat_id:
+            continue
+        kind = row.get("kind")
+        if kind == "intent_noted" and payload.get("intent_id"):
+            found.add(("intent", str(payload["intent_id"])))
+        elif kind == "callback_registered" and payload.get("callback_id"):
+            found.add(("callback", str(payload["callback_id"])))
+    return found
+
+
+async def snapshot_side_effect_ids(db: Database, chat_id: str) -> set[tuple[str, str]]:
+    async with db.session() as s:
+        intents = (
+            await s.execute(select(intent_t.c.id).where(intent_t.c.chat_id == chat_id))
+        ).scalars()
+        callbacks = (
+            await s.execute(
+                select(callback_t.c.id).where(callback_t.c.chat_id == chat_id)
+            )
+        ).scalars()
+        return {("intent", str(v)) for v in intents} | {
+            ("callback", str(v)) for v in callbacks
+        }
+
+
+async def round_side_effect_ids(
+    db: Database, round_id: str, chat_id: str
+) -> set[tuple[str, str]]:
+    async with db.session() as s:
+        rows = (
+            (
+                await s.execute(
+                    select(audit_t.c.kind, audit_t.c.payload)
+                    .where(audit_t.c.kind.in_(_ROUND_EXPORT_KINDS))
+                    .where(audit_t.c.chat_id == chat_id)
+                )
+            )
+            .mappings()
+            .all()
+        )
+    return _row_ids([dict(row) for row in rows], round_id, chat_id)
+
+
+async def delete_side_effects(
+    db: Database, chat_id: str, ids: set[tuple[str, str]]
+) -> int:
+    intent_ids = sorted(value for kind, value in ids if kind == "intent")
+    callback_ids = sorted(value for kind, value in ids if kind == "callback")
+    if not intent_ids and not callback_ids:
+        return 0
+    async with db.transaction() as s:
+        removed = 0
+        if intent_ids:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(intent_t)
+                    .where(intent_t.c.chat_id == chat_id)
+                    .where(intent_t.c.id.in_(intent_ids))
+                ),
+            )
+            removed += int(result.rowcount or 0)
+        if callback_ids:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    delete(callback_t)
+                    .where(callback_t.c.chat_id == chat_id)
+                    .where(callback_t.c.id.in_(callback_ids))
+                ),
+            )
+            removed += int(result.rowcount or 0)
+    return removed
+
+
+async def round_side_effects_to_remove(
+    db: Database,
+    round_id: str,
+    chat_id: str,
+    *,
+    before: set[tuple[str, str]] | None = None,
+) -> set[tuple[str, str]]:
+    ids = await round_side_effect_ids(db, round_id, chat_id)
+    if before is not None:
+        current = await snapshot_side_effect_ids(db, chat_id)
+        ids |= current - before
+    return ids

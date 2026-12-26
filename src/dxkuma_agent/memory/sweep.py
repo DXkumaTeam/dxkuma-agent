@@ -7,8 +7,7 @@ from sqlalchemy import or_, select
 from dxkuma_agent.memory.embedding import (
     Embedder,
     admit_embedding,
-    charge_embedding,
-    embed_meter,
+    embed_metered,
 )
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.engine import Database
@@ -62,9 +61,12 @@ async def sweep_embeddings(
         items = list(group)
         if not await admit_embedding(cost, cap=cap, chat_id=chat_id, path="sweep"):
             continue
-        with embed_meter() as meter:
-            vectors_batch = await embedder.embed([e.description for e in items])
-        await charge_embedding(cost, chat_id=chat_id, tokens=meter[0], calls=1)
+        vectors_batch = await embed_metered(
+            embedder,
+            [e.description for e in items],
+            cost=cost,
+            chat_id=chat_id,
+        )
         async with db.session() as s:
             for e, vector in zip(items, vectors_batch, strict=True):
                 await vectors.upsert(
@@ -94,9 +96,12 @@ async def sweep_embeddings(
         items = list(group)
         if not await admit_embedding(cost, cap=cap, chat_id=chat_id, path="sweep"):
             continue
-        with embed_meter() as meter:
-            vectors_batch = await embedder.embed([a.content for a in items])
-        await charge_embedding(cost, chat_id=chat_id, tokens=meter[0], calls=1)
+        vectors_batch = await embed_metered(
+            embedder,
+            [a.content for a in items],
+            cost=cost,
+            chat_id=chat_id,
+        )
         async with db.session() as s:
             for a, vector in zip(items, vectors_batch, strict=True):
                 await vectors.upsert(

@@ -9130,3 +9130,238 @@ async def test_linger_tick_timeout_drops_claimed_job_instead_of_retrying() -> No
         await svc.close()
         await db.dispose()
     assert state == "done"
+
+
+async def test_linger_busy_with_memory_failure_stays_pending(monkeypatch) -> None:
+    from datetime import UTC, timedelta
+
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.job_outcomes import SqlJobOutcomes
+    from dxkuma_agent.storage.schedule import SqlSchedule
+    from dxkuma_agent.storage.sent_log import SqlSentLog
+    from dxkuma_agent.storage.tables import scheduled_job as job_t
+    from dxkuma_agent.storage.tables import sent as sent_t
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("db down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    sch = SqlSchedule(db)
+    chat = event().chat
+    chat_id = str(chat)
+    now = datetime.now(UTC)
+    job_id = await sch.schedule_linger(
+        chat_id,
+        fire_at=now - timedelta(seconds=1),
+        payload={
+            "platform": chat.platform,
+            "scope": chat.scope.value,
+            "native_id": chat.native_id,
+            "actor": "u1",
+        },
+    )
+    jobs = await sch.due(now)
+    sender = JobSender()
+    svc, _ = service(
+        sender,
+        db=db,
+        sent_log=SqlSentLog(db),
+        schedule=sch,
+        rng=lambda: 1.0,
+    )
+    try:
+        await svc.linger_tick(dict(jobs[0]))
+        assert len(sender.rounds) == 1
+        due = await sch.due(now)
+        assert len(due) == 1
+        async with svc._dispatcher.exclusive(chat_id) as admitted:
+            assert admitted
+            await svc.linger_tick(dict(due[0]))
+            async with db.session() as s:
+                state = (
+                    await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+                ).scalar_one()
+                events = len((await s.execute(select(event_t))).all())
+                sends = len((await s.execute(select(sent_t))).all())
+            completion = await SqlJobOutcomes(db).get(job_id)
+            assert state == "pending"
+            assert events == 0
+            assert sends == 1
+            assert completion is not None and completion.outcome == "memory_failed"
+            assert len(await sch.due(now)) == 1
+        await svc.linger_tick(dict(due[0]))
+        async with db.session() as s:
+            state = (
+                await s.execute(select(job_t.c.state).where(job_t.c.id == job_id))
+            ).scalar_one()
+            events = len((await s.execute(select(event_t))).all())
+            sends = len((await s.execute(select(sent_t))).all())
+        assert state == "done"
+        assert events == 1
+        assert sends == 1
+        assert len(sender.rounds) == 1
+        assert await sch.due(now) == []
+    finally:
+        await svc.close()
+        await db.dispose()
+
+
+async def test_periodic_linger_uses_proactive_cost_pool() -> None:
+    from dxkuma_agent.gating.pipeline import TriggerKind as GateKind
+    from dxkuma_agent.gating.pipeline import TriggerPath
+    from dxkuma_agent.runner.dispatcher import Batch
+    from dxkuma_agent.runner.state import TriggerKind
+    from dxkuma_agent.storage.cost import SqlCost
+
+    class Boom:
+        async def execute(self, round, events, tx, *args, **kwargs) -> None:
+            raise RuntimeError("stop after admission")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    svc, _ = service(Boom(), db=db, cost=cost)
+    try:
+        before_reply = await cost.used("reply")
+        before_proactive = await cost.used("proactive")
+        ev = event()
+        await svc._run(
+            Batch(str(ev.chat), [ev]),
+            ev.chat,
+            ev.sender_id,
+            GateKind.PERIODIC,
+            TriggerPath.SLOW_INTERRUPT,
+            round_trigger=TriggerKind.FOLLOWUP,
+            skip_delay=True,
+        )
+        assert await cost.used("reply") == before_reply
+        assert await cost.used("proactive") == before_proactive + 1.0
+    finally:
+        await db.dispose()
+
+
+async def test_embedding_charged_when_vector_upsert_fails() -> None:
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.memory_read import SqlMemory
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    class FailingVectors(FakeVectors):
+        async def upsert(self, collection, id, vector, payload) -> None:
+            raise RuntimeError("vectors down")
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    emb = FakeEmbedder()
+    vec = FailingVectors()
+    svc, _ = service(
+        Committer(),
+        db=db,
+        embedder=emb,
+        vectors=vec,
+        memory=SqlMemory(db, vec),
+        cost=cost,
+    )
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            rows = (
+                (await s.execute(select(cost_t).where(cost_t.c.pool == "embedding")))
+                .mappings()
+                .all()
+            )
+    finally:
+        await svc.close()
+        await db.dispose()
+    assert len(emb.calls) == 3
+    assert sum(float(row["amount"]) for row in rows) == 3.0
+    assert tokens_positive(rows)
+
+
+async def test_archive_skipped_before_embedding_does_not_charge() -> None:
+    from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+    from dxkuma_agent.storage.cost import SqlCost
+    from dxkuma_agent.storage.tables import cost as cost_t
+
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    cost = SqlCost(db)
+    emb = FakeEmbedder()
+    try:
+        written = await write_archive(
+            db,
+            [
+                ArchiveEntry(
+                    chat_id=str(event().chat),
+                    role="user",
+                    sender_id="u1",
+                    content="旧遗忘版本",
+                    occurred_at=datetime.now(UTC),
+                    kind="turn",
+                    seq=0,
+                )
+            ],
+            vectors=FakeVectors(),
+            embedder=emb,
+            forget_version=99,
+            cost=cost,
+        )
+        async with db.session() as s:
+            rows = (
+                (await s.execute(select(cost_t).where(cost_t.c.pool == "embedding")))
+                .mappings()
+                .all()
+            )
+    finally:
+        await db.dispose()
+    assert written == 0
+    assert emb.calls == []
+    assert rows == []
+
+
+async def test_immediate_recovery_success_marks_ingest_job_ingested(
+    monkeypatch,
+) -> None:
+    import dxkuma_agent.runner.service as service_mod
+    from dxkuma_agent.storage.audit import SqlAudit
+    from dxkuma_agent.storage.ingest import SqlIngestJobs
+    from dxkuma_agent.storage.tables import ingest_job as ingest_job_t
+
+    original_write = service_mod.write_commit
+    failed = [False]
+
+    async def fail_once(*args, **kwargs) -> None:
+        if not failed[0]:
+            failed[0] = True
+            raise RuntimeError("write down")
+        await original_write(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "write_commit", fail_once)
+    db = Database("sqlite+aiosqlite://")
+    await db.create_all()
+    audit = SqlAudit(db)
+    svc, _ = service(Committer(), db=db, audit=audit)
+    try:
+        await svc.submit(event())
+        await svc._dispatcher.join()
+        async with db.session() as s:
+            rows = (await s.execute(select(ingest_job_t))).mappings().all()
+            events = (await s.execute(select(event_t))).all()
+        assert len(events) == 1
+        assert len(rows) == 1
+        assert rows[0]["state"] == "ingested"
+        assert rows[0]["attempts"] == 1
+        assert rows[0]["last_error"] == "write_failed"
+        assert await SqlIngestJobs(db).pending() == []
+    finally:
+        await svc.close()
+        await db.dispose()

@@ -23,6 +23,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from dxkuma_agent.storage.pending_cost_migration import record_legacy_gaps
 from dxkuma_agent.storage.pending_repair import cost_paid_dims, plan_pending_repair
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
 from dxkuma_agent.storage.tables import metadata, pending_cost_clause
@@ -883,6 +884,8 @@ def _create_and_upgrade_sqlite(conn: Connection) -> None:
     backfill_pending_cost(
         conn, mark_legacy="pending_cost_legacy" not in existing_tables
     )
+    if "pending_cost" in existing_tables:
+        record_legacy_gaps(conn, datetime.now(UTC))
     backfill_job_recovery(conn)
 
 
@@ -915,6 +918,14 @@ def _upgrade_sqlite_schema(conn: Connection) -> None:
                 text(
                     "UPDATE sent SET delivered = 1 "
                     "WHERE message_id IS NOT NULL AND delivered = 0"
+                )
+            )
+        if table.name == "ingest_job":
+            # 兼容 0048 之前 take_note 写下的旧状态。
+            conn.execute(
+                text(
+                    "UPDATE ingest_job SET state = 'pending', noted = 1 "
+                    "WHERE state = 'noted'"
                 )
             )
         existing_indexes = {

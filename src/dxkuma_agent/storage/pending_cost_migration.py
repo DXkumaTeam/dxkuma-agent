@@ -460,6 +460,193 @@ def _repair(bind: Any, now: datetime) -> None:
                 )
 
 
+def _residual_signature(charge_key: str, values: tuple[int, int, int]) -> str:
+    payload = f"legacy-residual:{charge_key}:{values[0]}:{values[1]}:{values[2]}"
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
+
+
+def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
+    """暴露历史 0047 已重写/删除台账后无法核销的余额缺口。
+
+    两份已推送的旧 0047 会删除冲突明细或把汇总覆盖成剩余明细；证据一旦
+    消失，当前状态无法唯一还原原始汇总。这里不改写残量，只登记
+    pending_cost_conflict，避免“升到 head”被误当作账实已核销。
+    """
+    if not (
+        _has_table(bind, "pending_cost")
+        and _has_table(bind, "pending_cost_event")
+        and _has_table(bind, "pending_cost_conflict")
+    ):
+        return []
+    pending_rows = [
+        dict(row) for row in bind.execute(sa.select(_PENDING)).mappings().all()
+    ]
+    event_rows = [dict(row) for row in bind.execute(sa.select(_EVENT)).mappings().all()]
+    events_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in event_rows:
+        events_by_key.setdefault(
+            (str(row["task_id"]), str(row["charge_key"])), []
+        ).append(row)
+    paid_rows: dict[str, list[dict[str, Any]]] = {}
+    if _has_table(bind, "cost"):
+        for row in (
+            bind.execute(
+                sa.text(
+                    "SELECT id, task_id, tokens, cache_read_tokens, "
+                    "cache_creation_tokens FROM cost "
+                    "WHERE pool = 'delegate' AND task_id IS NOT NULL"
+                )
+            )
+            .mappings()
+            .all()
+        ):
+            item = dict(row)
+            paid_rows.setdefault(str(item["task_id"]), []).append(item)
+    conflicted_tasks = {
+        str(row["task_id"])
+        for row in bind.execute(sa.select(_CONFLICT.c.task_id).distinct()).mappings()
+    }
+    pending_tasks = {str(row["task_id"]) for row in pending_rows}
+    reported: list[tuple[str, str]] = []
+
+    def add_conflict(
+        task_id: str,
+        charge_key: str,
+        *,
+        reason: str,
+        pending: dict[str, Any] | None,
+        paid: list[dict[str, Any]] | None = None,
+    ) -> None:
+        detail = {
+            "kind": "legacy_balance_unverifiable",
+            "reason": reason,
+            "pending": (
+                [
+                    int(pending.get("tokens") or 0),
+                    int(pending.get("cache_read") or 0),
+                    int(pending.get("cache_creation") or 0),
+                ]
+                if pending is not None
+                else None
+            ),
+            "paid_costs": [
+                {
+                    "id": str(row.get("id")),
+                    "tokens": int(row.get("tokens") or 0),
+                    "cache_read": int(row.get("cache_read_tokens") or 0),
+                    "cache_creation": int(row.get("cache_creation_tokens") or 0),
+                }
+                for row in (paid or [])
+            ],
+        }
+        conflict = {
+            "kind": "legacy_balance_unverifiable",
+            "reason": reason,
+            "detail": detail["pending"],
+        }
+        payload_key = json.dumps(
+            [task_id, charge_key, conflict], sort_keys=True, ensure_ascii=False
+        )
+        conflict_id = hashlib.sha256(payload_key.encode("utf-8")).hexdigest()[:32]
+        if (
+            bind.execute(
+                sa.select(_CONFLICT.c.id).where(_CONFLICT.c.id == conflict_id)
+            ).first()
+            is not None
+        ):
+            return
+        bind.execute(
+            _CONFLICT.insert().values(
+                id=conflict_id,
+                task_id=task_id,
+                charge_key=charge_key,
+                kind="legacy_balance_unverifiable",
+                event_key=None,
+                detail=detail,
+                created_at=now,
+            )
+        )
+        reported.append((task_id, charge_key))
+        logger.warning(
+            "pending_cost legacy gap exposed: task=%s charge=%s reason=%s",
+            task_id,
+            charge_key,
+            reason,
+        )
+
+    for pending in sorted(
+        pending_rows, key=lambda row: (str(row["task_id"]), str(row["charge_key"]))
+    ):
+        task_id = str(pending["task_id"])
+        charge_key = str(pending["charge_key"])
+        if task_id in conflicted_tasks:
+            continue
+        events = events_by_key.get((task_id, charge_key), [])
+        paid = paid_rows.get(task_id, [])
+        expected_cost_ids = {
+            _cost_id(task_id, charge_key, str(event["event_key"])) for event in events
+        }
+        orphan_paid = [row for row in paid if str(row["id"]) not in expected_cost_ids]
+        synthetic_residual = any(
+            str(event["event_key"])
+            == _residual_signature(
+                charge_key,
+                (
+                    _nonneg(event["tokens"]),
+                    _nonneg(event["cache_read"]),
+                    _nonneg(event["cache_creation"]),
+                ),
+            )
+            for event in events
+        )
+        reasons: list[str] = []
+        if not events:
+            reasons.append("events_missing")
+        if synthetic_residual:
+            reasons.append("legacy_residual_rewritten")
+        if orphan_paid:
+            reasons.append("orphan_paid_cost")
+        if not reasons:
+            continue
+        add_conflict(
+            task_id,
+            charge_key,
+            reason="+".join(reasons),
+            pending=pending,
+            paid=paid,
+        )
+        conflicted_tasks.add(task_id)
+
+    delegate_ids: set[str] | None = None
+    missing_mirror: set[str] = set()
+    if _has_table(bind, "delegate_task"):
+        rows = bind.execute(
+            sa.text(
+                "SELECT id, cost_tokens, cost_cache_read, cost_cache_creation "
+                "FROM delegate_task"
+            )
+        ).all()
+        delegate_ids = {str(row[0]) for row in rows}
+        # 旧 0047 删除残量后会把镜像列清空；正常已结算任务保留已付汇总。
+        missing_mirror = {
+            str(row[0]) for row in rows if all(value is None for value in row[1:4])
+        }
+    for task_id, paid in sorted(paid_rows.items()):
+        if task_id in pending_tasks or task_id in conflicted_tasks:
+            continue
+        if delegate_ids is not None and task_id not in missing_mirror:
+            continue
+        add_conflict(
+            task_id,
+            "",
+            reason="pending_missing",
+            pending=None,
+            paid=paid,
+        )
+        conflicted_tasks.add(task_id)
+    return reported
+
+
 def ensure_repair_tables(bind: Any) -> None:
     _LEGACY.create(bind=bind, checkfirst=True)
     _CONFLICT.create(bind=bind, checkfirst=True)

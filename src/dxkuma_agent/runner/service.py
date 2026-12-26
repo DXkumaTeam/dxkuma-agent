@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.domain import AmbientTelemetrySignal, ChatKey, InboundEvent, Scope
@@ -37,8 +38,7 @@ from dxkuma_agent.memory.commit import (
 from dxkuma_agent.memory.embedding import (
     Embedder,
     admit_embedding,
-    charge_embedding,
-    embed_meter,
+    embed_metered,
 )
 from dxkuma_agent.memory.ingest import embed_commit
 from dxkuma_agent.memory.sent_log import (
@@ -91,10 +91,17 @@ from dxkuma_agent.storage.job_outcomes import (
 from dxkuma_agent.storage.memory_read import SqlMemory
 from dxkuma_agent.storage.offset import SqlOffset
 from dxkuma_agent.storage.presence import SqlPresence
+from dxkuma_agent.storage.retention_cleanup import (
+    delete_side_effects,
+    round_side_effects_to_remove,
+    snapshot_side_effect_ids,
+)
+from dxkuma_agent.storage.rounds import ROUND_LEASE_SECONDS
 from dxkuma_agent.storage.schedule import SqlSchedule
 from dxkuma_agent.storage.slow_interrupt import SqlSlowInterrupt
 from dxkuma_agent.storage.status import SqlTyping
 from dxkuma_agent.storage.tables import event as event_t
+from dxkuma_agent.storage.tables import round as round_t
 
 _POOL_BY_PATH = {
     TriggerPath.REACTIVE: "reply",
@@ -106,7 +113,11 @@ _POOL_BY_PATH = {
 }
 
 
-def _cost_pool(path: TriggerPath) -> str:
+def _cost_pool(path: TriggerPath, kind: GateKind | None = None) -> str:
+    # 周期性 linger 复用 SLOW_INTERRUPT 路径判断沉默预算，但它是主动评估，
+    # 不能占用受保护的前台 reply 费用池。
+    if kind is GateKind.PERIODIC and path is TriggerPath.SLOW_INTERRUPT:
+        return "proactive"
     return _POOL_BY_PATH[path]
 
 
@@ -143,7 +154,13 @@ class RoundExecutor(Protocol):
 
 
 class RoundStore(Protocol):
-    async def create(self, r: Round) -> None: ...
+    async def create(
+        self,
+        r: Round,
+        *,
+        owner_id: str | None = None,
+        lease_seconds: float = ...,
+    ) -> None: ...
 
     async def close(self, r: Round) -> None: ...
 
@@ -189,6 +206,8 @@ class RoundService:
         self._wall_seconds = wall_seconds
         self._max_sends = max_sends
         self._round_store = round_store
+        self._owner_id = uuid.uuid4().hex
+        self._round_heartbeats: dict[str, asyncio.Task[None]] = {}
         self._note_for = note_for
         self._sender_for = sender_for
         self._embedder = embedder
@@ -438,38 +457,37 @@ class RoundService:
             try:
                 query = "\n".join(e.text or "" for e in batch.events[-3:])[:400]
                 if query.strip() and not await is_forgotten():
-                    with embed_meter() as meter:
-                        vector = (await self._embedder.embed([query]))[0]
-                    if not await is_forgotten():
-                        await charge_embedding(
-                            self._cost,
+                    vector = (
+                        await embed_metered(
+                            self._embedder,
+                            [query],
+                            cost=self._cost,
                             chat_id=str(chat),
-                            tokens=meter[0],
-                            calls=1,
+                        )
+                    )[0]
+                    if not await is_forgotten():
+                        recalled = await memory.recall(
+                            chat,
+                            actor_id,
+                            vector,
+                            limit=self._cfg.recall_top_k,
+                            pool=self._cfg.recall_pool,
+                            weights=self._cfg.recall_weights,
+                            current_mood=(affect.valence, affect.energy),
+                            exclude={e.id for e in data.recent_events},
                         )
                         if not await is_forgotten():
-                            recalled = await memory.recall(
+                            data.recalled = recalled
+                            archived = await memory.archive_recall(
                                 chat,
                                 actor_id,
                                 vector,
-                                limit=self._cfg.recall_top_k,
+                                limit=self._cfg.archive_recall_top_k,
                                 pool=self._cfg.recall_pool,
                                 weights=self._cfg.recall_weights,
-                                current_mood=(affect.valence, affect.energy),
-                                exclude={e.id for e in data.recent_events},
                             )
                             if not await is_forgotten():
-                                data.recalled = recalled
-                                archived = await memory.archive_recall(
-                                    chat,
-                                    actor_id,
-                                    vector,
-                                    limit=self._cfg.archive_recall_top_k,
-                                    pool=self._cfg.recall_pool,
-                                    weights=self._cfg.recall_weights,
-                                )
-                                if not await is_forgotten():
-                                    data.archived = archived
+                                data.archived = archived
             except Exception as exc:
                 await self._audit.write(
                     "recall_failed", chat_id=str(chat), error_type=type(exc).__name__
@@ -1280,7 +1298,24 @@ class RoundService:
             async with self._dispatcher.exclusive(job["chat_id"]) as admitted:
                 if not admitted:
                     if schedule is not None and token is not None:
-                        await schedule.finish(job_id, token=token)
+                        keep_pending = False
+                        if self._job_outcomes is not None:
+                            try:
+                                completion = await self._load_completion(job_id)
+                            except Exception:
+                                # 读不到恢复结论时宁可留给下次扫描，不能结束
+                                # 已产生发送副作用且仍待补记忆的作业。
+                                keep_pending = True
+                            else:
+                                keep_pending = (
+                                    completion is not None
+                                    and completion.outcome in RECOVERABLE_OUTCOMES
+                                )
+                        await schedule.finish(
+                            job_id,
+                            state="pending" if keep_pending else "done",
+                            token=token,
+                        )
                     return
                 return await self._linger_admitted(
                     payload,
@@ -1546,7 +1581,7 @@ class RoundService:
             affect = replace(
                 affect, energy=min(1.0, max(-1.0, affect.energy + energy_boost))
             )
-        pool = _cost_pool(path)
+        pool = _cost_pool(path, kind)
         decision_id: str | None = None
         budget_remaining: float | None = None
         if self._presence and kind is not None:
@@ -1650,8 +1685,7 @@ class RoundService:
         tx.forget_version = forget_version_start
         retention = retention_for(round_trigger)
         tx.retention = retention
-        if self._round_store:
-            await self._round_store.create(rnd)
+        await self._create_round_row(rnd)
         transcript = [
             {
                 "message_id": e.message_id,
@@ -1737,6 +1771,7 @@ class RoundService:
             if not started_ok:
                 with suppress(Exception):
                     await tx.close(braked=False)
+                await self._stop_round_heartbeat(rnd.id)
                 if self._round_store:
                     with suppress(Exception):
                         await self._round_store.close(rnd)
@@ -1750,6 +1785,12 @@ class RoundService:
             forgotten = (
                 await forget_version(self._db, rnd.chat_id) != forget_version_start
             )
+        side_effects_before: set[tuple[str, str]] | None = None
+        if self._db is not None and retention == "ephemeral":
+            with suppress(Exception):
+                side_effects_before = await snapshot_side_effect_ids(
+                    self._db, rnd.chat_id
+                )
         if not forgotten:
             try:
                 async with asyncio.timeout(self._wall_seconds):
@@ -1849,6 +1890,7 @@ class RoundService:
             if completion_needed and idempotency_scope is not None and tx.payload
             else None
         )
+        superseded = False
         if persist_required and tx.payload:
             staged_pending = False
             if (
@@ -1889,6 +1931,28 @@ class RoundService:
             try:
                 async with self._db.transaction() as s:
                     await self._db.guard_write(s, tx.check_owner_in)
+                    if idempotency_scope is None and self._round_store is not None:
+                        round_row = (
+                            (
+                                await s.execute(
+                                    select(round_t.c.state, round_t.c.owner_id)
+                                    .where(round_t.c.id == rnd.id)
+                                    .with_for_update()
+                                )
+                            )
+                            .mappings()
+                            .first()
+                        )
+                        if round_row is not None and (
+                            round_row["state"] not in ("queued", "running")
+                            or (
+                                round_row["owner_id"] is not None
+                                and round_row["owner_id"] != self._owner_id
+                            )
+                        ):
+                            # 恢复器已认领并成为唯一提交者：
+                            # 本执行者不再补写同一业务事实。
+                            superseded = True
                     if idempotency_scope is None and forget_version_start is not None:
                         current_forget = await lock_forget_version(
                             self._db, s, rnd.chat_id
@@ -1897,7 +1961,7 @@ class RoundService:
                             # 在途普通回合取输入后发生 /forget：不把旧输入的新记忆
                             # 写回已清空的会话。
                             forgotten = True
-                    if not forgotten:
+                    if not forgotten and not superseded:
                         await write_commit(
                             self._db,
                             tx.payload,
@@ -1937,7 +2001,7 @@ class RoundService:
                                 raise JobInvalidated(idempotency_scope)
                             recorded_completion = True
                     await tx.check_owner_in(s)
-                written = not forgotten
+                written = not forgotten and not superseded
             except JobInvalidated:
                 ownership_lost = True
                 if (
@@ -2000,23 +2064,16 @@ class RoundService:
             if embed_ok:
                 try:
                     async with asyncio.timeout(self._cfg.embed_seconds):
-                        with embed_meter() as meter:
-                            n = await embed_commit(
-                                tx.payload,
-                                round_id=rnd.id,
-                                chat_id=rnd.chat_id,
-                                vectors=self._vectors,
-                                embedder=self._embedder,
-                                collection=self._cfg.embedding_collection,
-                                model=self._cfg.embed_model,
-                                batch_limit=self._cfg.embed_batch_limit,
-                            )
-                    if n:
-                        await charge_embedding(
-                            self._cost,
+                        n = await embed_commit(
+                            tx.payload,
+                            round_id=rnd.id,
                             chat_id=rnd.chat_id,
-                            tokens=meter[0],
-                            calls=1,
+                            vectors=self._vectors,
+                            embedder=self._embedder,
+                            collection=self._cfg.embedding_collection,
+                            model=self._cfg.embed_model,
+                            batch_limit=self._cfg.embed_batch_limit,
+                            cost=self._cost,
                         )
                     if n and self._db:
                         async with self._db.session() as s:
@@ -2034,11 +2091,44 @@ class RoundService:
                 except Exception as exc:
                     await tx.degrade(f"embed:{type(exc).__name__}: {exc}"[:300])
         pipeline.enter(Phase.ARCHIVE)
+        if (
+            self._db is not None
+            and idempotency_scope is None
+            and self._round_store is not None
+            and not superseded
+        ):
+            with suppress(Exception):
+                async with self._db.session() as s:
+                    row = (
+                        (
+                            await s.execute(
+                                select(round_t.c.state, round_t.c.owner_id).where(
+                                    round_t.c.id == rnd.id
+                                )
+                            )
+                        )
+                        .mappings()
+                        .first()
+                    )
+                if row is not None and (
+                    row["state"] not in ("queued", "running")
+                    or (
+                        row["owner_id"] is not None
+                        and row["owner_id"] != self._owner_id
+                    )
+                ):
+                    superseded = True
         if self._db is not None and forget_version_start is not None and not forgotten:
             forgotten = (
                 await forget_version(self._db, rnd.chat_id) != forget_version_start
             )
-        if self._db and not ephemeral and not ownership_lost and not forgotten:
+        if (
+            self._db
+            and not ephemeral
+            and not ownership_lost
+            and not forgotten
+            and not superseded
+        ):
             chat = batch.events[0].chat
             can_embed = self._vectors is not None and self._embedder is not None
             embed_archive = can_embed and not await self._embed_over()
@@ -2075,24 +2165,24 @@ class RoundService:
                 for i, s in enumerate(tx.payload.sent if tx.payload else [])
             ]
             try:
-                with embed_meter() as meter:
-                    archived = await write_archive(
-                        self._db,
-                        entries,
-                        vectors=self._vectors if embed_archive else None,
-                        embedder=self._embedder if embed_archive else None,
-                        threshold=self._cfg.archive_threshold,
-                        model=self._cfg.embed_model,
-                        forget_version=forget_version_start,
-                    )
+                archived = await write_archive(
+                    self._db,
+                    entries,
+                    vectors=self._vectors if embed_archive else None,
+                    embedder=self._embedder if embed_archive else None,
+                    threshold=self._cfg.archive_threshold,
+                    model=self._cfg.embed_model,
+                    forget_version=forget_version_start,
+                    cost=self._cost,
+                )
                 if entries and archived == 0:
-                    forgotten = True
-                if embed_archive and entries:
-                    await charge_embedding(
-                        self._cost,
-                        chat_id=rnd.chat_id,
-                        tokens=meter[0],
-                        calls=1,
+                    # 版本不符时 write_archive 提前返回 0；写入达失败阈值时
+                    # 也返回实际新增数 0，二者不能都当成已遗忘。
+                    forgotten = (
+                        True
+                        if forget_version_start is None
+                        else await forget_version(self._db, rnd.chat_id)
+                        != forget_version_start
                     )
             except Exception as exc:
                 await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
@@ -2186,30 +2276,64 @@ class RoundService:
                 guard=owner_guard.check_in if owner_guard is not None else None,
             )
         await tx.close(braked=rnd.braked)
-        if self._round_store:
+        await self._stop_round_heartbeat(rnd.id)
+        if self._round_store and not superseded:
             await self._round_store.close(rnd)
+        ephemeral_cleanup_failed = False
         if ephemeral:
-            # 未接话的过后即焚输入不留在持久审计的 ACK 转录里。
-            with suppress(Exception):
+            # 未接话的过后即焚输入不留在持久审计 ACK、意图或 Callback 里；
+            # 任一步失败都登记恢复作业重试，不能吞掉后让原文永久残留。
+            try:
+                if self._db is not None:
+                    ids = await round_side_effects_to_remove(
+                        self._db,
+                        rnd.id,
+                        rnd.chat_id,
+                        before=side_effects_before,
+                    )
+                    await delete_side_effects(self._db, rnd.chat_id, ids)
                 scrub = getattr(self._audit, "scrub_transcript", None)
                 if callable(scrub):
                     await scrub(rnd.id, rnd.chat_id)
                 elif self._db is not None:
                     async with self._db.session() as s:
                         await scrub_round_transcript(s, rnd.id, rnd.chat_id)
-        if self._db is not None and not ownership_lost and not forgotten:
-            recover_needed = (
-                rnd.committed
-                and persist_required
-                and not written
-                and idempotency_scope is None
-            ) or (not rnd.committed and persists(retention, bool(delivered_records)))
+            except Exception as exc:
+                ephemeral_cleanup_failed = True
+                with suppress(Exception):
+                    await self._audit.write(
+                        "ephemeral_cleanup_failed",
+                        round_id=rnd.id,
+                        chat_id=rnd.chat_id,
+                        error_type=type(exc).__name__,
+                    )
+        if self._db is not None and not ownership_lost:
+            recover_needed = ephemeral_cleanup_failed or (
+                not forgotten
+                and (
+                    (
+                        rnd.committed
+                        and persist_required
+                        and not written
+                        and idempotency_scope is None
+                    )
+                    or (
+                        not rnd.committed
+                        and persists(retention, bool(delivered_records))
+                    )
+                )
+            )
             if recover_needed:
                 from dxkuma_agent.runner.recovery import recover_round_ingest
                 from dxkuma_agent.storage.ingest import SqlIngestJobs
 
                 jobs = SqlIngestJobs(self._db)
-                reason = "write_failed" if rnd.committed else "no_commit"
+                if ephemeral_cleanup_failed:
+                    reason = "ephemeral_cleanup"
+                elif rnd.committed:
+                    reason = "write_failed"
+                else:
+                    reason = "no_commit"
                 job_id: str | None = None
                 with suppress(Exception):
                     job_id = await jobs.enqueue(rnd.id, rnd.chat_id, reason)
@@ -2222,6 +2346,7 @@ class RoundService:
                             rnd.chat_id,
                             write_audit=False,
                         )
+                        await jobs.mark_ingested(job_id)
                     except Exception as exc:
                         with suppress(Exception):
                             await jobs.mark_failed(job_id, type(exc).__name__)
@@ -2267,7 +2392,56 @@ class RoundService:
             guard=linger_claim,
         )
 
+    async def _create_round_row(self, rnd: Round) -> None:
+        if self._round_store is None:
+            return
+        try:
+            await self._round_store.create(
+                rnd,
+                owner_id=self._owner_id,
+                lease_seconds=ROUND_LEASE_SECONDS,
+            )
+        except TypeError:
+            # 兼容旧测试替身 store 的 create(r) 签名。
+            await self._round_store.create(rnd)
+            return
+        heartbeat = getattr(self._round_store, "heartbeat", None)
+        if not callable(heartbeat):
+            return
+        owner_task = asyncio.current_task()
+
+        async def beat() -> None:
+            interval = max(1.0, ROUND_LEASE_SECONDS / 3)
+            while owner_task is None or not owner_task.done():
+                try:
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    return
+                if owner_task is not None and owner_task.done():
+                    return
+                try:
+                    alive = await heartbeat(
+                        rnd.id, self._owner_id, lease_seconds=ROUND_LEASE_SECONDS
+                    )
+                except Exception:
+                    continue
+                if alive is False:
+                    return
+
+        task = asyncio.create_task(beat())
+        self._round_heartbeats[rnd.id] = task
+
+    async def _stop_round_heartbeat(self, round_id: str) -> None:
+        task = self._round_heartbeats.pop(round_id, None)
+        if task is None:
+            return
+        task.cancel()
+        with suppress(BaseException):
+            await task
+
     async def close(self) -> None:
+        for round_id in list(self._round_heartbeats):
+            await self._stop_round_heartbeat(round_id)
         if self._remove_forget_listener is not None:
             self._remove_forget_listener()
             self._remove_forget_listener = None

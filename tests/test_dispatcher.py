@@ -231,3 +231,119 @@ async def test_same_chat_queue_wait_counts_while_running() -> None:
         await d.close()
     assert dropped == [["late"]]
     assert batches == [["a"]]
+
+
+async def test_same_chat_multiple_deadlines_all_expire() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    batches: list[list[str]] = []
+    dropped: list[list[str]] = []
+    both_dropped = asyncio.Event()
+
+    async def handler(batch: Batch) -> None:
+        batches.append([e.text for e in batch.events])
+        started.set()
+        await release.wait()
+
+    async def on_timeout(events, reason: str) -> None:
+        assert reason == "timeout"
+        dropped.append([e.text for e in events])
+        if len(dropped) == 2:
+            both_dropped.set()
+
+    d = Dispatcher(
+        handler,
+        concurrency=1,
+        queue_limit=10,
+        debounce_seconds=0,
+        queue_wait_seconds=0.15,
+        on_timeout=on_timeout,
+    )
+    try:
+        await d.submit(event("c1", "a"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await d.submit(event("c1", "first"))
+        await asyncio.sleep(0.07)
+        await d.submit(event("c1", "second"))
+        await asyncio.wait_for(both_dropped.wait(), timeout=2.0)
+        release.set()
+        await d.join()
+    finally:
+        release.set()
+        await d.close()
+    assert sorted(text for group in dropped for text in group) == ["first", "second"]
+    assert batches == [["a"]]
+
+
+async def test_debounce_and_cross_chat_wait_deadline_expires() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    batches: list[list[str]] = []
+    dropped: list[list[str]] = []
+    timed_out = asyncio.Event()
+
+    async def handler(batch: Batch) -> None:
+        batches.append([e.text for e in batch.events])
+        if batch.events[0].text == "holder":
+            started.set()
+            await release.wait()
+
+    async def on_timeout(events, reason: str) -> None:
+        assert reason == "timeout"
+        dropped.append([e.text for e in events])
+        timed_out.set()
+
+    d = Dispatcher(
+        handler,
+        concurrency=1,
+        queue_limit=10,
+        debounce_seconds=0.1,
+        queue_wait_seconds=0.35,
+        on_timeout=on_timeout,
+    )
+    try:
+        await d.submit(event("c0", "holder"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await d.submit(event("c1", "late"))
+        await asyncio.wait_for(timed_out.wait(), timeout=2.0)
+        release.set()
+        await d.join()
+    finally:
+        release.set()
+        await d.close()
+    assert dropped == [["late"]]
+    assert batches == [["holder"]]
+
+
+async def test_debounce_expiry_reclaims_queue_slot() -> None:
+    batches: list[list[str]] = []
+    dropped: list[list[str]] = []
+    timed_out = asyncio.Event()
+
+    async def handler(batch: Batch) -> None:
+        batches.append([e.text for e in batch.events])
+
+    async def on_timeout(events, reason: str) -> None:
+        assert reason == "timeout"
+        dropped.append([e.text for e in events])
+        timed_out.set()
+
+    d = Dispatcher(
+        handler,
+        concurrency=1,
+        queue_limit=1,
+        debounce_seconds=0.1,
+        queue_wait_seconds=0.03,
+        on_timeout=on_timeout,
+    )
+    try:
+        await d.submit(event("c1", "gone"))
+        await asyncio.wait_for(timed_out.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        d._queue_wait = 0.5
+        await d.submit(event("c2", "ok"))
+        await d.join()
+    finally:
+        await d.close()
+    assert dropped == [["gone"]]
+    assert batches == [["ok"]]

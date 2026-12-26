@@ -471,16 +471,16 @@ async def _on_why_query(bot: Bot, event: Event) -> None:
             await why_query_cmd.finish(render_offline(rows))
             return
     try:
-        from dxkuma_agent.memory.embedding import charge_embedding, embed_meter
+        from dxkuma_agent.memory.embedding import embed_metered
 
-        with embed_meter() as meter:
-            vector = (await er._embedder.embed([query[:200]]))[0]
-        await charge_embedding(
-            er._cost,
-            chat_id=str(inbound.chat),
-            tokens=meter[0],
-            calls=1,
-        )
+        vector = (
+            await embed_metered(
+                er._embedder,
+                [query[:200]],
+                cost=er._cost,
+                chat_id=str(inbound.chat),
+            )
+        )[0]
     except Exception:
         rows = await er._memory.search_text(
             inbound.chat,

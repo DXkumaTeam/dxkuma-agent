@@ -1781,7 +1781,8 @@ async def test_search_memory_forget_during_embed_skips_cost_and_query(
     result = await captured["tools"]["search_memory"].handler({"query": "旧记忆"})
     assert result.get("is_error")
     assert embedder.calls == 1
-    assert cost.calls == 0
+    # 供应商调用已经发生，之后才遗忘不撤销这次费用。
+    assert cost.calls == 1
     assert memory.recalls == 0
 
 
@@ -1864,7 +1865,8 @@ async def test_inject_skills_forget_during_embed_returns_error(
     result = await captured["tools"]["inject_skills"].handler({"query": "旧技能"})
     assert result.get("is_error")
     assert embedder.calls == 1
-    assert cost.calls == 0
+    # embedding 已实际调用；遗忘只阻止后续检索，不回退已发生费用。
+    assert cost.calls == 1
     assert vectors.searches == 0
     assert skills.searches == 0
 
