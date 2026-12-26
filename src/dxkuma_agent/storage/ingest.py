@@ -5,8 +5,11 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import ingest_job
@@ -20,17 +23,26 @@ class SqlIngestJobs:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    async def enqueue(self, round_id: str, chat_id: str, error: str) -> str:
+    async def enqueue(
+        self,
+        round_id: str,
+        chat_id: str,
+        error: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> str:
         job_id = uuid.uuid4().hex
+        stmt = ingest_job.insert().values(
+            id=job_id,
+            round_id=round_id,
+            chat_id=chat_id,
+            last_error=error,
+        )
+        if session is not None:
+            await session.execute(stmt)
+            return job_id
         async with self._db.session() as s:
-            await s.execute(
-                ingest_job.insert().values(
-                    id=job_id,
-                    round_id=round_id,
-                    chat_id=chat_id,
-                    last_error=error,
-                )
-            )
+            await s.execute(stmt)
         return job_id
 
     async def pending(
@@ -65,6 +77,7 @@ class SqlIngestJobs:
             await s.execute(
                 update(ingest_job)
                 .where(ingest_job.c.id == job_id)
+                .where(ingest_job.c.state == "pending")
                 .values(
                     state="ingested",
                     attempts=ingest_job.c.attempts + 1,
@@ -114,9 +127,18 @@ class SqlIngestJobs:
                     ),
                     "updated_at": now,
                 }
-            await s.execute(
-                update(ingest_job).where(ingest_job.c.id == job_id).values(**values)
+            changed = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    update(ingest_job)
+                    .where(ingest_job.c.id == job_id)
+                    .where(ingest_job.c.state == "pending")
+                    .where(ingest_job.c.attempts == int(current[0] or 0))
+                    .values(**values)
+                ),
             )
+            if not changed.rowcount:
+                return
 
     async def take_note(self, chat_id: str) -> str | None:
         async with self._db.session() as s:

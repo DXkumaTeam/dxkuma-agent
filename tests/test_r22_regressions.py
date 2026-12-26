@@ -218,11 +218,14 @@ async def test_ephemeral_scrub_failure_retries_and_cleans_side_effects() -> None
 
     class SideEffects:
         async def execute(self, round, events, tx, *args, **kwargs) -> None:
-            await drive.note_intent(round.chat_id, "SECRET_INTENT")
+            await drive.note_intent(
+                round.chat_id, "SECRET_INTENT", origin_round_id=round.id
+            )
             await callbacks.add(
                 round.chat_id,
                 content="SECRET_CALLBACK",
                 fire_at=datetime.now(UTC) + timedelta(seconds=30),
+                origin_round_id=round.id,
             )
             await tx.commit(
                 CommitPayload(
@@ -523,6 +526,17 @@ def test_legacy_0047_gaps_are_exposed_as_conflicts() -> None:
     residual = hashlib.sha256(b"legacy-residual:base:41:0:0").hexdigest()[:32]
     try:
         with engine.begin() as conn:
+            # 旧版 0047 只建立了 pending_cost_legacy，没有冲突表。
+            conn.exec_driver_sql("DROP TABLE pending_cost_conflict")
+            conn.exec_driver_sql(
+                "CREATE TABLE pending_cost_legacy (task_id VARCHAR(64) NOT NULL, "
+                "charge_key VARCHAR(32) NOT NULL, chat_id VARCHAR(128) NOT NULL "
+                "DEFAULT '', tokens INTEGER NOT NULL DEFAULT 0, "
+                "cache_read INTEGER NOT NULL DEFAULT 0, "
+                "cache_creation INTEGER NOT NULL DEFAULT 0, "
+                "cutoff_at DATETIME, created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL, PRIMARY KEY (task_id, charge_key))"
+            )
             ensure_repair_tables(conn)
             rows = [
                 ("old741append", "c1", None),

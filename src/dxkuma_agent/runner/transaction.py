@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -122,6 +123,40 @@ class RoundTransaction:
         if not ok:
             raise JobInvalidated(self._idempotency_scope or self.round.id)
 
+    def _storage_guard(self):
+        if not self.has_owner:
+            return None
+        owner_check = self._owner_check
+        owner_check_in = self._owner_check_in
+        label = self._idempotency_scope or self.round.id
+
+        async def guard(session: Any) -> None:
+            if owner_check_in is not None:
+                ok = await owner_check_in(session)
+            elif owner_check is not None:
+                ok = await owner_check()
+            else:
+                ok = True
+            if not ok:
+                raise JobInvalidated(label)
+
+        return guard
+
+    @staticmethod
+    async def _guarded_call(
+        method: Callable[..., Awaitable[Any]], *args: Any, guard: Any, **kwargs: Any
+    ) -> Any:
+        if guard is not None:
+            try:
+                params = inspect.signature(method).parameters
+            except TypeError, ValueError:
+                params = {}
+            if "guard" in params or any(
+                item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
+            ):
+                return await method(*args, guard=guard, **kwargs)
+        return await method(*args, **kwargs)
+
     async def check_forget(self) -> None:
         """核对本轮输入绑定的遗忘版本；普通回合无 owner 也必须生效。"""
         if self.forget_version is None:
@@ -159,7 +194,10 @@ class RoundTransaction:
             self.round.sends += 1
             reserved = False
             try:
-                await self.sent_log.reserve(
+                await self.ensure_active()
+                guard = self._storage_guard()
+                await self._guarded_call(
+                    self.sent_log.reserve,
                     key,
                     round_id=self.round.id,
                     chat_id=self.round.chat_id,
@@ -168,6 +206,7 @@ class RoundTransaction:
                     quote_message_id=quote_message_id,
                     job_id=self._idempotency_scope,
                     forget_version=self.forget_version,
+                    guard=guard,
                 )
                 reserved = True
                 # reserve 返回也可能跨过一次 /forget；进入发送阶段前再核对。
@@ -184,6 +223,12 @@ class RoundTransaction:
                 self.round.sends = max(0, self.round.sends - 1)
                 self._index = max(0, self._index - 1)
                 raise
+            except JobInvalidated:
+                if reserved:
+                    await self.sent_log.release(key)
+                self.round.sends = max(0, self.round.sends - 1)
+                self._index = max(0, self._index - 1)
+                raise
             except BaseException:
                 if reserved:
                     await self.sent_log.release(key)
@@ -192,7 +237,15 @@ class RoundTransaction:
         return key
 
     async def sent(self, key: str, message_id: str | None = None) -> None:
-        await self.sent_log.commit(key, message_id, forget_version=self.forget_version)
+        await self.check_owner()
+        guard = self._storage_guard()
+        await self._guarded_call(
+            self.sent_log.commit,
+            key,
+            message_id,
+            forget_version=self.forget_version,
+            guard=guard,
+        )
 
     async def _release(self, key: str) -> bool:
         async with self._lock:

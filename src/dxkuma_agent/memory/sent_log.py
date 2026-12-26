@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class DuplicateSend(RuntimeError):
@@ -109,6 +109,7 @@ class SentLog(Protocol):
         quote_message_id: str | None = None,
         job_id: str | None = None,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> SentRecord: ...
 
     async def commit(
@@ -117,6 +118,7 @@ class SentLog(Protocol):
         message_id: str | None,
         *,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> None: ...
 
     async def release(self, key: str) -> None: ...
@@ -167,7 +169,10 @@ class InMemorySentLog:
         quote_message_id: str | None = None,
         job_id: str | None = None,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> SentRecord:
+        if guard is not None:
+            await guard(None)
         if key in self._rows:
             raise DuplicateSend(key)
         rec = SentRecord(
@@ -189,7 +194,10 @@ class InMemorySentLog:
         message_id: str | None,
         *,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> None:
+        if guard is not None:
+            await guard(None)
         self._rows[key].message_id = message_id
         self._rows[key].delivered = True
 

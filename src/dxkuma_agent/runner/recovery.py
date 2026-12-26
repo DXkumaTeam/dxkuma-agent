@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections import Counter
 from datetime import UTC, datetime
@@ -40,6 +41,7 @@ from dxkuma_agent.storage.tables import round as round_t
 from dxkuma_agent.storage.tables import sent as sent_t
 
 _CORE_ROUND_TABLES = (event_t, fact_t, relation_t, alias_t, knowledge_t, action_t)
+logger = logging.getLogger(__name__)
 
 
 def _utc(value: datetime) -> datetime:
@@ -382,32 +384,39 @@ async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) ->
     claimed: list[tuple[str, str]] = []
     for round_id, chat_id in rows:
         now = datetime.now(UTC)
-        async with db.session() as s:
-            result = cast(
-                "CursorResult[Any]",
-                await s.execute(
-                    round_t.update()
-                    .where(round_t.c.id == round_id)
-                    .where(round_t.c.state.in_(["queued", "running"]))
-                    .where(
-                        or_(
-                            round_t.c.lease_until.is_(None),
-                            round_t.c.lease_until <= now,
+        try:
+            # 认领与持久恢复载体同一事务：ingest 登记失败则回合状态回滚，
+            # 仍保持过期租约，下一轮扫描可以重新认领，不会留下无恢复任务的 failed。
+            async with db.transaction() as s:
+                result = cast(
+                    "CursorResult[Any]",
+                    await s.execute(
+                        round_t.update()
+                        .where(round_t.c.id == round_id)
+                        .where(round_t.c.state.in_(["queued", "running"]))
+                        .where(
+                            or_(
+                                round_t.c.lease_until.is_(None),
+                                round_t.c.lease_until <= now,
+                            )
                         )
-                    )
-                    .values(
-                        state="failed",
-                        closed_at=now,
-                        owner_id=None,
-                        lease_until=None,
-                    )
-                ),
+                        .values(
+                            state="failed",
+                            closed_at=now,
+                            owner_id=None,
+                            lease_until=None,
+                        )
+                    ),
+                )
+                if not result.rowcount:
+                    continue
+                await jobs.enqueue(round_id, chat_id, "stale_round", session=s)
+        except Exception:
+            logger.warning(
+                "stale round recovery failed: round_id=%s", round_id, exc_info=True
             )
-            if not result.rowcount:
-                continue
+            continue
         claimed.append((round_id, chat_id))
-        # 另开会话：SQLite 文件库下嵌套事务会自锁。
-        await jobs.enqueue(round_id, chat_id, "stale_round")
         await audit.write("round_recovered", round_id=round_id, chat_id=chat_id)
     await consume_ingest_jobs(db, audit)
     return len(claimed)

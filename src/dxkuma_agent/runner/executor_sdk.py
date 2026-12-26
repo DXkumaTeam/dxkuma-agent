@@ -536,6 +536,9 @@ class SdkRoundExecutor:
             except RoundForgotten:
                 await tx.release_unsent(key)
                 return fail("会话已遗忘，本轮不再发送")
+            except JobInvalidated:
+                await tx.release_unsent(key)
+                raise
             typing = getattr(sender, "typing", None)
             delay_ms = segment_delay_ms(len(text), energy=energy)
             if delay_ms:
@@ -550,6 +553,9 @@ class SdkRoundExecutor:
             except RoundForgotten:
                 await tx.release_unsent(key)
                 return fail("会话已遗忘，本轮不再发送")
+            except JobInvalidated:
+                await tx.release_unsent(key)
+                raise
             try:
                 message_id = await sender.send(
                     events[0].chat,
@@ -726,6 +732,9 @@ class SdkRoundExecutor:
             except RoundForgotten:
                 await tx.release_unsent(key)
                 return fail("旧消息已撤回，新消息未发：会话已遗忘")
+            except JobInvalidated:
+                await tx.release_unsent(key)
+                raise
             try:
                 message_id = await sender.send(
                     events[0].chat, text, reply_to=rec.quote_message_id
@@ -833,6 +842,7 @@ class SdkRoundExecutor:
                         await tx.release_unsent(key)
                         return fail("会话已遗忘，技能文件未发")
                     except JobInvalidated:
+                        await tx.release_unsent(key)
                         raise
                     except Exception as exc:
                         await tx.send_failed(
@@ -903,6 +913,7 @@ class SdkRoundExecutor:
                         session=s,
                         guard=guard,
                         forget_version=tx.forget_version,
+                        origin_round_id=round.id,
                     )
             except ForgetVersionMismatch:
                 return fail("会话已遗忘，提醒未登记")
@@ -991,6 +1002,7 @@ class SdkRoundExecutor:
                     context_mode=bool(args.get("context_mode", True)),
                     guard=tx.check_owner_in if tx.has_owner else None,
                     forget_version=tx.forget_version,
+                    origin_round_id=round.id,
                 )
             except ForgetVersionMismatch:
                 return fail("会话已遗忘，意图未记录")
@@ -1690,6 +1702,7 @@ class SdkRoundExecutor:
                 await tx.release_unsent(key)
                 return fail("会话已遗忘，贴纸未发")
             except JobInvalidated:
+                await tx.release_unsent(key)
                 raise
             except Exception as exc:
                 await tx.send_failed(key, reason=f"{type(exc).__name__}: {exc}"[:300])

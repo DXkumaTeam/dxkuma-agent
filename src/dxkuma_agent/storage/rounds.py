@@ -61,6 +61,8 @@ class SqlRoundStore:
                     .where(round_t.c.id == round_id)
                     .where(round_t.c.owner_id == owner_id)
                     .where(round_t.c.state.in_(["queued", "running"]))
+                    .where(round_t.c.lease_until.is_not(None))
+                    .where(round_t.c.lease_until > now)
                     .values(
                         lease_until=now + timedelta(seconds=max(0.0, lease_seconds))
                     )
@@ -68,21 +70,27 @@ class SqlRoundStore:
             )
             return bool(result.rowcount)
 
-    async def close(self, r: Round) -> None:
+    async def close(self, r: Round, *, owner_id: str | None = None) -> bool:
+        stmt = round_t.update().where(round_t.c.id == r.id)
+        if owner_id is not None:
+            stmt = stmt.where(round_t.c.owner_id == owner_id)
+            stmt = stmt.where(round_t.c.state.in_(["queued", "running"]))
         async with self._db.session() as s:
-            await s.execute(
-                round_t.update()
-                .where(round_t.c.id == r.id)
-                .values(
-                    state=r.state.value,
-                    committed=r.committed,
-                    braked=r.braked,
-                    degraded=r.degraded,
-                    closed_at=datetime.now(UTC),
-                    owner_id=None,
-                    lease_until=None,
-                )
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    stmt.values(
+                        state=r.state.value,
+                        committed=r.committed,
+                        braked=r.braked,
+                        degraded=r.degraded,
+                        closed_at=datetime.now(UTC),
+                        owner_id=None,
+                        lease_until=None,
+                    )
+                ),
             )
+            return bool(result.rowcount)
 
     async def stale(self, minutes: int = 10) -> list[tuple[str, str]]:
         now = datetime.now(UTC)

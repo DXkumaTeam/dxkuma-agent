@@ -326,6 +326,7 @@ class Settings:
     callback_scan_interval_seconds: float = _float(
         "DXKUMA_CALLBACK_SCAN_INTERVAL_SECONDS", 30.0
     )
+    recovery_interval_seconds: float = _float("DXKUMA_RECOVERY_INTERVAL_SECONDS", 5.0)
     callback_max_attempts: int = _int("DXKUMA_CALLBACK_MAX_ATTEMPTS", 3)
     # 每 chat 待发总数上限，覆盖提醒、委托完成与恢复回投；委托完成优先于提醒；0 不限。
     callback_max_pending_per_chat: int = _int("DXKUMA_CALLBACK_MAX_PENDING_PER_CHAT", 3)
@@ -429,6 +430,8 @@ class Settings:
             raise ValueError("DXKUMA_RESOURCE_ENERGY_SCALE 不能为负")
         if self.resource_interval_seconds <= 0:
             raise ValueError("DXKUMA_RESOURCE_INTERVAL_SECONDS 必须为正")
+        if self.recovery_interval_seconds <= 0:
+            raise ValueError("DXKUMA_RECOVERY_INTERVAL_SECONDS 必须为正")
         if not 0.0 <= self.skill_similarity_threshold <= 1.0:
             raise ValueError(
                 "DXKUMA_SKILL_SIMILARITY_THRESHOLD 须在 [0,1]："

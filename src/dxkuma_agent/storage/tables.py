@@ -329,6 +329,7 @@ callback = Table(
     metadata,
     _pk(),
     _chat(),
+    Column("origin_round_id", String(32)),
     Column("kind", String(32), nullable=False),
     Column("payload", JSONType, nullable=False),
     Column("state", String(16), nullable=False, default="pending"),
@@ -343,6 +344,7 @@ intent = Table(
     metadata,
     _pk(),
     _chat(),
+    Column("origin_round_id", String(32)),
     Column("content", Text, nullable=False),
     Column("fire_at", DateTime(timezone=True)),
     Column("context_mode", Boolean, nullable=False, default=False),
@@ -497,6 +499,22 @@ pending_cost_conflict = Table(
     _created(),
 )
 
+# 迁移来源/修复验证状态；区分旧版 0047 改写过的待账与当前算法可核实的待账。
+pending_cost_meta = Table(
+    "pending_cost_meta",
+    metadata,
+    Column("key", String(64), primary_key=True),
+    Column("value", Text, nullable=False),
+    _updated(),
+)
+pending_cost_verified = Table(
+    "pending_cost_verified",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    _created(),
+)
+
 scheduled_job = Table(
     "scheduled_job",
     metadata,
@@ -623,6 +641,7 @@ delegate_task = Table(
     Column("cost_tokens", Integer),
     Column("cost_cache_read", Integer),
     Column("cost_cache_creation", Integer),
+    Column("cost_settled_at", DateTime(timezone=True)),
     _created(),
     _updated(),
     Index(

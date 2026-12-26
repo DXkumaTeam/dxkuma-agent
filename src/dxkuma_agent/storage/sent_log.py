@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from sqlalchemy import RowMapping, delete, select
 from sqlalchemy.exc import IntegrityError
@@ -38,6 +39,7 @@ class SqlSentLog:
         quote_message_id: str | None = None,
         job_id: str | None = None,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> SentRecord:
         row = sent.insert().values(
             key=key,
@@ -50,6 +52,8 @@ class SqlSentLog:
         )
         try:
             async with self._db.session() as s:
+                if guard is not None:
+                    await guard(s)
                 if forget_version is not None:
                     current = await lock_forget_version(self._db, s, chat_id)
                     # 预留失败必须显式失败，不能返回一个看似正常但未落库的记录。
@@ -81,8 +85,11 @@ class SqlSentLog:
         message_id: str | None,
         *,
         forget_version: int | None = None,
+        guard: Any | None = None,
     ) -> None:
         async with self._db.session() as s:
+            if guard is not None:
+                await guard(s)
             if forget_version is not None:
                 chat_id = (
                     await s.execute(select(sent.c.chat_id).where(sent.c.key == key))

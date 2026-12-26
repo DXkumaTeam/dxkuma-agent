@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dxkuma_agent.memory.embedding import Embedder
+from dxkuma_agent.memory.embedding import Embedder, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.skills import SqlSkills
 
@@ -42,21 +42,30 @@ class SkillWriter:
         *,
         collection: str = "skill",
         threshold: float = 0.85,
+        cost=None,
     ) -> None:
         self._skills = skills
         self._vectors = vectors
         self._embedder = embedder
         self._collection = collection
         self._threshold = threshold
+        self._cost = cost
 
-    async def _embed(self, text: str) -> list[float] | None:
+    async def _embed(self, text: str, *, chat_id: str = "") -> list[float] | None:
         try:
-            return (await self._embedder.embed([text]))[0]
+            return (
+                await embed_metered(
+                    self._embedder,
+                    [text],
+                    cost=self._cost,
+                    chat_id=chat_id,
+                )
+            )[0]
         except Exception:
             return None
 
-    async def write(self, name: str, content: str) -> str:
-        vector = await self._embed(skill_text(name, content))
+    async def write(self, name: str, content: str, *, chat_id: str = "") -> str:
+        vector = await self._embed(skill_text(name, content), chat_id=chat_id)
         if vector is None:
             await self._skills.upsert(name, content)
             return name
@@ -69,16 +78,23 @@ class SkillWriter:
             target = await self._skills.get_by_id(hits[0].id)
         if target is None:
             skill_id = await self._skills.upsert(name, content)
-            await self._index(skill_id, name, content)
+            await self._index(skill_id, name, content, chat_id=chat_id)
             return name
         existing_name, existing_content = target
         merged = merge_skill(existing_content, content)
         await self._skills.update_by_id(hits[0].id, merged)
-        await self._index(hits[0].id, existing_name, merged)
+        await self._index(hits[0].id, existing_name, merged, chat_id=chat_id)
         return existing_name
 
-    async def _index(self, skill_id: str, name: str, content: str) -> None:
-        vector = await self._embed(skill_text(name, content))
+    async def _index(
+        self,
+        skill_id: str,
+        name: str,
+        content: str,
+        *,
+        chat_id: str = "",
+    ) -> None:
+        vector = await self._embed(skill_text(name, content), chat_id=chat_id)
         if vector is None:
             return
         try:

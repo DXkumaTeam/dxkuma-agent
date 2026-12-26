@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dxkuma_agent.storage.cost import POOLS, DelegateGeneration
+from dxkuma_agent.storage.cost import POOLS, DelegateGeneration, LegacyDispute
 
 LABELS = {
     "reply": "回复",
@@ -22,6 +22,7 @@ def render(
     tokens: dict[str, int] | None = None,
     cache: tuple[int, int, int] | None = None,
     delegate_generations: list[DelegateGeneration] | None = None,
+    legacy_disputes: list[LegacyDispute] | None = None,
 ) -> str:
     tokens = tokens or {}
     lines = ["今日各池用量（次 / tokens）："]
@@ -51,5 +52,24 @@ def render(
                 f"- {row['task_id']}：{row['amount']:g} 次 / "
                 f"{row['tokens']} tokens / "
                 f"缓存读 {row['cache_read']} / 写 {row['cache_creation']}"
+            )
+    if legacy_disputes:
+        lines.append("历史待账争议（余额不可核销，未计入正常结算）：")
+        for row in legacy_disputes:
+            pending = row.get("pending")
+            pending_text = (
+                f"待账 {pending[0]}/{pending[1]}/{pending[2]}"
+                if pending is not None
+                else "待账已无余量"
+            )
+            if row.get("whole_charge"):
+                scope = "整条待账争议"
+            elif row.get("event_keys"):
+                scope = f"{len(row['event_keys'])} 条事件争议"
+            else:
+                scope = row.get("charge_key") or "整任务"
+            lines.append(
+                f"- {row['task_id']}（{row['charge_key'] or '整任务'}，"
+                f"{scope}）：{pending_text}；原因 {row.get('reason') or 'legacy'}"
             )
     return "\n".join(lines)

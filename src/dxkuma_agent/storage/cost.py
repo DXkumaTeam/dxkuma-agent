@@ -16,6 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
 from dxkuma_agent.storage.tables import cost as cost_t
+from dxkuma_agent.storage.tables import delegate_task as delegate_t
+from dxkuma_agent.storage.tables import pending_cost as pending_t
+from dxkuma_agent.storage.tables import pending_cost_conflict as conflict_t
 
 
 class DelegateGeneration(TypedDict):
@@ -24,6 +27,17 @@ class DelegateGeneration(TypedDict):
     tokens: int
     cache_read: int
     cache_creation: int
+
+
+class LegacyDispute(TypedDict):
+    task_id: str
+    chat_id: str | None
+    charge_key: str
+    event_keys: list[str]
+    whole_charge: bool
+    pending: list[int] | None
+    reason: str
+    paid_tokens: int
 
 
 POOLS = (
@@ -274,6 +288,79 @@ class SqlCost:
             }
             for row in rows
         ]
+
+    async def legacy_disputes(
+        self, *, chat_id: str | None = None
+    ) -> list[LegacyDispute]:
+        """历史余额不可核销的争议记录，供 /cost 与结算方识别可信度。"""
+        query = (
+            select(
+                conflict_t.c.task_id,
+                conflict_t.c.charge_key,
+                conflict_t.c.event_key,
+                conflict_t.c.detail,
+                pending_t.c.tokens.label("pending_tokens"),
+                pending_t.c.cache_read.label("pending_read"),
+                pending_t.c.cache_creation.label("pending_creation"),
+                delegate_t.c.chat_id.label("chat_id"),
+            )
+            .select_from(
+                conflict_t.outerjoin(
+                    pending_t,
+                    (pending_t.c.task_id == conflict_t.c.task_id)
+                    & (pending_t.c.charge_key == conflict_t.c.charge_key),
+                ).outerjoin(delegate_t, delegate_t.c.id == conflict_t.c.task_id)
+            )
+            .where(conflict_t.c.kind == "legacy_balance_unverifiable")
+            .order_by(
+                conflict_t.c.created_at, conflict_t.c.task_id, conflict_t.c.charge_key
+            )
+        )
+        if chat_id is not None:
+            query = query.where(delegate_t.c.chat_id == chat_id)
+        grouped: dict[tuple[str, str], LegacyDispute] = {}
+        async with self._db.session() as s:
+            rows = (await s.execute(query)).mappings().all()
+        for row in rows:
+            key = (str(row["task_id"]), str(row["charge_key"]))
+            item = grouped.get(key)
+            if item is None:
+                detail = row["detail"]
+                reason = ""
+                paid_tokens = 0
+                if isinstance(detail, dict):
+                    reason = str(detail.get("reason") or "")
+                    paid = detail.get("paid_costs")
+                    if isinstance(paid, list):
+                        paid_tokens = sum(
+                            int(part.get("tokens") or 0)
+                            for part in paid
+                            if isinstance(part, dict)
+                        )
+                pending = None
+                if row["pending_tokens"] is not None:
+                    pending = [
+                        int(row["pending_tokens"] or 0),
+                        int(row["pending_read"] or 0),
+                        int(row["pending_creation"] or 0),
+                    ]
+                item: LegacyDispute = {
+                    "task_id": key[0],
+                    "chat_id": str(row["chat_id"]) if row["chat_id"] else None,
+                    "charge_key": key[1],
+                    "event_keys": [],
+                    "whole_charge": False,
+                    "pending": pending,
+                    "reason": reason,
+                    "paid_tokens": paid_tokens,
+                }
+                grouped[key] = item
+            event_key = row["event_key"]
+            if event_key is None:
+                item["whole_charge"] = True
+            elif str(event_key) not in item["event_keys"]:
+                item["event_keys"].append(str(event_key))
+        return list(grouped.values())
 
     async def over(self, pool: str, cap: int) -> bool:
         return cap > 0 and await self.weighted(pool) >= cap

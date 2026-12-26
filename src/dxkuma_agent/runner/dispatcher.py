@@ -218,16 +218,25 @@ class Dispatcher:
         return bool(slot and any(not e.is_bot for e in slot.pending))
 
     def drain_pending(self, chat_id: str) -> list[InboundEvent]:
-        """取走已到但尚未成批的事件（已读延迟窗内并入当前批）。"""
+        """取走尚未过期且未成批的事件（已读延迟窗内并入当前批）。"""
         slot = self._slots.get(chat_id)
         if slot is None:
             return []
+        now = asyncio.get_running_loop().time()
+        expired = self._pop_expired(slot, now)
+        if expired and self._on_timeout is not None:
+            self._spawn(self._timed_out(expired, "timeout"))
         events = list(slot.pending)
         slot.pending = []
         for event in events:
             slot.deadlines.pop(id(event), None)
         if not slot.pending:
             self._cancel_expiry(slot)
+            if not slot.running:
+                if slot.timer is not None and slot.timer.done():
+                    slot.timer = None
+                if slot.timer is None and self._slots.get(chat_id) is slot:
+                    self._slots.pop(chat_id, None)
         return events
 
     async def _debounced(self, chat_id: str) -> None:

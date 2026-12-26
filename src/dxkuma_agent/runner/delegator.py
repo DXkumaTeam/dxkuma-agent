@@ -10,7 +10,7 @@ import logging
 import os
 import tempfile
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -51,11 +51,13 @@ DELEGATE_PERSIST_BUDGET_SECONDS = 1.0
 DELEGATE_COMPENSATION_WAIT_SECONDS = 2.0
 DELEGATE_CLEANUP_WAIT_SECONDS = 0.5
 DELEGATE_FINISH_WAIT_SECONDS = 1.0
-DELEGATE_INNER_STOP_WAIT_SECONDS = (
+# 停止收尾的固定总上界：覆盖一次 5s 停止租约保留与终态持久化预算。
+DELEGATE_INNER_STOP_WAIT_SECONDS = max(
+    9.0,
     DELEGATE_PERSIST_BUDGET_SECONDS
     + DELEGATE_CLEANUP_WAIT_SECONDS
     + DELEGATE_FINISH_WAIT_SECONDS
-    + DELEGATE_COMPENSATION_WAIT_SECONDS
+    + DELEGATE_COMPENSATION_WAIT_SECONDS,
 )
 
 # 每次执行以持久化 task_id 作为代次；旧执行器失租后仍可能停止收尾，
@@ -690,6 +692,7 @@ class Delegator:
         self._locks: dict[str, asyncio.Lock] = {}
         self._late_tasks: set[asyncio.Task[None]] = set()
         self._unpersisted_pending = _UNPERSISTED_PENDING
+        self._pending_files: dict[str, set[Path]] = {}
         self._instance_id = uuid.uuid4().hex
         self._outbox_dir = self._resolve_outbox_dir(outbox_dir)
 
@@ -749,7 +752,7 @@ class Delegator:
         fallback_at: datetime | None,
         *,
         charge_key: str = "base",
-    ) -> None:
+    ) -> Path | None:
         tmp: Path | None = None
         try:
             self._outbox_dir.mkdir(parents=True, exist_ok=True)
@@ -791,23 +794,85 @@ class Delegator:
                     os.fsync(dir_fd)
                 finally:
                     os.close(dir_fd)
+            return path
         except Exception:
             if tmp is not None:
                 with suppress(Exception):
                     tmp.unlink(missing_ok=True)
             logger.warning("delegate cost outbox write failed: task_id=%s", task_id)
+            return None
 
     def _clear_outbox(self, task_id: str, charge_key: str = "base") -> None:
         with suppress(Exception):
             for path in self._outbox_paths(task_id, charge_key):
                 path.unlink(missing_ok=True)
 
+    @staticmethod
+    def _clear_outbox_paths(paths: Iterable[Path]) -> None:
+        with suppress(Exception):
+            for path in paths:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _event_identity(event: dict[str, Any]) -> str:
+        at = event.get("incurred_at")
+        if isinstance(at, datetime):
+            at_value = (
+                at.astimezone(UTC).isoformat()
+                if at.tzinfo
+                else at.replace(tzinfo=UTC).isoformat()
+            )
+        else:
+            at_value = str(at)
+        return (
+            f"{int(event.get('tokens') or 0)}:"
+            f"{int(event.get('cache_read') or 0)}:"
+            f"{int(event.get('cache_creation') or 0)}:{at_value}"
+        )
+
+    @classmethod
+    def _merge_outbox_events(
+        cls, existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        merged = [dict(event) for event in existing]
+        by_key = {str(event.get("event_key") or "base"): event for event in merged}
+        changed = False
+        for event in incoming:
+            key = str(event.get("event_key") or "base")
+            previous = by_key.get(key)
+            if previous is None:
+                merged.append(dict(event))
+                by_key[key] = merged[-1]
+                changed = True
+                continue
+            if cls._event_identity(previous) == cls._event_identity(event):
+                continue
+            # 同键金额/发生时间不一致时不能静默丢弃；派生稳定新键保留两份事实。
+            digest = hashlib.sha256(
+                f"{key}:{cls._event_identity(event)}".encode()
+            ).hexdigest()[:24]
+            new_key = f"dup:{digest}"
+            while new_key in by_key and cls._event_identity(
+                by_key[new_key]
+            ) != cls._event_identity(event):
+                digest = hashlib.sha256(f"{new_key}:{key}".encode()).hexdigest()[:24]
+                new_key = f"dup:{digest}"
+            if new_key not in by_key:
+                clone = dict(event)
+                clone["event_key"] = new_key
+                merged.append(clone)
+                by_key[new_key] = clone
+                changed = True
+        return merged, changed
+
     def _read_outbox(
         self,
-    ) -> list[tuple[str, str, list[dict[str, Any]], datetime | None, str]]:
+    ) -> list[tuple[str, str, list[dict[str, Any]], datetime | None, str, Path]]:
         if not self._outbox_dir.is_dir():
             return []
-        result: list[tuple[str, str, list[dict[str, Any]], datetime | None, str]] = []
+        result: list[
+            tuple[str, str, list[dict[str, Any]], datetime | None, str, Path]
+        ] = []
         for path in sorted(self._outbox_dir.glob("*.json")):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
@@ -832,7 +897,9 @@ class Delegator:
                         }
                     )
                 if task_id and chat_id and events:
-                    result.append((task_id, chat_id, events, fallback_at, charge_key))
+                    result.append(
+                        (task_id, chat_id, events, fallback_at, charge_key, path)
+                    )
             except Exception:
                 continue
         return result
@@ -844,10 +911,12 @@ class Delegator:
             events,
             fallback_at,
             charge_key,
+            path,
         ) in self._read_outbox():
             if chat_id is not None and record_chat != chat_id:
                 continue
             key = self._pending_key(task_id, charge_key)
+            self._pending_files.setdefault(key, set()).add(path)
             existing = self._unpersisted_pending.get(key)
             if existing is None:
                 self._unpersisted_pending[key] = (
@@ -857,13 +926,7 @@ class Delegator:
                     charge_key,
                 )
             else:
-                merged = list(existing[1])
-                seen = {str(ev.get("event_key") or "base") for ev in merged}
-                for event in events:
-                    event_key = str(event.get("event_key") or "base")
-                    if event_key not in seen:
-                        merged.append(event)
-                        seen.add(event_key)
+                merged, _ = self._merge_outbox_events(list(existing[1]), events)
                 self._unpersisted_pending[key] = (
                     record_chat,
                     merged,
@@ -1011,6 +1074,16 @@ class Delegator:
         if entries:
             for snapshot in entries:
                 charge_key = str(snapshot["charge_key"])
+                disputer = getattr(self._db, "legacy_disputed_keys", None)
+                disputed = (
+                    await disputer(task_id, charge_key, session=session)
+                    if callable(disputer)
+                    else None
+                )
+                if disputed is not None and disputed[0]:
+                    # 整条待账争议未核销：保留台账，不把不可信残量写入正式成本。
+                    continue
+                disputed_keys: set[str] = disputed[1] if disputed is not None else set()
                 initial = self._pending_cost_values(snapshot) or (0, 0, 0)
                 fallback_at = (
                     snapshot.get("incurred_at")
@@ -1071,9 +1144,12 @@ class Delegator:
                     return True
 
                 for event in events:
+                    event_key = str(event["event_key"])
+                    if event_key in disputed_keys:
+                        continue
                     if not await pay(event):
                         return False
-                    covered_keys.add(str(event["event_key"]))
+                    covered_keys.add(event_key)
                 # 成本写入可能阻塞；写完后锁住聚合行并吸收等待期间追加的
                 # 增量事件，逐事件用稳定成本键再次写入后再清账。
                 latest = await self._db.lock_pending_entry(
@@ -1107,7 +1183,7 @@ class Delegator:
                             )
                         for event in latest_events:
                             event_key = str(event["event_key"])
-                            if event_key in covered_keys:
+                            if event_key in covered_keys or event_key in disputed_keys:
                                 continue
                             if not await pay(event):
                                 return False
@@ -1130,12 +1206,25 @@ class Delegator:
                                 "cache_creation": latest_values[2],
                                 "incurred_at": latest.get("incurred_at") or fallback_at,
                             }
-                            if not await pay(latest_canonical):
+                            if latest_key in disputed_keys:
+                                pass
+                            elif not await pay(latest_canonical):
                                 return False
-                            covered_keys.add(latest_key)
-                await self._db.clear_pending_charge(
-                    task_id, charge_key, session=session
-                )
+                            else:
+                                covered_keys.add(latest_key)
+                if disputed is not None:
+                    settled = covered_keys - disputed_keys
+                    if settled:
+                        await self._db.clear_pending_events(
+                            task_id,
+                            charge_key,
+                            settled,
+                            session=session,
+                        )
+                else:
+                    await self._db.clear_pending_charge(
+                        task_id, charge_key, session=session
+                    )
             return True
         values = self._pending_cost_values(row)
         if values is None:
@@ -1237,15 +1326,18 @@ class Delegator:
                 if pending_charge_key == "base"
                 else pending_key.rsplit(":", 1)[0]
             )
+            source_paths = set(self._pending_files.get(pending_key, ()))
             if await self._persist_pending_usage(
                 pending_chat,
                 pending_task_id,
                 pending_events,
                 pending_at,
                 charge_key=pending_charge_key,
+                source_paths=source_paths,
             ):
                 self._unpersisted_pending.pop(pending_key, None)
-                self._clear_outbox(pending_task_id, pending_charge_key)
+                self._pending_files.pop(pending_key, None)
+                self._clear_outbox_paths(source_paths)
                 row = await self._db.by_id(pending_task_id)
                 if row is not None and row["state"] == "running":
                     totals = (
@@ -1267,6 +1359,7 @@ class Delegator:
                         result=None,
                         owner_id=row.get("owner_id"),
                         chat_id=pending_chat,
+                        cost_key=pending_charge_key,
                         cost_events=pending_events,
                         cost_incurred_at=pending_at,
                         **_cost_columns(totals if any(totals) else None),
@@ -1415,16 +1508,23 @@ class Delegator:
         self, task_id: str, chat_id: str
     ) -> CancelStatus | None:
         self._load_outbox(chat_id)
-        unpersisted = self._unpersisted_pending.get(task_id)
+        pending_key = (
+            task_id
+            if task_id in self._unpersisted_pending
+            else self._pending_key(task_id, "late")
+        )
+        unpersisted = self._unpersisted_pending.get(pending_key)
         if unpersisted is None:
             return None
         pending_chat, pending_events, pending_at, pending_charge_key = unpersisted
+        source_paths = set(self._pending_files.get(pending_key, ()))
         if not await self._persist_pending_usage(
             pending_chat,
             task_id,
             pending_events,
             pending_at,
             charge_key=pending_charge_key,
+            source_paths=source_paths,
         ):
             return CancelStatus.TIMEOUT
         totals = (
@@ -1441,14 +1541,16 @@ class Delegator:
                 result=None,
                 owner_id=owner_id,
                 chat_id=chat_id,
+                cost_key=pending_charge_key,
                 cost_events=pending_events,
                 cost_incurred_at=pending_at,
                 **_cost_columns(totals if any(totals) else None),
             )
         except BaseException:
             return CancelStatus.TIMEOUT
-        self._unpersisted_pending.pop(task_id, None)
-        self._clear_outbox(task_id, pending_charge_key)
+        self._unpersisted_pending.pop(pending_key, None)
+        self._pending_files.pop(pending_key, None)
+        self._clear_outbox_paths(source_paths)
         row = await self._db.by_id(task_id)
         return _status_for_state(row["state"] if row else None)
 
@@ -1629,9 +1731,11 @@ class Delegator:
         )
         lost_wait = asyncio.create_task(lost.wait())
         stop_sent = False
+        inner_settled = False
+        inner_budget = DELEGATE_INNER_STOP_WAIT_SECONDS
 
         async def stop_inner() -> None:
-            nonlocal stop_sent
+            nonlocal stop_sent, inner_settled
             stop_decided.set()
             if not inner.done():
                 inner.cancel()
@@ -1642,6 +1746,13 @@ class Delegator:
                     asyncio.create_task(self._request_stop(task_id)),
                     DELEGATE_CANCEL_WAIT_SECONDS,
                 )
+            if not inner.done():
+                # 内层即使吞掉取消也必须在固定预算内结束，不能无限 shield 等待。
+                await _wait_task_bounded(inner, inner_budget)
+            inner_settled = True
+            if inner.done() and not inner.cancelled():
+                with suppress(BaseException):
+                    inner.exception()
 
         try:
             try:
@@ -1653,30 +1764,24 @@ class Delegator:
             else:
                 if lost.is_set() and not inner.done():
                     await stop_inner()
-            while not inner.done():
-                try:
-                    await asyncio.shield(inner)
-                except asyncio.CancelledError:
-                    await stop_inner()
-                except BaseException:
-                    if inner.done():
-                        break
         finally:
             try:
                 lost_wait.cancel()
                 await _wait_task_bounded(lost_wait, 1.0)
-                if not inner.done():
+                if not inner.done() and not inner_settled:
                     await stop_inner()
-                    inner_budget = (
-                        DELEGATE_PERSIST_BUDGET_SECONDS
-                        + DELEGATE_CLEANUP_WAIT_SECONDS
-                        + DELEGATE_FINISH_WAIT_SECONDS
-                        + DELEGATE_COMPENSATION_WAIT_SECONDS
-                    )
-                    await _wait_task_bounded(inner, inner_budget)
-                elif not inner.cancelled():
+                elif inner.done() and not inner.cancelled():
                     with suppress(BaseException):
                         inner.exception()
+                if not inner.done():
+                    # 不配合取消的内层不得拖住委托生命周期；后台结束后收回异常。
+                    def _collect(task: asyncio.Task[None]) -> None:
+                        if task.cancelled():
+                            return
+                        with suppress(BaseException):
+                            task.exception()
+
+                    inner.add_done_callback(_collect)
             finally:
                 heartbeat.cancel()
                 await _wait_task_bounded(heartbeat, 1.0)
@@ -2058,6 +2163,7 @@ class Delegator:
         fallback_at: datetime | None = None,
         *,
         charge_key: str = "base",
+        source_paths: Iterable[Path] = (),
     ) -> bool:
         if not events:
             return False
@@ -2171,7 +2277,8 @@ class Delegator:
                     except BaseException:
                         persisted = False
         if persisted:
-            self._clear_outbox(task_id, charge_key)
+            # 只清理本次实际消费的文件；并发新增的同任务增量文件必须保留。
+            self._clear_outbox_paths(tuple(source_paths))
             return True
         # 数据库整体不可写时，本地磁盘 outbox 是跨进程恢复的独立事实载体。
         self._write_outbox(chat_id, task_id, normalized, at, charge_key=charge_key)

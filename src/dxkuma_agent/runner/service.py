@@ -9,6 +9,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -94,7 +95,6 @@ from dxkuma_agent.storage.presence import SqlPresence
 from dxkuma_agent.storage.retention_cleanup import (
     delete_side_effects,
     round_side_effects_to_remove,
-    snapshot_side_effect_ids,
 )
 from dxkuma_agent.storage.rounds import ROUND_LEASE_SECONDS
 from dxkuma_agent.storage.schedule import SqlSchedule
@@ -135,6 +135,10 @@ class _OwnerGuard:
     token: str | None = None
 
 
+_RUN_ROUND_IDS: ContextVar[list[str] | None] = ContextVar(
+    "dxkuma_run_round_ids", default=None
+)
+
 _TERMINAL_CALLBACK_STATES = frozenset({"dead", "cancelled", "done", "delivered"})
 PENDING_COMPLETION_TTL_SECONDS = 3600.0
 PENDING_COMPLETION_MAX = 256
@@ -162,7 +166,7 @@ class RoundStore(Protocol):
         lease_seconds: float = ...,
     ) -> None: ...
 
-    async def close(self, r: Round) -> None: ...
+    async def close(self, r: Round, *, owner_id: str | None = None) -> object: ...
 
 
 class RoundService:
@@ -1560,6 +1564,54 @@ class RoundService:
         owner_token: str | None = None,
         linger_claim: tuple[str, str] | None = None,
     ) -> RunOutcome:
+        # 心跳生命周期绑定到本轮 _run，而不是可能长期存活的外层驱动任务；
+        # 即使本轮异常退出或取消也必须停止续租，过期后才可被恢复器认领。
+        round_ids: list[str] = []
+        token = _RUN_ROUND_IDS.set(round_ids)
+        try:
+            return await self._run_inner(
+                batch,
+                chat,
+                actor,
+                kind,
+                path,
+                round_trigger=round_trigger,
+                skip_delay=skip_delay,
+                light=light,
+                intents=intents,
+                extra=extra,
+                energy_boost=energy_boost,
+                idempotency_scope=idempotency_scope,
+                owner_check=owner_check,
+                owner_check_in=owner_check_in,
+                owner_token=owner_token,
+                linger_claim=linger_claim,
+            )
+        finally:
+            _RUN_ROUND_IDS.reset(token)
+            for round_id in round_ids:
+                await self._stop_round_heartbeat(round_id)
+
+    async def _run_inner(
+        self,
+        batch: Batch,
+        chat: ChatKey,
+        actor: str,
+        kind: GateKind | None,
+        path: TriggerPath,
+        *,
+        round_trigger: TriggerKind,
+        skip_delay: bool,
+        light: bool = False,
+        intents: list | None = None,
+        extra: str | None = None,
+        energy_boost: float = 0.0,
+        idempotency_scope: str | None = None,
+        owner_check: Callable[[], Awaitable[bool]] | None = None,
+        owner_check_in: Callable[[AsyncSession], Awaitable[bool]] | None = None,
+        owner_token: str | None = None,
+        linger_claim: tuple[str, str] | None = None,
+    ) -> RunOutcome:
         if self._db is not None:
             await self._bind_batch_forget(batch, chat)
             if not batch.events:
@@ -1654,22 +1706,64 @@ class RoundService:
             ]
         pipeline.enter(Phase.ASSEMBLE)
         rnd = Round(chat_id=batch.chat_id, trigger=round_trigger)
+        base_owner_check = owner_check
+        base_owner_check_in = owner_check_in
+        round_guard_enabled = self._db is not None and self._round_store is not None
+
+        def _round_row_owned(row: Any) -> bool:
+            if row is None:
+                return True
+            if str(row["state"]) not in ("queued", "running"):
+                return False
+            owner = row.get("owner_id") if hasattr(row, "get") else row["owner_id"]
+            if owner is not None and str(owner) != self._owner_id:
+                return False
+            lease = (
+                row.get("lease_until") if hasattr(row, "get") else row["lease_until"]
+            )
+            if lease is not None:
+                if isinstance(lease, datetime) and lease.tzinfo is None:
+                    lease = lease.replace(tzinfo=UTC)
+                if isinstance(lease, datetime) and lease <= datetime.now(UTC):
+                    return False
+            return True
+
+        async def _round_owned(session: AsyncSession | None = None) -> bool:
+            if not round_guard_enabled:
+                return True
+            assert self._db is not None
+            stmt = select(
+                round_t.c.state, round_t.c.owner_id, round_t.c.lease_until
+            ).where(round_t.c.id == rnd.id)
+            if session is not None:
+                stmt = stmt.with_for_update()
+                row = (await session.execute(stmt)).mappings().first()
+            else:
+                async with self._db.session() as s:
+                    row = (await s.execute(stmt)).mappings().first()
+            return _round_row_owned(dict(row) if row is not None else None)
 
         async def _owner_ok() -> bool:
-            if owner_check is not None:
-                return await owner_check()
+            if not await _round_owned():
+                return False
+            if base_owner_check is not None:
+                return await base_owner_check()
             return True
 
         async def _owner_ok_in(session: AsyncSession) -> bool:
-            if owner_check_in is not None:
-                return await owner_check_in(session)
-            if owner_check is not None:
-                return await owner_check()
+            if not await _round_owned(session):
+                return False
+            if base_owner_check_in is not None:
+                return await base_owner_check_in(session)
+            if base_owner_check is not None:
+                return await base_owner_check()
             return True
 
         owner_guard = (
             _OwnerGuard(_owner_ok, _owner_ok_in)
-            if owner_check is not None or owner_check_in is not None
+            if round_guard_enabled
+            or base_owner_check is not None
+            or base_owner_check_in is not None
             else None
         )
         tx = RoundTransaction(
@@ -1678,8 +1772,8 @@ class RoundService:
             self._audit,
             max_sends=self._max_sends,
             idempotency_scope=idempotency_scope,
-            owner_check=owner_check,
-            owner_check_in=owner_check_in,
+            owner_check=_owner_ok,
+            owner_check_in=_owner_ok_in,
         )
         tx.db = self._db
         tx.forget_version = forget_version_start
@@ -1774,23 +1868,18 @@ class RoundService:
                 await self._stop_round_heartbeat(rnd.id)
                 if self._round_store:
                     with suppress(Exception):
-                        await self._round_store.close(rnd)
+                        await self._close_owned_round(rnd)
                 return RunOutcome(
                     committed=False,
                     persist_required=True,
                     persisted=False,
                 )
         executor_failed = False
+        ownership_lost = False
         if not forgotten and self._db is not None and forget_version_start is not None:
             forgotten = (
                 await forget_version(self._db, rnd.chat_id) != forget_version_start
             )
-        side_effects_before: set[tuple[str, str]] | None = None
-        if self._db is not None and retention == "ephemeral":
-            with suppress(Exception):
-                side_effects_before = await snapshot_side_effect_ids(
-                    self._db, rnd.chat_id
-                )
         if not forgotten:
             try:
                 async with asyncio.timeout(self._wall_seconds):
@@ -1802,8 +1891,17 @@ class RoundService:
                 await tx.degrade("wall_clock")
             except Exception as exc:
                 executor_failed = True
+                if isinstance(exc, JobInvalidated):
+                    ownership_lost = True
                 await tx.degrade(f"executor:{type(exc).__name__}: {exc}"[:300])
         executor_failed = executor_failed or tx.interrupted
+        if (
+            owner_guard is not None
+            and not ownership_lost
+            and not await owner_guard.check()
+        ):
+            # 租约/持有权失效后不得再归档、推进主动性或写决策副作用。
+            ownership_lost = True
         if rnd.tokens or rnd.cache_read or rnd.cache_creation:
             if self._cost is not None:
                 await self._cost.add(
@@ -1845,7 +1943,7 @@ class RoundService:
             addressed=sorted(addressed),
             skipped=sorted(skipped),
         )
-        if self._presence:
+        if self._presence and not ownership_lost:
             for r in delivered_records:
                 if r.expects_reply and r.message_id:
                     await self._presence.add_unanswered(rnd.chat_id, r.message_id)
@@ -1872,7 +1970,6 @@ class RoundService:
             and pre_outcome.records_completion
         )
         recorded_completion = False
-        ownership_lost = False
         pending_recovery = (
             JobRecovery(
                 job_id=idempotency_scope,
@@ -2122,6 +2219,14 @@ class RoundService:
             forgotten = (
                 await forget_version(self._db, rnd.chat_id) != forget_version_start
             )
+        archive_incomplete = False
+        if (
+            round_guard_enabled
+            and not ownership_lost
+            and not superseded
+            and not await _round_owned()
+        ):
+            ownership_lost = True
         if (
             self._db
             and not ephemeral
@@ -2164,6 +2269,15 @@ class RoundService:
                 )
                 for i, s in enumerate(tx.payload.sent if tx.payload else [])
             ]
+
+            async def _archive_version_changed() -> bool:
+                db = self._db
+                assert db is not None
+                return (
+                    forget_version_start is not None
+                    and await forget_version(db, rnd.chat_id) != forget_version_start
+                )
+
             try:
                 archived = await write_archive(
                     self._db,
@@ -2175,17 +2289,25 @@ class RoundService:
                     forget_version=forget_version_start,
                     cost=self._cost,
                 )
-                if entries and archived == 0:
-                    # 版本不符时 write_archive 提前返回 0；写入达失败阈值时
-                    # 也返回实际新增数 0，二者不能都当成已遗忘。
-                    forgotten = (
-                        True
-                        if forget_version_start is None
-                        else await forget_version(self._db, rnd.chat_id)
-                        != forget_version_start
-                    )
+                if entries and archived < len(entries):
+                    # 版本不符时提前返回 0；达失败阈值时只吞异常仍返回实际
+                    # 新增数。核心已提交而归档不全必须登记恢复补写。
+                    if await _archive_version_changed():
+                        forgotten = True
+                    else:
+                        archive_incomplete = True
             except Exception as exc:
+                if await _archive_version_changed():
+                    forgotten = True
+                elif entries:
+                    archive_incomplete = True
                 await tx.degrade(f"archive:{type(exc).__name__}: {exc}"[:300])
+        if (
+            owner_guard is not None
+            and not ownership_lost
+            and not await owner_guard.check()
+        ):
+            ownership_lost = True
         if self._drive and delivered_records and not ownership_lost and not forgotten:
             expects_reply = any(r.expects_reply for r in delivered_records)
             if expects_reply:
@@ -2245,7 +2367,7 @@ class RoundService:
                     actor,
                     affect,
                     delivered_records,
-                    owner_check=owner_check,
+                    owner_check=_owner_ok,
                     linger_claim=linger_claim,
                 )
             await self._maybe_touch_slow(chat, delivered_records)
@@ -2275,21 +2397,44 @@ class RoundService:
                 ),
                 guard=owner_guard.check_in if owner_guard is not None else None,
             )
+        recover_reason: str | None = None
+        if self._db is not None and not ownership_lost:
+            if ephemeral:
+                recover_reason = "ephemeral_cleanup"
+            elif (
+                rnd.committed
+                and persist_required
+                and not written
+                and idempotency_scope is None
+            ):
+                recover_reason = "write_failed"
+            elif archive_incomplete:
+                recover_reason = "archive_incomplete"
+            elif not rnd.committed and persists(retention, bool(delivered_records)):
+                recover_reason = "no_commit"
+        jobs = None
+        job_id: str | None = None
+        if self._db is not None and recover_reason is not None:
+            from dxkuma_agent.storage.ingest import SqlIngestJobs
+
+            jobs = SqlIngestJobs(self._db)
+            # 清理/收尾前先持久登记恢复载体：关闭后取消也能被运行期消费者接手。
+            with suppress(Exception):
+                job_id = await jobs.enqueue(rnd.id, rnd.chat_id, recover_reason)
         await tx.close(braked=rnd.braked)
         await self._stop_round_heartbeat(rnd.id)
-        if self._round_store and not superseded:
-            await self._round_store.close(rnd)
+        if self._round_store and not superseded and not ownership_lost:
+            with suppress(Exception):
+                await self._close_owned_round(rnd)
         ephemeral_cleanup_failed = False
+        ephemeral_error_type = "RuntimeError"
         if ephemeral:
             # 未接话的过后即焚输入不留在持久审计 ACK、意图或 Callback 里；
-            # 任一步失败都登记恢复作业重试，不能吞掉后让原文永久残留。
+            # 任一步失败由预登记恢复作业重试，取消也留下 pending 作业。
             try:
                 if self._db is not None:
                     ids = await round_side_effects_to_remove(
-                        self._db,
-                        rnd.id,
-                        rnd.chat_id,
-                        before=side_effects_before,
+                        self._db, rnd.id, rnd.chat_id
                     )
                     await delete_side_effects(self._db, rnd.chat_id, ids)
                 scrub = getattr(self._audit, "scrub_transcript", None)
@@ -2300,57 +2445,58 @@ class RoundService:
                         await scrub_round_transcript(s, rnd.id, rnd.chat_id)
             except Exception as exc:
                 ephemeral_cleanup_failed = True
+                ephemeral_error_type = type(exc).__name__
                 with suppress(Exception):
                     await self._audit.write(
                         "ephemeral_cleanup_failed",
                         round_id=rnd.id,
                         chat_id=rnd.chat_id,
-                        error_type=type(exc).__name__,
+                        error_type=ephemeral_error_type,
                     )
-        if self._db is not None and not ownership_lost:
-            recover_needed = ephemeral_cleanup_failed or (
-                not forgotten
-                and (
-                    (
-                        rnd.committed
-                        and persist_required
-                        and not written
-                        and idempotency_scope is None
-                    )
-                    or (
-                        not rnd.committed
-                        and persists(retention, bool(delivered_records))
-                    )
-                )
-            )
-            if recover_needed:
-                from dxkuma_agent.runner.recovery import recover_round_ingest
-                from dxkuma_agent.storage.ingest import SqlIngestJobs
-
-                jobs = SqlIngestJobs(self._db)
-                if ephemeral_cleanup_failed:
-                    reason = "ephemeral_cleanup"
-                elif rnd.committed:
-                    reason = "write_failed"
-                else:
-                    reason = "no_commit"
-                job_id: str | None = None
-                with suppress(Exception):
-                    job_id = await jobs.enqueue(rnd.id, rnd.chat_id, reason)
-                if job_id is not None:
-                    try:
-                        await recover_round_ingest(
-                            self._db,
-                            self._audit,
-                            rnd.id,
-                            rnd.chat_id,
-                            write_audit=False,
+            if ephemeral_cleanup_failed:
+                # 预登记作业保持 pending，交给下方立即重试或运行期消费者；
+                # 失败计数由重试结果统一推进，避免一次失败计两次。
+                if job_id is None and jobs is not None:
+                    with suppress(Exception):
+                        job_id = await jobs.enqueue(
+                            rnd.id, rnd.chat_id, "ephemeral_cleanup"
                         )
-                        await jobs.mark_ingested(job_id)
-                    except Exception as exc:
-                        with suppress(Exception):
-                            await jobs.mark_failed(job_id, type(exc).__name__)
+            elif job_id is not None and jobs is not None:
+                with suppress(Exception):
+                    await jobs.mark_ingested(job_id)
+        if (
+            self._db is not None
+            and jobs is not None
+            and recover_reason is not None
+            and (not ephemeral or ephemeral_cleanup_failed)
+            and job_id is not None
+        ):
+            from dxkuma_agent.runner.recovery import recover_round_ingest
+
+            try:
+                await recover_round_ingest(
+                    self._db,
+                    self._audit,
+                    rnd.id,
+                    rnd.chat_id,
+                    write_audit=False,
+                )
+                await jobs.mark_ingested(job_id)
+            except Exception as exc:
+                with suppress(Exception):
+                    await jobs.mark_failed(job_id, type(exc).__name__)
         return outcome
+
+    async def _close_owned_round(self, rnd: Any) -> None:
+        if self._round_store is None:
+            return
+        try:
+            await self._round_store.close(rnd, owner_id=self._owner_id)
+        except TypeError as exc:
+            if "owner_id" not in str(exc):
+                raise
+            # 兼容旧测试替身 store 的 close(r) 签名。
+            await self._round_store.close(rnd)
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:
         if not self._slow or not records or chat.scope is not Scope.GROUP:
@@ -2395,6 +2541,9 @@ class RoundService:
     async def _create_round_row(self, rnd: Round) -> None:
         if self._round_store is None:
             return
+        stack = _RUN_ROUND_IDS.get()
+        if stack is not None:
+            stack.append(rnd.id)
         try:
             await self._round_store.create(
                 rnd,

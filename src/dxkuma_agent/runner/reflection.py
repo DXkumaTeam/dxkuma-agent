@@ -66,6 +66,7 @@ class ReflectionLoop:
                 embedder,
                 collection=skill_collection,
                 threshold=skill_threshold,
+                cost=cost,
             )
             if vectors is not None and embedder is not None
             else None
@@ -116,7 +117,9 @@ class ReflectionLoop:
             )
         elif lesson.kind == "skill":
             if self._skill_writer is not None:
-                await self._skill_writer.write(lesson.name, lesson.value)
+                await self._skill_writer.write(
+                    lesson.name, lesson.value, chat_id=chat_id
+                )
             else:
                 await self._skills.upsert(lesson.name, lesson.value)
         elif lesson.kind == "offset":

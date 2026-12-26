@@ -28,6 +28,7 @@ from dxkuma_agent.storage.tables import cost as cost_t
 from dxkuma_agent.storage.tables import delegate_task as t
 from dxkuma_agent.storage.tables import pending_cost as pc_t
 from dxkuma_agent.storage.tables import pending_cost_clause
+from dxkuma_agent.storage.tables import pending_cost_conflict as pcc_t
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
 from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
 
@@ -600,6 +601,7 @@ class SqlDelegate:
                     cost_tokens=max(0, int(row[1] or 0)),
                     cost_cache_read=max(0, int(row[2] or 0)),
                     cost_cache_creation=max(0, int(row[3] or 0)),
+                    cost_settled_at=None,
                     updated_at=now,
                 )
             )
@@ -611,6 +613,7 @@ class SqlDelegate:
                     cost_tokens=None,
                     cost_cache_read=None,
                     cost_cache_creation=None,
+                    cost_settled_at=now,
                     updated_at=now,
                 )
             )
@@ -774,6 +777,7 @@ class SqlDelegate:
                         cost_tokens=None,
                         cost_cache_read=None,
                         cost_cache_creation=None,
+                        cost_settled_at=now,
                         updated_at=now,
                     )
                 ),
@@ -815,6 +819,118 @@ class SqlDelegate:
             )
         ).scalar_one()
         return int(remaining)
+
+    async def clear_pending_events(
+        self,
+        task_id: str,
+        charge_key: str,
+        settled_keys: set[str],
+        *,
+        session: AsyncSession,
+    ) -> None:
+        """只结清已入账事件，保留仍处争议的待账事件与聚合行。"""
+        if not settled_keys:
+            return
+        now = datetime.now(UTC)
+        await session.execute(
+            pce_t.delete()
+            .where(pce_t.c.task_id == task_id)
+            .where(pce_t.c.charge_key == charge_key)
+            .where(pce_t.c.event_key.in_(sorted(settled_keys)))
+        )
+        row = (
+            (
+                await session.execute(
+                    select(pc_t.c.chat_id)
+                    .where(pc_t.c.task_id == task_id)
+                    .where(pc_t.c.charge_key == charge_key)
+                )
+            )
+            .mappings()
+            .first()
+        )
+        remaining = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(pce_t)
+                    .where(pce_t.c.task_id == task_id)
+                    .where(pce_t.c.charge_key == charge_key)
+                )
+            ).scalar_one()
+            or 0
+        )
+        if remaining == 0:
+            await session.execute(
+                pc_t.delete()
+                .where(pc_t.c.task_id == task_id)
+                .where(pc_t.c.charge_key == charge_key)
+            )
+        elif row is not None:
+            await self._recompute_pending_row(
+                session,
+                task_id=task_id,
+                charge_key=charge_key,
+                chat_id=str(row["chat_id"]),
+                now=now,
+            )
+        await self._sync_pending_mirror(session, task_id, now=now)
+
+    async def legacy_disputed_keys(
+        self,
+        task_id: str,
+        charge_key: str,
+        *,
+        session: AsyncSession,
+    ) -> tuple[bool, set[str]] | None:
+        """返回 legacy_balance_unverifiable 争议范围：整条待账或指定事件键。"""
+        rows = (
+            (
+                await session.execute(
+                    select(pcc_t.c.event_key)
+                    .where(pcc_t.c.task_id == task_id)
+                    .where(pcc_t.c.charge_key == charge_key)
+                    .where(pcc_t.c.kind == "legacy_balance_unverifiable")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return None
+        if any(value is None for value in rows):
+            return True, set()
+        return False, {str(value) for value in rows}
+
+    async def pending_cost_conflicts(
+        self,
+        *,
+        chat_id: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> list[dict[str, Any]]:
+        query = (
+            select(
+                pcc_t.c.task_id,
+                pcc_t.c.charge_key,
+                pcc_t.c.kind,
+                pcc_t.c.event_key,
+                pcc_t.c.detail,
+                t.c.chat_id.label("chat_id"),
+            )
+            .select_from(pcc_t.join(t, t.c.id == pcc_t.c.task_id, isouter=True))
+            .order_by(pcc_t.c.created_at, pcc_t.c.task_id, pcc_t.c.charge_key)
+        )
+        if chat_id is not None:
+            query = query.where(t.c.chat_id == chat_id)
+
+        async def load(s: AsyncSession) -> list[dict[str, Any]]:
+            rows = (await s.execute(query)).mappings().all()
+            return [dict(row) for row in rows]
+
+        if session is not None:
+            return await load(session)
+        async with self._db.session() as s:
+            return await load(s)
 
     async def _legacy_absorbed(
         self,

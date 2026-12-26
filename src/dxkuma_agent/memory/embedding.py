@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -68,12 +69,33 @@ async def charge_embedding(
     call_count = max(0, int(calls))
     if token_count <= 0 and call_count <= 0:
         return
-    await cost.add(
-        "embedding",
-        amount=float(call_count),
-        tokens=token_count,
-        chat_id=chat_id,
-    )
+
+    async def persist() -> None:
+        await cost.add(
+            "embedding",
+            amount=float(call_count),
+            tokens=token_count,
+            chat_id=chat_id,
+        )
+
+    # 供应商调用已经发生；计费写入等待期间取消调用不能把成本行一起取消，
+    # 要先让计费落库再继续传播取消。
+    task = asyncio.create_task(persist())
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if task.cancelled():
+        if cancelled is not None:
+            raise cancelled
+        return
+    error = task.exception()
+    if error is not None:
+        raise error
+    if cancelled is not None:
+        raise cancelled
 
 
 async def embed_metered(

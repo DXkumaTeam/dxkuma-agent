@@ -113,6 +113,7 @@ _reflection_task: asyncio.Task | None = None
 _callback_task: asyncio.Task | None = None
 _embedding_task: asyncio.Task | None = None
 _health_digest_task: asyncio.Task | None = None
+_recovery_task: asyncio.Task | None = None
 _callbacks: SqlCallbacks | None = None
 _stickers: SqlStickers | None = None
 _learner: StickerLearner | None = None
@@ -145,7 +146,7 @@ async def _start() -> None:
     global _service, _db, _vectors, _embedder, _cleanup_task, _escalation_task
     global _linger_task, _schedule, _drive_task, _drive, _offsets, _decisions
     global _reflection_task, _callback_task, _callbacks, _stickers, _learner
-    global _embedding_task, _health_digest_task
+    global _embedding_task, _health_digest_task, _recovery_task
     global _skills
     global _guardians, _side
     global _trial
@@ -496,6 +497,7 @@ async def _start() -> None:
         asyncio.create_task(_embedding_loop()) if _embedder is not None else None
     )
     _health_digest_task = asyncio.create_task(_health_digest_loop())
+    _recovery_task = asyncio.create_task(_recovery_loop())
 
 
 async def _cleanup_loop() -> None:
@@ -754,6 +756,17 @@ async def _embedding_loop() -> None:
                 )
 
 
+async def _recovery_loop() -> None:
+    """运行期持续认领失租回合与到期 ingest 重试，不只在启动时扫描一次。"""
+    assert _db is not None and _audit is not None
+    while True:
+        await asyncio.sleep(SETTINGS.recovery_interval_seconds)
+        try:
+            await recover_stale(_db, _audit, minutes=0)
+        except Exception:
+            logger.warning("runtime recovery scan failed", exc_info=True)
+
+
 async def _health_digest_loop() -> None:
     from datetime import datetime
 
@@ -800,6 +813,8 @@ async def _stop() -> None:
         _embedding_task.cancel()
     if _health_digest_task:
         _health_digest_task.cancel()
+    if _recovery_task:
+        _recovery_task.cancel()
     if _service:
         await _service.close()
     if _vectors:

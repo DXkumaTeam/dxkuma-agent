@@ -50,6 +50,7 @@ class SqlCallbacks:
         session: AsyncSession | None = None,
         guard: Guard | None = None,
         forget_version: int | None = None,
+        origin_round_id: str | None = None,
     ) -> str:
         callback_id = uuid.uuid4().hex
         payload: dict[str, Any] = {"content": content}
@@ -58,6 +59,7 @@ class SqlCallbacks:
         stmt = cb_t.insert().values(
             id=callback_id,
             chat_id=chat_id,
+            origin_round_id=origin_round_id,
             kind=source,
             payload=payload,
             fire_at=fire_at or datetime.now(UTC),
@@ -93,6 +95,7 @@ class SqlCallbacks:
         session: AsyncSession | None = None,
         guard: Guard | None = None,
         forget_version: int | None = None,
+        origin_round_id: str | None = None,
     ) -> str | None:
         """按来源优先级与会话待发上限腾位并登记；无法腾位时返回 None。"""
 
@@ -120,6 +123,7 @@ class SqlCallbacks:
                 meta=meta,
                 session=s,
                 guard=guard,
+                origin_round_id=origin_round_id,
             )
 
         if session is not None:

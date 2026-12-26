@@ -411,6 +411,7 @@ async def _on_cost(bot: Bot, event: Event) -> None:
             delegate_generations=await er._cost.delegate_generations(
                 chat_id=generation_chat
             ),
+            legacy_disputes=await er._cost.legacy_disputes(chat_id=generation_chat),
         )
     )
 

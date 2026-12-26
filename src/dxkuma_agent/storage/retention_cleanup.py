@@ -33,26 +33,12 @@ def _row_ids(rows: list[dict], round_id: str, chat_id: str) -> set[tuple[str, st
     return found
 
 
-async def snapshot_side_effect_ids(db: Database, chat_id: str) -> set[tuple[str, str]]:
-    async with db.session() as s:
-        intents = (
-            await s.execute(select(intent_t.c.id).where(intent_t.c.chat_id == chat_id))
-        ).scalars()
-        callbacks = (
-            await s.execute(
-                select(callback_t.c.id).where(callback_t.c.chat_id == chat_id)
-            )
-        ).scalars()
-        return {("intent", str(v)) for v in intents} | {
-            ("callback", str(v)) for v in callbacks
-        }
-
-
 async def round_side_effect_ids(
     db: Database, round_id: str, chat_id: str
 ) -> set[tuple[str, str]]:
+    """只取显式归属本回合的副作用：行来源标记与旧审计关联。"""
     async with db.session() as s:
-        rows = (
+        audit_rows = (
             (
                 await s.execute(
                     select(audit_t.c.kind, audit_t.c.payload)
@@ -63,7 +49,32 @@ async def round_side_effect_ids(
             .mappings()
             .all()
         )
-    return _row_ids([dict(row) for row in rows], round_id, chat_id)
+        intent_ids = (
+            (
+                await s.execute(
+                    select(intent_t.c.id)
+                    .where(intent_t.c.chat_id == chat_id)
+                    .where(intent_t.c.origin_round_id == round_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        callback_ids = (
+            (
+                await s.execute(
+                    select(callback_t.c.id)
+                    .where(callback_t.c.chat_id == chat_id)
+                    .where(callback_t.c.origin_round_id == round_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    found = _row_ids([dict(row) for row in audit_rows], round_id, chat_id)
+    found |= {("intent", str(value)) for value in intent_ids}
+    found |= {("callback", str(value)) for value in callback_ids}
+    return found
 
 
 async def delete_side_effects(
@@ -99,14 +110,6 @@ async def delete_side_effects(
 
 
 async def round_side_effects_to_remove(
-    db: Database,
-    round_id: str,
-    chat_id: str,
-    *,
-    before: set[tuple[str, str]] | None = None,
+    db: Database, round_id: str, chat_id: str
 ) -> set[tuple[str, str]]:
-    ids = await round_side_effect_ids(db, round_id, chat_id)
-    if before is not None:
-        current = await snapshot_side_effect_ids(db, chat_id)
-        ids |= current - before
-    return ids
+    return await round_side_effect_ids(db, round_id, chat_id)

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from sqlalchemy import RowMapping, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 
 from dxkuma_agent.memory.embedding import Embedder, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
@@ -28,6 +33,33 @@ class ArchiveEntry:
     round_id: str | None = None
     kind: str = "turn"
     seq: int = 0
+
+
+def _entry_ids(entries: list[ArchiveEntry]) -> list[tuple[str, bool]]:
+    """为回合归档生成确定性身份；并发恢复同一事实只落一行。"""
+    seen: dict[tuple[object, ...], int] = {}
+    result: list[tuple[str, bool]] = []
+    for entry in entries:
+        if not entry.round_id:
+            result.append((uuid.uuid4().hex, False))
+            continue
+        base = (
+            entry.chat_id,
+            entry.round_id,
+            entry.role,
+            entry.kind,
+            entry.sender_id or "",
+            entry.content,
+        )
+        ordinal = seen.get(base, 0)
+        seen[base] = ordinal + 1
+        digest = hashlib.sha256(
+            "\x1f".join(str(part) for part in (*base, ordinal)).encode("utf-8")
+        ).hexdigest()
+        result.append(
+            (uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-archive:{digest}").hex, True)
+        )
+    return result
 
 
 def visible(entry, current_chat_id: str, private_owner: str | None) -> bool:
@@ -92,28 +124,38 @@ async def write_archive(
     chat_id = entries[0].chat_id
     inserted = 0
     try:
-        recorded = [(uuid.uuid4().hex, e) for e in entries]
+        identities = _entry_ids(entries)
+        recorded = [
+            (row_id, deterministic, e)
+            for (row_id, deterministic), e in zip(identities, entries, strict=True)
+        ]
+        insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
+        ensured = 0
         async with db.session() as s:
             if not await _version_current(db, s, chat_id, forget_version):
                 return 0
-            for row_id, e in recorded:
-                await s.execute(
-                    archive_t.insert().values(
-                        id=row_id,
-                        chat_id=e.chat_id,
-                        role=e.role,
-                        sender_id=e.sender_id,
-                        content=e.content,
-                        occurred_at=e.occurred_at,
-                        round_id=e.round_id,
-                        kind=e.kind,
-                        seq=e.seq,
-                        embedded=False,
-                        embed_model=model,
-                    )
+            for row_id, deterministic, e in recorded:
+                stmt = insert_cls(archive_t).values(
+                    id=row_id,
+                    chat_id=e.chat_id,
+                    role=e.role,
+                    sender_id=e.sender_id,
+                    content=e.content,
+                    occurred_at=e.occurred_at,
+                    round_id=e.round_id,
+                    kind=e.kind,
+                    seq=e.seq,
+                    embedded=False,
+                    embed_model=model,
                 )
+                if deterministic:
+                    stmt = stmt.on_conflict_do_nothing(index_elements=[archive_t.c.id])
+                result = cast("CursorResult[Any]", await s.execute(stmt))
+                if deterministic or result.rowcount:
+                    # 确定性身份冲突说明并发恢复的同一事实已落库。
+                    ensured += 1
             await bump_hold(s, chat_id)
-        inserted = len(recorded)
+        inserted = ensured
         if vectors and embedder:
             vectors_batch = await embed_metered(
                 embedder,
@@ -131,7 +173,9 @@ async def write_archive(
             async with db.session() as s:
                 if not await _version_current(db, s, chat_id, forget_version):
                     return 0
-                for (row_id, e), vector in zip(recorded, vectors_batch, strict=True):
+                for (row_id, _deterministic, e), vector in zip(
+                    recorded, vectors_batch, strict=True
+                ):
                     await vectors.upsert(
                         collection,
                         row_id,

@@ -214,6 +214,7 @@ class SqlDrive:
         context_mode: bool = False,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
         forget_version: int | None = None,
+        origin_round_id: str | None = None,
     ) -> str:
         intent_id = uuid.uuid4().hex
         async with self._db.transaction() as s:
@@ -227,6 +228,7 @@ class SqlDrive:
                 intent_t.insert().values(
                     id=intent_id,
                     chat_id=chat_id,
+                    origin_round_id=origin_round_id,
                     content=content,
                     fire_at=fire_at,
                     context_mode=context_mode,

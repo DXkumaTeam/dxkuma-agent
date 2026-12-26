@@ -23,7 +23,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from dxkuma_agent.storage.pending_cost_migration import record_legacy_gaps
+from dxkuma_agent.storage.pending_cost_migration import (
+    mark_provenance,
+    record_legacy_gaps,
+)
 from dxkuma_agent.storage.pending_repair import cost_paid_dims, plan_pending_repair
 from dxkuma_agent.storage.recovery_backfill import backfill_job_recovery
 from dxkuma_agent.storage.tables import metadata, pending_cost_clause
@@ -876,16 +879,24 @@ def _backfill_sqlite_pending_events(
 
 def _create_and_upgrade_sqlite(conn: Connection) -> None:
     existing_tables = set(inspect(conn).get_table_names())
+    prior_legacy = "pending_cost_legacy" in existing_tables
     metadata.create_all(conn)
     _validate_sqlite_pending_cost_shape(conn)
     _validate_sqlite_pending_cost_event_shape(conn)
     _upgrade_sqlite_schema(conn)
+    now = datetime.now(UTC)
+    mark_provenance(
+        conn,
+        prior_legacy=prior_legacy,
+        prior_conflict=False,
+        now=now,
+    )
     # 可重复、只补缺失记录的幂等回填；建表后中断也能在下次启动补齐。
     backfill_pending_cost(
         conn, mark_legacy="pending_cost_legacy" not in existing_tables
     )
     if "pending_cost" in existing_tables:
-        record_legacy_gaps(conn, datetime.now(UTC))
+        record_legacy_gaps(conn, now)
     backfill_job_recovery(conn)
 
 
