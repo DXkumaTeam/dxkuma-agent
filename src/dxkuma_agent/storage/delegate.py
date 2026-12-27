@@ -34,6 +34,9 @@ from dxkuma_agent.storage.tables import pending_cost_conflict as pcc_t
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
 from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
 from dxkuma_agent.storage.tables import pending_cost_verified as pcv_t
+from dxkuma_agent.storage.tables import (
+    pending_cost_verified_event as pcve_t,
+)
 
 DELEGATE_LEASE_SECONDS = 120.0
 
@@ -520,6 +523,56 @@ class SqlDelegate:
             )
         )
         return dict(row)
+
+    async def _mark_verified_event(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: str,
+        charge_key: str,
+        event_key: str,
+        now: datetime,
+    ) -> None:
+        await session.execute(
+            self._insert_cls(self._db.dialect)(pcve_t)
+            .values(
+                task_id=task_id,
+                charge_key=charge_key,
+                event_key=event_key,
+                created_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    pcve_t.c.task_id,
+                    pcve_t.c.charge_key,
+                    pcve_t.c.event_key,
+                ]
+            )
+        )
+
+    async def scrub_content(
+        self,
+        task_id: str,
+        *,
+        session: AsyncSession | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """抹去未接话回合派生委托的正文与结果，保留执行骨架。"""
+        at = now or datetime.now(UTC)
+        stmt = (
+            update(t)
+            .where(t.c.id == task_id)
+            .values(prompt="", result=None, updated_at=at)
+        )
+
+        async def apply(s: AsyncSession) -> None:
+            await s.execute(stmt)
+
+        if session is not None:
+            await apply(session)
+            return
+        async with self._db.transaction() as s:
+            await apply(s)
 
     async def _ensure_legacy_events(
         self,
@@ -1225,6 +1278,13 @@ class SqlDelegate:
                     updated_at=now,
                 )
             )
+            await self._mark_verified_event(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                event_key=resolved_event,
+                now=now,
+            )
             await self._recompute_pending_row(
                 s,
                 task_id=task_id,
@@ -1381,6 +1441,13 @@ class SqlDelegate:
                         created_at=now,
                         updated_at=now,
                     )
+                )
+                await self._mark_verified_event(
+                    s,
+                    task_id=task_id,
+                    charge_key=cost_key,
+                    event_key=str(event["event_key"]),
+                    now=now,
                 )
             for event in normalized:
                 if not event.get("conflicted"):

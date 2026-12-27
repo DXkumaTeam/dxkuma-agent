@@ -73,7 +73,7 @@ async def test_postgres_relative_downgrade_keeps_provenance_meta() -> None:
             )
         finally:
             await conn.close()
-        assert version == "0049"
+        assert version == "0050"
         assert retained == "clean"
         alembic("upgrade", "head", schema=schema)
         conn = await asyncpg.connect(ADMIN_URL)
@@ -85,7 +85,7 @@ async def test_postgres_relative_downgrade_keeps_provenance_meta() -> None:
             )
         finally:
             await conn.close()
-        assert version == "0050"
+        assert version == "0051"
         assert after == "clean"
     finally:
         await drop_schema(schema)

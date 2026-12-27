@@ -164,7 +164,7 @@ async def write_archive(
             for (row_id, deterministic), e in zip(identities, entries, strict=True)
         ]
         insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
-        ensured = 0
+        new_rows = 0
         async with db.session() as s:
             await db.guard_write(s, guard)
             if not await _version_current(db, s, chat_id, forget_version):
@@ -186,11 +186,10 @@ async def write_archive(
                 if deterministic:
                     stmt = stmt.on_conflict_do_nothing(index_elements=[archive_t.c.id])
                 result = cast("CursorResult[Any]", await s.execute(stmt))
-                if deterministic or result.rowcount:
-                    # 确定性身份冲突说明并发恢复的同一事实已落库。
-                    ensured += 1
+                if result.rowcount:
+                    new_rows += 1
             await bump_hold(s, chat_id)
-        inserted = ensured
+        inserted = new_rows
         if vectors and embedder:
             vectors_batch = await embed_metered(
                 embedder,
@@ -235,7 +234,7 @@ async def write_archive(
             if not await _version_current(db, s, chat_id, forget_version):
                 return 0
             await _failure(s, chat_id, ok=True, threshold=threshold)
-        return len(entries)
+        return inserted
     except Exception as exc:
         from dxkuma_agent.runner.transaction import JobInvalidated
 

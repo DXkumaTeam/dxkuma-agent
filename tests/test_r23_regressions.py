@@ -1438,6 +1438,10 @@ async def test_delegator_cancel_lifecycle_bounded_when_inner_ignores_cancel(
         release.set()
         with suppress(TimeoutError):
             await asyncio.wait_for(finished.wait(), timeout=1)
+        for _ in range(200):
+            if not delegator.busy("c"):
+                break
+            await asyncio.sleep(0.01)
 
 
 async def test_dispatcher_drain_pending_times_out_expired_before_taking() -> None:

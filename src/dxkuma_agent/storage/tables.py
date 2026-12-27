@@ -387,6 +387,15 @@ round = Table(
     Column("lease_until", DateTime(timezone=True)),
 )
 
+# 未接话回合清理完成的持久事实：Callback/委托终态事务据此串行失效。
+ephemeral_cleanup = Table(
+    "ephemeral_cleanup",
+    metadata,
+    Column("round_id", String(32), primary_key=True),
+    _chat(),
+    Column("cleaned_at", DateTime(timezone=True), nullable=False),
+)
+
 decision = Table(
     "decision",
     metadata,
@@ -512,6 +521,15 @@ pending_cost_verified = Table(
     metadata,
     Column("task_id", String(64), primary_key=True),
     Column("charge_key", String(32), primary_key=True),
+    _created(),
+)
+# 逐事件验证事实：组级 verified 不能替组内每条历史事件作证。
+pending_cost_verified_event = Table(
+    "pending_cost_verified_event",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("event_key", String(64), primary_key=True),
     _created(),
 )
 

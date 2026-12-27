@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Protocol
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from sqlalchemy.engine import make_url
 
 METER: ContextVar[list[int] | None] = ContextVar("embed_tokens", default=None)
 EMBEDDING_CHARGE_WAIT_SECONDS = 2.0
+logger = logging.getLogger(__name__)
 
 
 class Embedder(Protocol):
@@ -56,28 +67,164 @@ async def admit_embedding(
     return True
 
 
+def resolve_embedding_outbox_dir(
+    cost, explicit: str | Path | None = None
+) -> Path | None:
+    """为已发生的 embedding 费用事实选一个跨重启保留的本地目录。"""
+    if explicit is not None:
+        return Path(explicit)
+    configured = os.environ.get("DXKUMA_EMBEDDING_OUTBOX_DIR")
+    if configured:
+        return Path(configured)
+    db_obj = getattr(cost, "_db", None)
+    dsn = getattr(db_obj, "dsn", None)
+    if not isinstance(dsn, str) or not dsn:
+        return None
+    try:
+        url = make_url(dsn)
+    except Exception:
+        url = None
+    if url is not None and url.get_backend_name() == "sqlite":
+        database = url.database
+        if not database or database == ":memory:":
+            return None
+        path = Path(database)
+        return path.parent / f".{path.name}.embedding-cost-outbox"
+    digest = hashlib.sha256(dsn.encode("utf-8")).hexdigest()[:16]
+    data_dir = os.environ.get("DXKUMA_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / f"embedding-cost-outbox-{digest}"
+    persistent = Path("/app/data")
+    if persistent.is_dir():
+        return persistent / f"embedding-cost-outbox-{digest}"
+    return Path(tempfile.gettempdir()) / f"dxkuma-embedding-cost-outbox-{digest}"
+
+
+def _utc_iso(at: datetime) -> str:
+    normalized = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
+    return normalized.isoformat()
+
+
+def _write_embedding_outbox(
+    directory: Path, payload: dict[str, Any]
+) -> tuple[Path, str] | None:
+    tmp: Path | None = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        path = directory / f"embedding-{payload['charge_id']}.json"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        with open(tmp, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        return path, digest
+    except Exception:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        logger.warning(
+            "embedding cost outbox write failed",
+            extra={"charge_id": payload.get("charge_id")},
+        )
+        return None
+
+
+def _remove_embedding_outbox(path: Path, digest: str) -> None:
+    try:
+        if not path.exists():
+            return
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+async def _apply_embedding_charge(
+    cost,
+    *,
+    task_id: str,
+    cost_key: str,
+    chat_id: str,
+    tokens: int,
+    calls: int,
+    occurred_at: datetime,
+) -> None:
+    await cost.add(
+        "embedding",
+        amount=float(calls),
+        tokens=tokens,
+        chat_id=chat_id,
+        task_id=task_id,
+        cost_key=cost_key,
+        occurred_at=occurred_at,
+    )
+
+
 async def charge_embedding(
     cost,
     *,
     chat_id: str,
     tokens: int = 0,
     calls: int = 1,
+    outbox_dir: str | Path | None = None,
 ) -> None:
-    """每次实际 embedding 调用按会话归属同时记次数与 tokens。"""
+    """每次实际 embedding 调用按会话归属同时记次数与 tokens。
+
+    供应商调用已发生，先在本地留确定性费用事实再写库：等待有界，后台
+    拒绝/重启后由同一事实重放，成功则只清掉自己那份 outbox。
+    """
     if cost is None:
         return
     token_count = max(0, int(tokens))
     call_count = max(0, int(calls))
     if token_count <= 0 and call_count <= 0:
         return
+    occurred_at = datetime.now(UTC)
+    charge_id = uuid.uuid4().hex
+    task_id = f"embedding:{charge_id}"
+    cost_key = "call"
+    payload = {
+        "charge_id": charge_id,
+        "task_id": task_id,
+        "cost_key": cost_key,
+        "chat_id": chat_id,
+        "tokens": token_count,
+        "calls": call_count,
+        "occurred_at": _utc_iso(occurred_at),
+    }
+    directory = resolve_embedding_outbox_dir(cost, outbox_dir)
+    outbox = (
+        _write_embedding_outbox(directory, payload) if directory is not None else None
+    )
 
     async def persist() -> None:
-        await cost.add(
-            "embedding",
-            amount=float(call_count),
-            tokens=token_count,
+        await _apply_embedding_charge(
+            cost,
+            task_id=task_id,
+            cost_key=cost_key,
             chat_id=chat_id,
+            tokens=token_count,
+            calls=call_count,
+            occurred_at=occurred_at,
         )
+        if outbox is not None:
+            _remove_embedding_outbox(*outbox)
 
     # 供应商调用已经发生；计费写入等待期间取消调用不能把成本行一起取消，
     # 要先让计费落库再继续传播取消。
@@ -96,14 +243,22 @@ async def charge_embedding(
         except TimeoutError:
             break
     if not task.done():
-        # 计费任务已进入后台：数据库长期阻塞不能把业务等待变成无期限。
+        # 计费任务已进入后台：等待有界不等于事实消失，outbox 留待恢复。
         def _consume(done: asyncio.Task[None]) -> None:
             if done.cancelled():
                 return
             try:
-                done.exception()
+                error = done.exception()
             except BaseException:
-                pass
+                return
+            if error is not None:
+                logger.warning(
+                    "embedding cost persist failed",
+                    extra={
+                        "charge_id": charge_id,
+                        "error_type": type(error).__name__,
+                    },
+                )
 
         task.add_done_callback(_consume)
         if cancelled is not None:
@@ -120,6 +275,65 @@ async def charge_embedding(
         raise cancelled
 
 
+async def flush_embedding_outbox(
+    cost,
+    *,
+    outbox_dir: str | Path | None = None,
+) -> int:
+    """重放本地 embedding 费用事实；确定性费用身份保证重复重放幂等。"""
+    if cost is None:
+        return 0
+    directory = resolve_embedding_outbox_dir(cost, outbox_dir)
+    if directory is None or not directory.is_dir():
+        return 0
+    flushed = 0
+    for path in sorted(directory.glob("*.json")):
+        try:
+            content = path.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            raw = json.loads(content.decode("utf-8"))
+            charge_id = str(raw["charge_id"])
+            task_id = str(raw.get("task_id") or f"embedding:{charge_id}")
+            cost_key = str(raw.get("cost_key") or "call")
+            chat_id = str(raw.get("chat_id") or "")
+            tokens = max(0, int(raw.get("tokens") or 0))
+            calls = max(0, int(raw.get("calls", raw.get("amount", 1)) or 0))
+            occurred_at = datetime.fromisoformat(str(raw["occurred_at"]))
+            if occurred_at.tzinfo is None:
+                occurred_at = occurred_at.replace(tzinfo=UTC)
+        except Exception:
+            quarantine = path.with_name(f"{path.name}.corrupt")
+            if quarantine.exists():
+                quarantine = path.with_name(f"{path.name}.{uuid.uuid4().hex}.corrupt")
+            try:
+                os.replace(path, quarantine)
+            except OSError:
+                pass
+            logger.warning(
+                "embedding cost outbox corrupted; quarantined: %s", path.name
+            )
+            continue
+        try:
+            await _apply_embedding_charge(
+                cost,
+                task_id=task_id,
+                cost_key=cost_key,
+                chat_id=chat_id,
+                tokens=tokens,
+                calls=calls,
+                occurred_at=occurred_at,
+            )
+        except Exception:
+            logger.warning(
+                "embedding cost outbox replay failed",
+                extra={"charge_id": charge_id},
+            )
+            continue
+        _remove_embedding_outbox(path, digest)
+        flushed += 1
+    return flushed
+
+
 async def embed_metered(
     embedder: Embedder,
     texts: list[str],
@@ -127,6 +341,7 @@ async def embed_metered(
     cost=None,
     chat_id: str,
     calls: int = 1,
+    outbox_dir: str | Path | None = None,
 ) -> list[list[float]]:
     """调用供应商后立即记账：后续遗忘裁决或向量写入失败不改写已发生用量。"""
     with embed_meter() as meter:
@@ -136,5 +351,6 @@ async def embed_metered(
         chat_id=chat_id,
         tokens=meter[0],
         calls=calls,
+        outbox_dir=outbox_dir,
     )
     return vectors

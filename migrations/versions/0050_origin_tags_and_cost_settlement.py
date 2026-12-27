@@ -105,22 +105,29 @@ def _detail_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _legacy_conflicts(bind: sa.engine.Connection) -> list[dict[str, Any]]:
+def _iter_legacy_conflicts(bind: sa.engine.Connection, *, group_only: bool = False):
     if not _has_table(bind, "pending_cost_conflict"):
-        return []
-    rows = (
-        bind.execute(
-            sa.text(
-                "SELECT id, task_id, charge_key, event_key, detail, created_at "
-                "FROM pending_cost_conflict WHERE kind = :kind "
-                "ORDER BY created_at, task_id, charge_key, id"
-            ),
-            {"kind": _LEGACY_CONFLICT},
+        return
+    last_id: str | None = None
+    while True:
+        sql = (
+            "SELECT id, task_id, charge_key, event_key, detail, created_at "
+            "FROM pending_cost_conflict WHERE kind = :kind"
         )
-        .mappings()
-        .all()
-    )
-    return [dict(row) for row in rows]
+        params: dict[str, Any] = {"kind": _LEGACY_CONFLICT, "limit": 300}
+        if group_only:
+            sql += " AND event_key IS NULL"
+        if last_id is not None:
+            sql += " AND id > :last_id"
+            params["last_id"] = last_id
+        sql += " ORDER BY id LIMIT :limit"
+        rows = bind.execute(sa.text(sql), params).mappings().all()
+        if not rows:
+            return
+        for row in rows:
+            item = dict(row)
+            last_id = str(item["id"])
+            yield item
 
 
 def _infer_provenance(bind: sa.engine.Connection, prior_legacy: bool) -> str:
@@ -133,10 +140,7 @@ def _infer_provenance(bind: sa.engine.Connection, prior_legacy: bool) -> str:
     """
     if not prior_legacy:
         return _CLEAN
-    conflicts = _legacy_conflicts(bind)
-    if not conflicts:
-        return _CLEAN
-    for row in conflicts:
+    for row in _iter_legacy_conflicts(bind):
         detail = _detail_dict(row.get("detail"))
         reason = str(detail.get("reason") or "")
         pieces = {part for part in reason.split("+") if part}
@@ -148,23 +152,40 @@ def _infer_provenance(bind: sa.engine.Connection, prior_legacy: bool) -> str:
 def _mark_verified_all_pending(bind: sa.engine.Connection, now: datetime) -> None:
     if not _has_table(bind, "pending_cost"):
         return
-    rows = bind.execute(sa.text("SELECT task_id, charge_key FROM pending_cost")).all()
-    for task_id, charge_key in rows:
-        exists = bind.execute(
-            sa.text(
-                "SELECT 1 FROM pending_cost_verified "
-                "WHERE task_id = :task_id AND charge_key = :charge_key"
-            ),
-            {"task_id": str(task_id), "charge_key": str(charge_key)},
-        ).first()
-        if exists is None:
-            bind.execute(
-                _VERIFIED.insert().values(
-                    task_id=str(task_id),
-                    charge_key=str(charge_key),
-                    created_at=now,
-                )
+    last_task: str | None = None
+    last_key: str | None = None
+    while True:
+        sql = "SELECT task_id, charge_key FROM pending_cost"
+        params: dict[str, Any] = {"limit": 300}
+        if last_task is not None and last_key is not None:
+            sql += (
+                " WHERE task_id > :last_task OR "
+                "(task_id = :last_task AND charge_key > :last_key)"
             )
+            params["last_task"] = last_task
+            params["last_key"] = last_key
+        sql += " ORDER BY task_id, charge_key LIMIT :limit"
+        rows = bind.execute(sa.text(sql), params).all()
+        if not rows:
+            return
+        for task_id, charge_key in rows:
+            last_task = str(task_id)
+            last_key = str(charge_key)
+            exists = bind.execute(
+                sa.text(
+                    "SELECT 1 FROM pending_cost_verified "
+                    "WHERE task_id = :task_id AND charge_key = :charge_key"
+                ),
+                {"task_id": str(task_id), "charge_key": str(charge_key)},
+            ).first()
+            if exists is None:
+                bind.execute(
+                    _VERIFIED.insert().values(
+                        task_id=str(task_id),
+                        charge_key=str(charge_key),
+                        created_at=now,
+                    )
+                )
 
 
 def _set_meta(bind: sa.engine.Connection, key: str, value: str, now: datetime) -> None:
@@ -192,68 +213,73 @@ def _scope_group_conflicts(bind: sa.engine.Connection) -> None:
     """
     if not (_has_table(bind, "pending_cost_event")):
         return
-    conflicts = [
-        row
-        for row in _legacy_conflicts(bind)
-        if row.get("event_key") is None and str(row.get("charge_key") or "")
-    ]
-    for row in conflicts:
+    for row in _iter_legacy_conflicts(bind, group_only=True):
         task_id = str(row["task_id"])
-        charge_key = str(row["charge_key"])
-        conflict_time = _utc(row.get("created_at"))
-        events = (
-            bind.execute(
-                sa.text(
-                    "SELECT event_key, created_at FROM pending_cost_event "
-                    "WHERE task_id = :task_id AND charge_key = :charge_key "
-                    "ORDER BY created_at, event_key"
-                ),
-                {"task_id": task_id, "charge_key": charge_key},
-            )
-            .mappings()
-            .all()
-        )
-        matched: list[str] = []
-        for event in events:
-            event_time = _utc(event.get("created_at"))
-            if (
-                conflict_time is None
-                or event_time is None
-                or event_time <= conflict_time
-            ):
-                matched.append(str(event["event_key"]))
-        if not matched:
+        charge_key = str(row.get("charge_key") or "")
+        if not charge_key:
             continue
+        conflict_time = _utc(row.get("created_at"))
         original_id = str(row["id"])
-        bind.execute(
-            _CONFLICT.update()
-            .where(_CONFLICT.c.id == original_id)
-            .values(event_key=matched[0])
-        )
-        for event_key in matched[1:]:
-            new_id = hashlib.sha256(f"{original_id}:{event_key}".encode()).hexdigest()[
-                :32
-            ]
-            exists = bind.execute(
-                sa.text("SELECT 1 FROM pending_cost_conflict WHERE id = :id"),
-                {"id": new_id},
-            ).first()
-            if exists is not None:
-                continue
-            detail_value = row.get("detail")
-            if not isinstance(detail_value, dict):
-                detail_value = _detail_dict(detail_value)
-            bind.execute(
-                _CONFLICT.insert().values(
-                    id=new_id,
-                    task_id=task_id,
-                    charge_key=charge_key,
-                    kind=_LEGACY_CONFLICT,
-                    event_key=event_key,
-                    detail=detail_value,
-                    created_at=row.get("created_at"),
-                )
+        matched_first = False
+        last_event: str | None = None
+        while True:
+            sql = (
+                "SELECT event_key, created_at FROM pending_cost_event "
+                "WHERE task_id = :task_id AND charge_key = :charge_key"
             )
+            params: dict[str, Any] = {
+                "task_id": task_id,
+                "charge_key": charge_key,
+                "limit": 300,
+            }
+            if last_event is not None:
+                sql += " AND event_key > :last_event"
+                params["last_event"] = last_event
+            sql += " ORDER BY event_key LIMIT :limit"
+            events = bind.execute(sa.text(sql), params).mappings().all()
+            if not events:
+                break
+            for event in events:
+                last_event = str(event["event_key"])
+                event_time = _utc(event.get("created_at"))
+                if not (
+                    conflict_time is None
+                    or event_time is None
+                    or event_time <= conflict_time
+                ):
+                    continue
+                event_key = str(event["event_key"])
+                if not matched_first:
+                    bind.execute(
+                        _CONFLICT.update()
+                        .where(_CONFLICT.c.id == original_id)
+                        .values(event_key=event_key)
+                    )
+                    matched_first = True
+                    continue
+                new_id = hashlib.sha256(
+                    f"{original_id}:{event_key}".encode()
+                ).hexdigest()[:32]
+                exists = bind.execute(
+                    sa.text("SELECT 1 FROM pending_cost_conflict WHERE id = :id"),
+                    {"id": new_id},
+                ).first()
+                if exists is not None:
+                    continue
+                detail_value = row.get("detail")
+                if not isinstance(detail_value, dict):
+                    detail_value = _detail_dict(detail_value)
+                bind.execute(
+                    _CONFLICT.insert().values(
+                        id=new_id,
+                        task_id=task_id,
+                        charge_key=charge_key,
+                        kind=_LEGACY_CONFLICT,
+                        event_key=event_key,
+                        detail=detail_value,
+                        created_at=row.get("created_at"),
+                    )
+                )
 
 
 def upgrade() -> None:

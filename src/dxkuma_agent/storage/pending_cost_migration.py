@@ -108,6 +108,14 @@ _VERIFIED = sa.Table(
     sa.Column("charge_key", sa.String(32), primary_key=True),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
 )
+_VERIFIED_EVENT = sa.Table(
+    "pending_cost_verified_event",
+    sa.MetaData(),
+    sa.Column("task_id", sa.String(64), primary_key=True),
+    sa.Column("charge_key", sa.String(32), primary_key=True),
+    sa.Column("event_key", sa.String(64), primary_key=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
 
 _PROVENANCE_KEY = "legacy_provenance"
 _SCAN_DONE_KEY = "legacy_gap_scan_done"
@@ -176,14 +184,46 @@ def _mark_verified(bind: Any, keys: list[tuple[str, str]], now: datetime) -> Non
             )
 
 
-def _unmark_verified(bind: Any, task_id: str, charge_key: str) -> None:
-    if not _has_table(bind, "pending_cost_verified"):
+def _mark_verified_event(
+    bind: Any,
+    *,
+    task_id: str,
+    charge_key: str,
+    event_key: str,
+    now: datetime,
+) -> None:
+    if not _has_table(bind, "pending_cost_verified_event"):
         return
-    bind.execute(
-        _VERIFIED.delete()
-        .where(_VERIFIED.c.task_id == task_id)
-        .where(_VERIFIED.c.charge_key == charge_key)
-    )
+    exists = bind.execute(
+        sa.select(_VERIFIED_EVENT.c.task_id)
+        .where(_VERIFIED_EVENT.c.task_id == task_id)
+        .where(_VERIFIED_EVENT.c.charge_key == charge_key)
+        .where(_VERIFIED_EVENT.c.event_key == event_key)
+    ).first()
+    if exists is None:
+        bind.execute(
+            _VERIFIED_EVENT.insert().values(
+                task_id=task_id,
+                charge_key=charge_key,
+                event_key=event_key,
+                created_at=now,
+            )
+        )
+
+
+def _unmark_verified(bind: Any, task_id: str, charge_key: str) -> None:
+    if _has_table(bind, "pending_cost_verified"):
+        bind.execute(
+            _VERIFIED.delete()
+            .where(_VERIFIED.c.task_id == task_id)
+            .where(_VERIFIED.c.charge_key == charge_key)
+        )
+    if _has_table(bind, "pending_cost_verified_event"):
+        bind.execute(
+            _VERIFIED_EVENT.delete()
+            .where(_VERIFIED_EVENT.c.task_id == task_id)
+            .where(_VERIFIED_EVENT.c.charge_key == charge_key)
+        )
 
 
 def _event_key(
@@ -519,6 +559,17 @@ def _repair(bind: Any, now: datetime) -> None:
                 existing_legacy.add(key)
         if provenance != _OLD_0047:
             _mark_verified(bind, verified_keys, now)
+            for verified_task, verified_charge in verified_keys:
+                for verified_event in events_by_key.get(
+                    (verified_task, verified_charge), []
+                ):
+                    _mark_verified_event(
+                        bind,
+                        task_id=verified_task,
+                        charge_key=verified_charge,
+                        event_key=str(verified_event["event_key"]),
+                        now=now,
+                    )
 
         if page_affected and _has_table(bind, "delegate_task"):
             for task_id in sorted(page_affected):
@@ -780,6 +831,28 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
                     params,
                 ).mappings():
                     verified.add((str(item["task_id"]), str(item["charge_key"])))
+        verified_events: set[tuple[str, str, str]] = set()
+        has_event_verified = _has_table(bind, "pending_cost_verified_event")
+        if has_event_verified:
+            for start in range(0, len(task_ids), 500):
+                chunk = task_ids[start : start + 500]
+                placeholders = ", ".join(f":t{index}" for index in range(len(chunk)))
+                params = {f"t{index}": value for index, value in enumerate(chunk)}
+                for item in bind.execute(
+                    sa.text(
+                        "SELECT task_id, charge_key, event_key "
+                        "FROM pending_cost_verified_event "
+                        f"WHERE task_id IN ({placeholders})"
+                    ),
+                    params,
+                ).mappings():
+                    verified_events.add(
+                        (
+                            str(item["task_id"]),
+                            str(item["charge_key"]),
+                            str(item["event_key"]),
+                        )
+                    )
         paid_by_task: dict[str, list[dict[str, Any]]] = {}
         if _has_table(bind, "cost"):
             for start in range(0, len(task_ids), 500):
@@ -804,16 +877,21 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
         for pending in pending_rows:
             task_id = str(pending["task_id"])
             charge_key = str(pending["charge_key"])
-            if (task_id, charge_key) in verified:
-                continue
             events = sorted(
                 events_by_key.get((task_id, charge_key), []),
                 key=lambda row: str(row["event_key"]),
             )
+            if not events and (task_id, charge_key) in verified:
+                continue
             latest_conflict = conflict_times.get((task_id, charge_key))
             if events:
                 for event in events:
                     event_key = str(event["event_key"])
+                    if has_event_verified:
+                        if (task_id, charge_key, event_key) in verified_events:
+                            continue
+                    elif (task_id, charge_key) in verified:
+                        continue
                     if (task_id, charge_key, event_key) in existing:
                         continue
                     if latest_conflict is not None:

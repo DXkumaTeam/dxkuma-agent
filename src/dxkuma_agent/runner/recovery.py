@@ -31,6 +31,7 @@ from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.ingest import SqlIngestJobs
 from dxkuma_agent.storage.retention_cleanup import (
     delete_side_effects,
+    round_ephemeral_cleaned,
     round_side_effect_ids,
 )
 from dxkuma_agent.storage.rounds import SqlRoundStore
@@ -337,16 +338,41 @@ async def _recover_round(
                 ordinals=missing_ordinals,
             )
             if archived_count < len(missing):
-                if audit_event and audit is not None:
-                    await audit.write(
-                        "ingest_recovered",
-                        round_id=round_id,
-                        chat_id=chat_id,
-                        events=committed,
-                        archived=archived_count,
-                        incomplete=True,
+                # 并发恢复可能已替本次写入同一确定性事实：本次新增数为 0，
+                # 但只要缺失身份都已存在，补写目标就已完成。
+                missing_ids = {
+                    row_id
+                    for row_id, deterministic in archive_entry_ids(
+                        missing, ordinals=missing_ordinals
                     )
-                raise RuntimeError("archive incomplete")
+                    if deterministic
+                }
+                present = False
+                if len(missing_ids) == len(missing):
+                    async with db.session() as s:
+                        found = (
+                            (
+                                await s.execute(
+                                    select(archive_t.c.id).where(
+                                        archive_t.c.id.in_(sorted(missing_ids))
+                                    )
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                    present = len(found) == len(missing_ids)
+                if not present:
+                    if audit_event and audit is not None:
+                        await audit.write(
+                            "ingest_recovered",
+                            round_id=round_id,
+                            chat_id=chat_id,
+                            events=committed,
+                            archived=archived_count,
+                            incomplete=True,
+                        )
+                    raise RuntimeError("archive incomplete")
     if audit_event and audit is not None:
         await audit.write(
             "ingest_recovered",
@@ -480,6 +506,16 @@ async def recover_delegates(
         try:
             async with db.transaction() as session:
                 await store.lock_chat_forget(row["chat_id"], session=session)
+                current = await store.lock_row(row["id"], session=session)
+                if current is None or current.get("state") != "callback_pending":
+                    continue
+                origin_round_id = current.get("origin_round_id")
+                if origin_round_id and await round_ephemeral_cleaned(
+                    session, str(origin_round_id)
+                ):
+                    await store.cancel_pending_callback(row["id"], session=session)
+                    await store.scrub_content(row["id"], session=session)
+                    continue
                 changed = await store.complete_pending_callback(
                     row["id"], session=session
                 )
@@ -489,7 +525,7 @@ async def recover_delegates(
                         content=content,
                         max_pending=max_pending,
                         meta={"execution_generation": row["id"]},
-                        origin_round_id=row.get("origin_round_id"),
+                        origin_round_id=origin_round_id,
                         session=session,
                     )
         except Exception:

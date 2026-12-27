@@ -252,7 +252,7 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             }
         finally:
             await conn.close()
-        assert version == "0050"
+        assert version == "0051"
         assert provenance == "old_0047"
         assert {task for task, _, _ in conflicts} == {"append", "paid9", "dims"}
         if "b741" in fixture:

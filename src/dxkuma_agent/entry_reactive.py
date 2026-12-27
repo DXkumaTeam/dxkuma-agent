@@ -29,6 +29,7 @@ from dxkuma_agent.domain import AmbientTelemetrySignal, ChatKey, InboundEvent, S
 from dxkuma_agent.entry_transport import TransportRouter
 from dxkuma_agent.gating.minimal import MinimalGate
 from dxkuma_agent.gating.pipeline import TriggerPath
+from dxkuma_agent.memory.embedding import flush_embedding_outbox
 from dxkuma_agent.memory.media import sticker_refs
 from dxkuma_agent.memory.recall import RecallWeights
 from dxkuma_agent.memory.sweep import sweep_embeddings
@@ -115,6 +116,7 @@ _callback_task: asyncio.Task | None = None
 _embedding_task: asyncio.Task | None = None
 _health_digest_task: asyncio.Task | None = None
 _recovery_task: asyncio.Task | None = None
+RECOVERY_STOP_WAIT_SECONDS = 2.0
 _callbacks: SqlCallbacks | None = None
 _stickers: SqlStickers | None = None
 _learner: StickerLearner | None = None
@@ -485,6 +487,8 @@ async def _start() -> None:
     )
     # 启动时本进程尚不持有任何回合，10 分钟内的悬挂回合也要收。
     await recover_stale(_db, audit, minutes=0)
+    with suppress(Exception):
+        await flush_embedding_outbox(_cost)
     await recover_delegates(
         _db, audit, max_pending=SETTINGS.callback_max_pending_per_chat
     )
@@ -767,6 +771,10 @@ async def _recovery_loop() -> None:
             await recover_stale(_db, _audit, minutes=0)
         except Exception:
             logger.warning("runtime recovery scan failed", exc_info=True)
+        try:
+            await flush_embedding_outbox(_cost)
+        except Exception:
+            logger.warning("runtime embedding outbox replay failed", exc_info=True)
 
 
 async def _health_digest_loop() -> None:
@@ -816,9 +824,24 @@ async def _stop() -> None:
     if _health_digest_task:
         _health_digest_task.cancel()
     if _recovery_task:
-        _recovery_task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await _recovery_task
+        recovery = _recovery_task
+        recovery.cancel()
+        done, _pending = await asyncio.wait(
+            {recovery}, timeout=RECOVERY_STOP_WAIT_SECONDS
+        )
+        if done:
+            with suppress(asyncio.CancelledError, Exception):
+                recovery.result()
+        else:
+            logger.warning("recovery task stop timed out")
+
+            def _consume_recovery(task: asyncio.Task) -> None:
+                if task.cancelled():
+                    return
+                with suppress(BaseException):
+                    task.exception()
+
+            recovery.add_done_callback(_consume_recovery)
     if _service:
         await _service.close()
     if _vectors:
