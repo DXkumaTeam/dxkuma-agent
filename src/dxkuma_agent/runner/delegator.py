@@ -845,9 +845,16 @@ class Delegator:
             else ((path, None) for path in paths)
         )
         with suppress(Exception):
-            for path, _digest in items:
-                # 文件名已绑定内容摘要，不同费用事实不会共享路径；
-                # 不需要再做“读取校验→按路径删除”的非原子两步。
+            for path, digest in items:
+                if digest is not None:
+                    # 旧路径或无法原子认领时仍校验内容身份；内容寻址路径
+                    # 本身已绑定摘要，读取失败（已被他者清理）直接跳过。
+                    try:
+                        current = hashlib.sha256(path.read_bytes()).hexdigest()
+                    except OSError:
+                        continue
+                    if current != digest:
+                        continue
                 path.unlink(missing_ok=True)
 
     @staticmethod
@@ -915,8 +922,21 @@ class Delegator:
             tuple[str, str, list[dict[str, Any]], datetime | None, str, Path, str]
         ] = []
         for path in sorted(self._outbox_dir.glob("*.json")):
+            # 旧格式路径不含内容摘要，其他版本 writer 可能复用同一路径。
+            # 先原子认领成本次独占文件，再把内容归位到内容寻址路径；
+            # 后续清理只删除自己认领的那一份，绝不会碰旧路径上的新费用。
+            claim = path.with_name(
+                f"{path.stem}.claimed.{os.getpid()}.{uuid.uuid4().hex}.json"
+            )
             try:
-                content = path.read_bytes()
+                os.replace(path, claim)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # 无法原子认领时保留原路径读取，由摘要校验兜底清理。
+                claim = path
+            try:
+                content = claim.read_bytes()
                 digest = hashlib.sha256(content).hexdigest()
                 raw = json.loads(content.decode("utf-8"))
                 task_id = str(raw["task_id"])
@@ -941,6 +961,19 @@ class Delegator:
                         }
                     )
                 if task_id and chat_id and events:
+                    canonical = (
+                        self._outbox_dir / f"{task_id}.{charge_key}.{digest[:32]}.json"
+                    )
+                    owned = claim
+                    if claim != canonical:
+                        try:
+                            os.replace(claim, canonical)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            owned = claim
+                        else:
+                            owned = canonical
                     result.append(
                         (
                             task_id,
@@ -948,10 +981,13 @@ class Delegator:
                             events,
                             fallback_at,
                             charge_key,
-                            path,
+                            owned if owned != path else path,
                             digest,
                         )
                     )
+                elif claim != path:
+                    with suppress(OSError):
+                        os.replace(claim, path)
             except Exception:
                 quarantine = path.with_name(f"{path.name}.corrupt")
                 if quarantine.exists():
@@ -959,7 +995,7 @@ class Delegator:
                         f"{path.name}.{uuid.uuid4().hex}.corrupt"
                     )
                 try:
-                    os.replace(path, quarantine)
+                    os.replace(claim, quarantine)
                 except OSError:
                     pass
                 logger.warning(
@@ -1216,6 +1252,20 @@ class Delegator:
                     if raw_events
                     else [canonical]
                 )
+                blocker = getattr(self._db, "pending_cost_blocked_events", None)
+
+                async def blocked_events(
+                    items: list[dict[str, Any]],
+                    *,
+                    _blocker=blocker,
+                    _charge_key=charge_key,
+                ) -> set[str]:
+                    if not callable(_blocker) or not items:
+                        return set()
+                    return await _blocker(task_id, _charge_key, items, session=session)
+
+                blocked_keys = set(disputed_keys)
+                blocked_keys.update(await blocked_events(events))
                 covered_keys: set[str] = set()
 
                 async def pay(
@@ -1239,6 +1289,7 @@ class Delegator:
                         chat_id=str(event.get("chat_id") or snapshot_chat),
                         task_id=task_id,
                         cost_key=ledger_cost_key(charge_key, event_key),
+                        charge_key=charge_key,
                         occurred_at=event.get("incurred_at") or fallback_at,
                         session=session,
                     )
@@ -1246,7 +1297,7 @@ class Delegator:
 
                 for event in events:
                     event_key = str(event["event_key"])
-                    if event_key in disputed_keys:
+                    if event_key in blocked_keys:
                         continue
                     if not await pay(event):
                         return False
@@ -1262,6 +1313,7 @@ class Delegator:
                         task_id, charge_key, session=session
                     )
                     if latest_events:
+                        blocked_keys.update(await blocked_events(latest_events))
                         totals = (
                             sum(
                                 max(0, int(ev.get("tokens") or 0))
@@ -1284,7 +1336,7 @@ class Delegator:
                             )
                         for event in latest_events:
                             event_key = str(event["event_key"])
-                            if event_key in covered_keys or event_key in disputed_keys:
+                            if event_key in covered_keys or event_key in blocked_keys:
                                 continue
                             if not await pay(event):
                                 return False
@@ -1307,14 +1359,14 @@ class Delegator:
                                 "cache_creation": latest_values[2],
                                 "incurred_at": latest.get("incurred_at") or fallback_at,
                             }
-                            if latest_key in disputed_keys:
+                            if latest_key in blocked_keys:
                                 pass
                             elif not await pay(latest_canonical):
                                 return False
                             else:
                                 covered_keys.add(latest_key)
-                if disputed is not None:
-                    settled = covered_keys - disputed_keys
+                if disputed is not None or blocked_keys:
+                    settled = covered_keys - blocked_keys
                     if settled:
                         await self._db.clear_pending_events(
                             task_id,

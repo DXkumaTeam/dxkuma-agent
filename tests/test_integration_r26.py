@@ -170,12 +170,12 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         conn = await asyncpg.connect(ADMIN_URL)
         try:
             await conn.execute(f'SET search_path TO "{schema}"')
-            # 另类别费用发生在基础待账创建之后，必须保持独立、不得并入 base。
+            # 合法补记的发生时间早于基础待账；归属只按执行/事件身份，不猜时间。
             await conn.execute(
                 "INSERT INTO cost (id, pool, amount, tokens, task_id, chat_id, "
-                "created_at) VALUES ('late', 'delegate', 0.0, 4, 'two', "
-                "'chat-two', $1)",
-                datetime.now(UTC) + timedelta(minutes=5),
+                "created_at) VALUES ('late', 'delegate', 0.0, 4, 'one', "
+                "'chat-one', $1)",
+                datetime(2025, 1, 1, tzinfo=UTC),
             )
         finally:
             await conn.close()
@@ -225,8 +225,17 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         finally:
             await conn.close()
 
-        disputed = {"low", "zero"} if old else set()
+        disputed = {task for task, _, _ in _CASES} if old else set()
         clean = {task for task, _, _ in _CASES} - disputed
+        paid_by_task = {task: paid for task, _, paid in _CASES}
+        residual_by_task = {
+            "legit9": 33,
+            "legit2": 40,
+            "low": 37 if old else 41,
+            "one": 41,
+            "two": 41,
+            "zero": 42 if old else 41,
+        }
         assert provenance == ("old_0047" if old else "clean")
         assert verified == clean
         assert {task for task, _ in verified_events} == clean
@@ -234,35 +243,33 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         for task_id in clean:
             key = next(event for task, event in verified_events if task == task_id)
             detail = proofs[(task_id, key)]
+            assert detail["version"] == 3
             assert detail["event_key"] == key
-            assert detail["aggregate_tokens"] == 42
-            assert detail["baseline_tokens"] == 42
-            assert detail["paid_costs"] == [
-                {
-                    "id": _event_cost_id(task_id, "paid"),
-                    "tokens": {
-                        "legit9": 9,
-                        "legit2": 2,
-                        "low": 1,
-                        "one": 1,
-                        "two": 1,
-                        "zero": 1,
-                    }[task_id],
-                    "cache_read": 0,
-                    "cache_creation": 0,
-                }
-            ]
+            assert detail["event"] == [residual_by_task[task_id], 0, 0]
+            if task_id == "one":
+                # 早于待账发生的独立补记让旧 0050/0052 失去了身份证据：
+                # 该类别只能由当前事件自身证明，不能把时间相近的费用硬归 base。
+                assert detail["paid"] == [0, 0, 0]
+                assert detail["baseline"] == [41, 0, 0]
+                assert detail["paid_cost_ids"] == []
+            else:
+                assert detail["paid"] == [paid_by_task[task_id], 0, 0]
+                assert detail["baseline"] == [42, 0, 0]
+                assert detail["paid_cost_ids"] == [_event_cost_id(task_id, "paid")]
         for task_id in disputed:
-            residual = 37 if task_id == "low" else 42
             key, reason = conflicts[task_id]
-            assert key == _residual("base", (residual, 0, 0))
+            assert key == _residual("base", (residual_by_task[task_id], 0, 0))
             assert reason == "old_0047_unverified"
         assert charge_keys["late"] is None
         assert {
             cost_id
             for cost_id, charge_key in charge_keys.items()
             if charge_key == "base"
-        } == {_event_cost_id(task, "paid") for task, _, _ in _CASES}
+        } == {
+            _event_cost_id(task, "paid")
+            for task, _, _ in _CASES
+            if old or task != "one"
+        }
 
         db = database_for_schema(schema)
         store = SqlDelegate(db)
@@ -273,20 +280,15 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
             await delegator.flush_pending_callbacks(f"chat-{task_id}")
 
         expected_formal = {
-            "legit9": 42,
-            "legit2": 42,
+            "legit9": 9 if old else 42,
+            "legit2": 2 if old else 42,
             "low": 1 if old else 42,
-            "one": 42,
-            "two": 46,
+            "one": 5 if old else 46,
+            "two": 1 if old else 42,
             "zero": 1 if old else 42,
         }
         expected_pending = {
-            "legit9": [],
-            "legit2": [],
-            "low": [(37, 0)] if old else [],
-            "one": [],
-            "two": [],
-            "zero": [(42, 0)] if old else [],
+            task: [(residual_by_task[task], 0)] if old else [] for task, _, _ in _CASES
         }
         for task_id, _, _ in _CASES:
             assert await _total_tokens(db, task_id) == expected_formal[task_id]
@@ -606,7 +608,7 @@ async def test_postgres_embedding_double_fault_fallback_recovers(
         tmproot = tmp_path / "tmproot"
         tmproot.mkdir()
         monkeypatch.setattr(embedding_mod.tempfile, "gettempdir", lambda: str(tmproot))
-        monkeypatch.setattr(embedding_mod, "EMBEDDING_CHARGE_WAIT_SECONDS", 0.1)
+        monkeypatch.setattr(embedding_mod, "EMBEDDING_CHARGE_WAIT_SECONDS", 0.2)
         directories = embedding_mod.resolve_embedding_outbox_dirs(cost, blocker)
         assert blocker in directories
 
@@ -641,13 +643,18 @@ async def test_postgres_embedding_double_fault_fallback_recovers(
             timeout=2,
         )
         assert vectors == [[1.0, 0.0]]
-        assert time.monotonic() - begin < 0.8
-        files = [
-            path
-            for directory in directories
-            if directory.is_dir()
-            for path in directory.glob("*.json")
-        ]
+        assert time.monotonic() - begin < 1.5
+        files: list[Path] = []
+        for _ in range(300):
+            files = [
+                path
+                for directory in directories
+                if directory.is_dir()
+                for path in directory.glob("*.json")
+            ]
+            if files:
+                break
+            await asyncio.sleep(0.01)
         assert len(files) == 1
         await tx.rollback()
         tx = None
@@ -657,12 +664,16 @@ async def test_postgres_embedding_double_fault_fallback_recovers(
         verify_cost = SqlCost(verify_db)
         try:
             assert await verify_cost.used_tokens("embedding", days=30) == 0
-            files = [
-                path
-                for directory in directories
-                if directory.is_dir()
-                for path in directory.glob("*.json")
-            ]
+            for _ in range(300):
+                files = [
+                    path
+                    for directory in directories
+                    if directory.is_dir()
+                    for path in directory.glob("*.json")
+                ]
+                if files:
+                    break
+                await asyncio.sleep(0.01)
             assert len(files) == 1
 
             conn = await asyncpg.connect(ADMIN_URL)

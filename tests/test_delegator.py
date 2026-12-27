@@ -383,7 +383,7 @@ async def test_cancel_without_wait_reports_requested(env, monkeypatch) -> None:
 
     import dxkuma_agent.runner.delegator as delegator_mod
 
-    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(delegator_mod, "DELEGATE_CANCEL_WAIT_SECONDS", 2.0)
     monkeypatch.setattr(delegator_mod, "DELEGATE_POLL_SECONDS", 0.01)
     _, store, calls = env
     gate = asyncio.Event()

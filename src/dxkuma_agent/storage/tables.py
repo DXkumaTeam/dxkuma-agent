@@ -544,6 +544,15 @@ pending_cost_proof = Table(
     Column("detail", JSONType, nullable=False),
     _created(),
 )
+# 存量事件必须携带逐事件证明才能结算；运行期新事件不写入本表，按自身构造事实入账。
+pending_cost_proof_required = Table(
+    "pending_cost_proof_required",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("event_key", String(64), primary_key=True),
+    _created(),
+)
 # 未接话来源的保留决定：pending 期间派生 Callback/Intent 不得被其他实例消费。
 round_ephemeral_decision = Table(
     "round_ephemeral_decision",

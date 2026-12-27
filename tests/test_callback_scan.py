@@ -114,10 +114,10 @@ async def test_scan_claims_with_fresh_clock() -> None:
         await db.dispose()
 
 
-async def test_scan_renews_lease_during_long_tick(monkeypatch) -> None:
+async def test_scan_renews_lease_during_long_tick(monkeypatch, tmp_path) -> None:
     from dxkuma_agent.storage import claims as claim_cfg
 
-    db = Database("sqlite+aiosqlite://")
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'lease.db'}")
     await db.create_all()
     callbacks = SqlCallbacks(db)
     now = datetime.now(UTC)

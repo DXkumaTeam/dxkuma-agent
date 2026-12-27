@@ -252,8 +252,9 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             }
         finally:
             await conn.close()
-        assert version == "0052"
+        assert version == "0053"
         assert provenance == "old_0047"
+        # r27：没有计划冲突证据时，合成残量与带历史争议的事件都保守隔离。
         if "b741" in fixture:
             assert {task for task, _, _ in conflicts} == {"append", "paid9", "dims"}
             assert pending == {"dims": (2, 7)}
@@ -261,9 +262,7 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             assert ("paid9", "", None) in conflicts
             assert ("dims", "base", "rest") in conflicts
         else:
-            # r26：b480 的 append 残量 41 + 已付 1 = 42 守恒，可正式结算；
-            # paid9（41 + 9）与 dims（2/7 + 1）不可证明守恒，继续隔离。
-            assert {task for task, _, _ in conflicts} == {"paid9", "dims"}
+            assert {task for task, _, _ in conflicts} == {"append", "paid9", "dims"}
             assert pending == {
                 "append": (41, 0),
                 "paid9": (41, 0),
@@ -296,21 +295,18 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
         for chat in ("c1", "c2", "c3"):
             await delegator.flush_pending_callbacks(chat)
 
-        assert await _total_tokens(db, "append") == (46 if "b480" in fixture else 5)
+        assert await _total_tokens(db, "append") == 5
         assert await _total_tokens(db, "paid9") == 9
         assert await _total_tokens(db, "dims") == 1
         expected_pending: dict[str, list[tuple[int, int]]] = {
-            "append": [],
+            "append": [(41, 0)] if "b480" in fixture else [],
             "paid9": [(41, 0)] if "b480" in fixture else [],
             "dims": [(2, 7)],
         }
         for task_id, expected in expected_pending.items():
             assert await _task_rows(db, task_id) == expected
         disputes = await cost.legacy_disputes()
-        expected_disputes = (
-            {"paid9", "dims"} if "b480" in fixture else {"append", "paid9", "dims"}
-        )
-        assert {row["task_id"] for row in disputes} == expected_disputes
+        assert {row["task_id"] for row in disputes} == {"append", "paid9", "dims"}
         rendered = render_cost({}, {}, legacy_disputes=disputes)
         assert "历史待账争议" in rendered
         assert "paid9" in rendered

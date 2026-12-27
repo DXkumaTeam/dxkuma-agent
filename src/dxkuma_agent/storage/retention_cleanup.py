@@ -113,6 +113,32 @@ async def publish_round_decision(
         await _set_round_decision(s, round_id, chat_id, decision, now)
 
 
+async def ensure_round_decision_kept(db: Database, round_id: str, chat_id: str) -> None:
+    """恢复已交付回合时同步收敛保留决定，不覆盖已经清理的终态。"""
+    now = datetime.now(UTC)
+    async with db.transaction() as s:
+        bind = s.get_bind()
+        insert_cls = sqlite_insert if bind.dialect.name == "sqlite" else pg_insert
+        await s.execute(
+            insert_cls(decision_t)
+            .values(
+                round_id=round_id,
+                chat_id=chat_id,
+                decision=DECISION_KEPT,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=[decision_t.c.round_id],
+                set_={
+                    "chat_id": chat_id,
+                    "decision": DECISION_KEPT,
+                    "updated_at": now,
+                },
+                where=decision_t.c.decision != DECISION_CLEANED,
+            )
+        )
+
+
 def round_origin_visible(origin_column: Any) -> Any:
     """只有已发布保留决定的来源回合派生副作用对消费者可见。"""
     return ~exists(

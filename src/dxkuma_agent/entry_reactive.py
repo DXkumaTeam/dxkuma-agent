@@ -116,7 +116,7 @@ _callback_task: asyncio.Task | None = None
 _embedding_task: asyncio.Task | None = None
 _health_digest_task: asyncio.Task | None = None
 _recovery_task: asyncio.Task | None = None
-_recovery_stopping = False
+_recovery_stops: set[asyncio.Event] = set()
 RECOVERY_STOP_WAIT_SECONDS = 2.0
 _callbacks: SqlCallbacks | None = None
 _stickers: SqlStickers | None = None
@@ -764,26 +764,32 @@ async def _embedding_loop() -> None:
 
 
 async def _recovery_loop() -> None:
-    """运行期持续认领失租回合与到期 ingest 重试，不只在启动时扫描一次。"""
-    global _recovery_stopping
+    """运行期持续认领失租回合与到期 ingest 重试，不只在启动时扫描一次。
+
+    每次循环持有自己的停止事件；同一进程重启新循环不会清除旧循环的停止身份。
+    """
     assert _db is not None and _audit is not None
-    _recovery_stopping = False
-    while not _recovery_stopping:
-        await asyncio.sleep(SETTINGS.recovery_interval_seconds)
-        if _recovery_stopping:
-            return
-        try:
-            await recover_stale(_db, _audit, minutes=0)
-        except Exception:
-            logger.warning("runtime recovery scan failed", exc_info=True)
-        if _recovery_stopping:
-            return
-        try:
-            await flush_embedding_outbox(_cost)
-        except Exception:
-            logger.warning("runtime embedding outbox replay failed", exc_info=True)
-        if _recovery_stopping:
-            return
+    stop = asyncio.Event()
+    _recovery_stops.add(stop)
+    try:
+        while not stop.is_set():
+            await asyncio.sleep(SETTINGS.recovery_interval_seconds)
+            if stop.is_set():
+                return
+            try:
+                await recover_stale(_db, _audit, minutes=0)
+            except Exception:
+                logger.warning("runtime recovery scan failed", exc_info=True)
+            if stop.is_set():
+                return
+            try:
+                await flush_embedding_outbox(_cost)
+            except Exception:
+                logger.warning("runtime embedding outbox replay failed", exc_info=True)
+            if stop.is_set():
+                return
+    finally:
+        _recovery_stops.discard(stop)
 
 
 async def _health_digest_loop() -> None:
@@ -816,8 +822,8 @@ async def _health_digest_loop() -> None:
 
 @driver.on_shutdown
 async def _stop() -> None:
-    global _recovery_stopping
-    _recovery_stopping = True
+    for stop in list(_recovery_stops):
+        stop.set()
     if _cleanup_task:
         _cleanup_task.cancel()
     if _escalation_task:

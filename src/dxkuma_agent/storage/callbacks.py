@@ -84,6 +84,23 @@ class SqlCallbacks:
             await s.execute(stmt)
         return callback_id
 
+    @staticmethod
+    async def _origin_visible_in(
+        session: AsyncSession, origin_round_id: str | None
+    ) -> bool:
+        if origin_round_id is None:
+            return True
+        from dxkuma_agent.storage.tables import round_ephemeral_decision as decision_t
+
+        decision = (
+            await session.execute(
+                select(decision_t.c.decision).where(
+                    decision_t.c.round_id == origin_round_id
+                )
+            )
+        ).scalar_one_or_none()
+        return decision is None or decision == "kept"
+
     async def add_capped(
         self,
         chat_id: str,
@@ -106,7 +123,7 @@ class SqlCallbacks:
                     await lock_forget_version(self._db, s, chat_id),
                     forget_version,
                 )
-            if max_pending > 0:
+            if max_pending > 0 and await self._origin_visible_in(s, origin_round_id):
                 admitted = await self.trim(
                     chat_id,
                     keep=max_pending - 1,
@@ -157,6 +174,7 @@ class SqlCallbacks:
                         update(cb_t)
                         .where(cb_t.c.chat_id == chat_id)
                         .where(cb_t.c.state == "pending")
+                        .where(round_origin_visible(cb_t.c.origin_round_id))
                         .values(state="cancelled")
                     )
                     return True
@@ -164,6 +182,7 @@ class SqlCallbacks:
                     select(cb_t.c.id)
                     .where(cb_t.c.chat_id == chat_id)
                     .where(cb_t.c.state == "pending")
+                    .where(round_origin_visible(cb_t.c.origin_round_id))
                     .order_by(cb_t.c.created_at.desc())
                     .limit(keep)
                 )
@@ -171,6 +190,7 @@ class SqlCallbacks:
                     update(cb_t)
                     .where(cb_t.c.chat_id == chat_id)
                     .where(cb_t.c.state == "pending")
+                    .where(round_origin_visible(cb_t.c.origin_round_id))
                     .where(cb_t.c.id.not_in(kept))
                     .values(state="cancelled")
                 )
@@ -181,6 +201,7 @@ class SqlCallbacks:
                         select(cb_t.c.id, cb_t.c.kind)
                         .where(cb_t.c.chat_id == chat_id)
                         .where(cb_t.c.state == "pending")
+                        .where(round_origin_visible(cb_t.c.origin_round_id))
                         .order_by(cb_t.c.created_at.asc(), cb_t.c.id.asc())
                     )
                 )

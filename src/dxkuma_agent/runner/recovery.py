@@ -31,6 +31,7 @@ from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.ingest import SqlIngestJobs
 from dxkuma_agent.storage.retention_cleanup import (
     delete_side_effects,
+    ensure_round_decision_kept,
     round_ephemeral_cleaned,
     round_side_effect_ids,
 )
@@ -373,6 +374,9 @@ async def _recover_round(
                             incomplete=True,
                         )
                     raise RuntimeError("archive incomplete")
+    # 已交付事实已恢复（即使只读归档/记忆），保留决定必须同步收敛，
+    # 否则合法 Callback/Intent 会被 pending 来源谓词永久挡住。
+    await ensure_round_decision_kept(db, round_id, chat_id)
     if audit_event and audit is not None:
         await audit.write(
             "ingest_recovered",

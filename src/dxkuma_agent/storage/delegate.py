@@ -33,6 +33,10 @@ from dxkuma_agent.storage.tables import pending_cost_clause
 from dxkuma_agent.storage.tables import pending_cost_conflict as pcc_t
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
 from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
+from dxkuma_agent.storage.tables import pending_cost_proof as pcp_t
+from dxkuma_agent.storage.tables import (
+    pending_cost_proof_required as pcr_t,
+)
 from dxkuma_agent.storage.tables import pending_cost_verified as pcv_t
 from dxkuma_agent.storage.tables import (
     pending_cost_verified_event as pcve_t,
@@ -966,6 +970,177 @@ class SqlDelegate:
                 now=now,
             )
         await self._sync_pending_mirror(session, task_id, now=now)
+
+    async def pending_cost_blocked_events(
+        self,
+        task_id: str,
+        charge_key: str,
+        events: list[dict[str, Any]],
+        *,
+        session: AsyncSession,
+    ) -> set[str]:
+        """返回缺少或未通过逐事件证明的存量事件；新运行期事件不设准入门。"""
+        required_keys = set(
+            (
+                await session.execute(
+                    select(pcr_t.c.event_key)
+                    .where(pcr_t.c.task_id == task_id)
+                    .where(pcr_t.c.charge_key == charge_key)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        required = [
+            event for event in events if str(event["event_key"]) in required_keys
+        ]
+        if not required:
+            return set()
+        group = (
+            await session.execute(
+                select(pcv_t.c.task_id)
+                .where(pcv_t.c.task_id == task_id)
+                .where(pcv_t.c.charge_key == charge_key)
+            )
+        ).first()
+        if group is None:
+            return required_keys
+        verified_events = set(
+            (
+                await session.execute(
+                    select(pcve_t.c.event_key)
+                    .where(pcve_t.c.task_id == task_id)
+                    .where(pcve_t.c.charge_key == charge_key)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        proofs = {
+            str(row["event_key"]): row
+            for row in (
+                (
+                    await session.execute(
+                        select(pcp_t.c.event_key, pcp_t.c.kind, pcp_t.c.detail)
+                        .where(pcp_t.c.task_id == task_id)
+                        .where(pcp_t.c.charge_key == charge_key)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        }
+        paid_ids: set[str] = set()
+        for row in proofs.values():
+            detail = row["detail"]
+            if isinstance(detail, str):
+                try:
+                    detail = json.loads(detail)
+                except ValueError:
+                    continue
+            if not isinstance(detail, dict):
+                continue
+            raw_ids = detail.get("paid_cost_ids")
+            if isinstance(raw_ids, list):
+                paid_ids.update(str(item) for item in raw_ids if item)
+        cost_rows: dict[str, dict[str, Any]] = {}
+        if paid_ids:
+            cost_rows = {
+                str(row["id"]): dict(row)
+                for row in (
+                    (
+                        await session.execute(
+                            select(
+                                cost_t.c.id,
+                                cost_t.c.pool,
+                                cost_t.c.task_id,
+                                cost_t.c.tokens,
+                                cost_t.c.cache_read_tokens,
+                                cost_t.c.cache_creation_tokens,
+                            )
+                            .where(cost_t.c.id.in_(sorted(paid_ids)))
+                            .where(cost_t.c.pool == "delegate")
+                            .where(cost_t.c.task_id == task_id)
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+            }
+        blocked: set[str] = set()
+        for event in required:
+            key = str(event["event_key"])
+            if key not in verified_events:
+                blocked.add(key)
+                continue
+            proof = proofs.get(key)
+            if proof is None:
+                blocked.add(key)
+                continue
+            detail = proof["detail"]
+            if isinstance(detail, str):
+                try:
+                    detail = json.loads(detail)
+                except ValueError:
+                    blocked.add(key)
+                    continue
+            if not isinstance(detail, dict) or detail.get("version") != 3:
+                blocked.add(key)
+                continue
+            kind = str(proof["kind"])
+            if kind not in {"charge_conservation", "plan_conflict_documented"}:
+                blocked.add(key)
+                continue
+            values = [
+                max(0, int(event.get("tokens") or 0)),
+                max(0, int(event.get("cache_read") or 0)),
+                max(0, int(event.get("cache_creation") or 0)),
+            ]
+            expected_id = cost_event_id(task_id, ledger_cost_key(charge_key, key))
+            if (
+                detail.get("event_key") != key
+                or detail.get("event") != values
+                or detail.get("event_cost_id") != expected_id
+            ):
+                blocked.add(key)
+                continue
+            charge_total = detail.get("charge_total")
+            paid = detail.get("paid")
+            baseline = detail.get("baseline")
+            if not all(
+                isinstance(item, list)
+                and len(item) == 3
+                and all(isinstance(x, int) and x >= 0 for x in item)
+                for item in (charge_total, paid, baseline)
+            ):
+                blocked.add(key)
+                continue
+            ids = detail.get("paid_cost_ids")
+            if not isinstance(ids, list) or not all(
+                isinstance(item, str) and item for item in ids
+            ):
+                blocked.add(key)
+                continue
+            paid_sum = [0, 0, 0]
+            valid_paid = True
+            for cost_id in ids:
+                row = cost_rows.get(str(cost_id))
+                if row is None:
+                    valid_paid = False
+                    break
+                paid_sum[0] += max(0, int(row["tokens"] or 0))
+                paid_sum[1] += max(0, int(row["cache_read_tokens"] or 0))
+                paid_sum[2] += max(0, int(row["cache_creation_tokens"] or 0))
+            if not valid_paid or paid_sum != paid:
+                blocked.add(key)
+                continue
+            if any(baseline[i] != charge_total[i] + paid[i] for i in range(3)):
+                blocked.add(key)
+                continue
+            if any(values[i] > charge_total[i] for i in range(3)):
+                blocked.add(key)
+                continue
+        return blocked
 
     async def legacy_disputed_keys(
         self,

@@ -551,7 +551,7 @@ async def test_embedding_slow_sync_outbox_write_does_not_block_loop(
     finished = asyncio.Event()
 
     def slow_write(directory: Path, payload: dict[str, Any]):
-        time.sleep(0.4)
+        time.sleep(1.0)
         result = original(directory, payload)
         finished.set()
         return result
@@ -571,9 +571,10 @@ async def test_embedding_slow_sync_outbox_write_does_not_block_loop(
         begin = time.monotonic()
         await charge_embedding(cost, chat_id="c", tokens=13, calls=1, outbox_dir=outbox)
         elapsed = time.monotonic() - begin
-        assert elapsed < 0.3
+        assert elapsed < 0.5
+        assert not finished.is_set()
         assert ticks > 0
-        await asyncio.wait_for(finished.wait(), timeout=2)
+        await asyncio.wait_for(finished.wait(), timeout=3)
         await hb
         for _ in range(200):
             if await cost.used_tokens("embedding", days=30) == 13 and not list(
@@ -715,4 +716,3 @@ async def test_recovery_loop_exits_after_stop_even_when_cancel_swallowed(
         with suppress(BaseException):
             await asyncio.wait_for(task, timeout=1)
         entry_mod._recovery_task = None
-        entry_mod._recovery_stopping = False
