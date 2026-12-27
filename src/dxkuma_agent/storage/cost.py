@@ -128,6 +128,7 @@ class SqlCost:
         chat_id: str = "",
         task_id: str | None = None,
         cost_key: str | None = None,
+        charge_key: str | None = None,
         occurred_at: datetime | None = None,
         session: AsyncSession | None = None,
     ) -> None:
@@ -135,6 +136,14 @@ class SqlCost:
         input_count = max(0, input_tokens)
         cache_read_count = max(0, cache_read)
         cache_creation_count = max(0, cache_creation)
+        resolved_charge = charge_key
+        if resolved_charge is None and pool == "delegate":
+            if cost_key == "base":
+                resolved_charge = "base"
+            elif cost_key:
+                resolved_charge = cost_key.split(":", 1)[0]
+            elif task_id:
+                resolved_charge = "base"
         values = {
             "id": _cost_id(task_id, cost_key),
             "pool": pool,
@@ -145,6 +154,7 @@ class SqlCost:
             "cache_creation_tokens": cache_creation_count,
             "chat_id": chat_id,
             "task_id": task_id,
+            "charge_key": resolved_charge,
         }
         if occurred_at is not None:
             values["created_at"] = _utc(occurred_at)

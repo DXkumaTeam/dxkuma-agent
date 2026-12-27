@@ -68,7 +68,7 @@ from dxkuma_agent.runner.callback_scan import CallbackResult
 from dxkuma_agent.runner.dispatcher import Batch, Dispatcher
 from dxkuma_agent.runner.outcome import RunOutcome
 from dxkuma_agent.runner.pipeline import Phase, Pipeline
-from dxkuma_agent.runner.retention import persists, retention_for
+from dxkuma_agent.runner.retention import DURABLE, persists, retention_for
 from dxkuma_agent.runner.round_config import RoundConfig
 from dxkuma_agent.runner.self_control import RateBudget
 from dxkuma_agent.runner.state import Round, TriggerKind
@@ -93,7 +93,10 @@ from dxkuma_agent.storage.memory_read import SqlMemory
 from dxkuma_agent.storage.offset import SqlOffset
 from dxkuma_agent.storage.presence import SqlPresence
 from dxkuma_agent.storage.retention_cleanup import (
+    DECISION_KEPT,
+    DECISION_PENDING,
     delete_side_effects,
+    publish_round_decision,
     round_side_effects_to_remove,
 )
 from dxkuma_agent.storage.rounds import ROUND_LEASE_SECONDS
@@ -1780,6 +1783,15 @@ class RoundService:
         retention = retention_for(round_trigger)
         tx.retention = retention
         await self._create_round_row(rnd)
+        if self._db is not None:
+            # 副作用属于本回合，保留决定发布前不得对其它实例可见；
+            # 持久回合一开始就确定保留，未接话临时回合要等结算决定。
+            await publish_round_decision(
+                self._db,
+                rnd.id,
+                rnd.chat_id,
+                DECISION_PENDING if retention != DURABLE else DECISION_KEPT,
+            )
         transcript = [
             {
                 "message_id": e.message_id,
@@ -1951,6 +1963,8 @@ class RoundService:
         written = False
         # 未接话的插嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
         ephemeral = not persists(retention, bool(delivered_records))
+        if self._db is not None and not ephemeral:
+            await publish_round_decision(self._db, rnd.id, rnd.chat_id, DECISION_KEPT)
         persist_required = bool(
             rnd.committed and tx.payload and self._db and not ephemeral
         )

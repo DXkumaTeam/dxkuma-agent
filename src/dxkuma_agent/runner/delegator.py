@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -66,6 +67,17 @@ DELEGATE_INNER_STOP_WAIT_SECONDS = max(
 _current_generation: ContextVar[str | None] = ContextVar(
     "dxkuma_delegate_generation", default=None
 )
+
+
+@dataclass(slots=True)
+class _Execution:
+    """单个委托代次的本地任务引用；取消只能作用于启动时绑定的代次。"""
+
+    task_id: str
+    outer: asyncio.Task[None] | None = None
+    inner: asyncio.Task[None] | None = None
+    guardian: asyncio.Task[None] | None = None
+
 
 # 进程内待补写台账的取消用量；按 task_id 共享，故障解除后新消费者也能继续补写。
 _UNPERSISTED_PENDING: dict[
@@ -685,6 +697,7 @@ class Delegator:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._outer_tasks: dict[str, asyncio.Task[None]] = {}
         self._inner_tasks: dict[str, asyncio.Task[None]] = {}
+        self._executions: dict[str, _Execution] = {}
         self._ids: dict[str, str] = {}
         self._preemptible: dict[str, bool] = {}
         self._result_chars = result_chars
@@ -787,59 +800,18 @@ class Delegator:
                 "utf-8"
             )
             digest = hashlib.sha256(raw).hexdigest()[:32]
-            if charge_key == "base":
-                base_path = self._outbox_dir / f"{task_id}.json"
-                if base_path.exists():
-                    if base_path.read_bytes() == raw:
-                        return base_path
-                    path = self._outbox_dir / f"{task_id}.base.{digest}.json"
-                    if path.exists() and path.read_bytes() == raw:
-                        return path
-                else:
-                    path = base_path
-            else:
-                path = self._outbox_dir / f"{task_id}.{charge_key}.{digest}.json"
-                if path.exists():
-                    return path
+            # 路径由任务、费用类别和内容摘要共同决定：不同费用事实永不合法
+            # 复用同一路径，并发清理因此不会误删另一份新费用。
+            path = self._outbox_dir / f"{task_id}.{charge_key}.{digest}.json"
+            if path.exists():
+                return path
             tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             with open(tmp, "wb") as handle:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            if path == self._outbox_dir / f"{task_id}.json":
-                try:
-                    os.link(tmp, path)
-                    tmp.unlink(missing_ok=True)
-                    tmp = None
-                except FileExistsError:
-                    if path.read_bytes() == raw:
-                        tmp.unlink(missing_ok=True)
-                        tmp = None
-                    else:
-                        fallback = self._outbox_dir / f"{task_id}.base.{digest}.json"
-                        if not fallback.exists() or fallback.read_bytes() != raw:
-                            os.replace(tmp, fallback)
-                            tmp = None
-                        else:
-                            tmp.unlink(missing_ok=True)
-                            tmp = None
-                        path = fallback
-                except OSError:
-                    if not path.exists():
-                        os.replace(tmp, path)
-                        tmp = None
-                    else:
-                        fallback = self._outbox_dir / f"{task_id}.base.{digest}.json"
-                        if not fallback.exists() or fallback.read_bytes() != raw:
-                            os.replace(tmp, fallback)
-                            tmp = None
-                        else:
-                            tmp.unlink(missing_ok=True)
-                            tmp = None
-                        path = fallback
-            else:
-                os.replace(tmp, path)
-                tmp = None
+            os.replace(tmp, path)
+            tmp = None
             # 目录 fsync 尽力而为；Windows 上目录 fd 可能不可用。
             try:
                 dir_fd = os.open(self._outbox_dir, os.O_RDONLY)
@@ -873,12 +845,9 @@ class Delegator:
             else ((path, None) for path in paths)
         )
         with suppress(Exception):
-            for path, digest in items:
-                if digest is not None and path.exists():
-                    current = hashlib.sha256(path.read_bytes()).hexdigest()
-                    if current != digest:
-                        # 路径已被并发写入的另一份合法内容复用，不能当旧身份删。
-                        continue
+            for path, _digest in items:
+                # 文件名已绑定内容摘要，不同费用事实不会共享路径；
+                # 不需要再做“读取校验→按路径删除”的非原子两步。
                 path.unlink(missing_ok=True)
 
     @staticmethod
@@ -1037,6 +1006,13 @@ class Delegator:
         self, chat_id: str, task: asyncio.Task[None], task_id: str
     ) -> Callable[[asyncio.Task[None]], None]:
         def done(finished: asyncio.Task[None]) -> None:
+            execution = self._executions.get(task_id)
+            if (
+                execution is not None
+                and (execution.inner is None or execution.inner.done())
+                and (execution.guardian is None or execution.guardian.done())
+            ):
+                self._executions.pop(task_id, None)
             if self._tasks.get(chat_id) is not finished:
                 return
             self._tasks.pop(chat_id, None)
@@ -1122,6 +1098,7 @@ class Delegator:
                 if self._cost is not None:
                     await self._cost.add("delegate", chat_id=chat_id, task_id=task_id)
                 task = asyncio.create_task(self._work(chat_id, task_id, prompt))
+                self._executions[task_id] = _Execution(task_id=task_id, outer=task)
             except BaseException as exc:
                 delegate_store.unregister_delegate_execution(task_id)
                 state = (
@@ -1568,7 +1545,28 @@ class Delegator:
         wait: bool = True,
         forget_version: int | None = None,
     ) -> CancelStatus:
+        """公开取消的完整业务截止：覆盖数据库等待、锁与本地任务退出。"""
+        try:
+            async with asyncio.timeout(DELEGATE_CANCEL_WAIT_SECONDS):
+                return await self._cancel_impl(
+                    chat_id,
+                    guard=guard,
+                    wait=wait,
+                    forget_version=forget_version,
+                )
+        except TimeoutError:
+            return CancelStatus.TIMEOUT
+
+    async def _cancel_impl(
+        self,
+        chat_id: str,
+        *,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        wait: bool = True,
+        forget_version: int | None = None,
+    ) -> CancelStatus:
         local_task: asyncio.Task[None] | None = None
+        generation: _Execution | None = None
         task_id: str | None = None
         async with self._lock(chat_id):
             task = self._cancel_target(chat_id)
@@ -1588,6 +1586,14 @@ class Delegator:
                         return _status_for_state(current["state"])
                 local_task = task
                 task_id = local_id
+                generation = self._executions.get(local_id)
+                if generation is None:
+                    generation = _Execution(
+                        task_id=local_id,
+                        outer=self._outer_tasks.get(chat_id),
+                        inner=self._inner_tasks.get(chat_id),
+                        guardian=self._tasks.get(chat_id),
+                    )
             else:
                 row = await self._db.latest_running(chat_id)
                 if row is None:
@@ -1613,7 +1619,9 @@ class Delegator:
                 return CancelStatus.REQUESTED
             loop = asyncio.get_running_loop()
             deadline = loop.time() + DELEGATE_CANCEL_WAIT_SECONDS
+            assert generation is not None
             current_task: asyncio.Task[None] | None = local_task
+            seen: set[int] = set()
             while True:
                 if current_task is not None and not current_task.done():
                     if current_task.cancelling() == 0:
@@ -1621,34 +1629,45 @@ class Delegator:
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return CancelStatus.TIMEOUT
-                    finished = await _wait_task_until(current_task, remaining)
-                    if not finished:
+                    done, _pending = await asyncio.wait(
+                        {current_task}, timeout=remaining
+                    )
+                    if current_task not in done:
                         return CancelStatus.TIMEOUT
                     if not current_task.cancelled():
                         with suppress(BaseException):
                             current_task.exception()
-                # 外层停止可能留下仍在跑的守护/内层；活动资格未释放前不能
-                # 单方面写 cancelled，也不能越过真实退出状态。
-                inner = self._inner_tasks.get(chat_id)
-                if inner is not None and not inner.done():
-                    current_task = inner
-                    continue
-                outer = self._outer_tasks.get(chat_id)
-                if outer is not None and not outer.done():
-                    current_task = outer
-                    continue
-                guard_task = self._tasks.get(chat_id)
-                if guard_task is not None and not guard_task.done():
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        return CancelStatus.TIMEOUT
-                    if not await _wait_task_until(guard_task, remaining):
-                        return CancelStatus.TIMEOUT
-                break
+                    seen.add(id(current_task))
+                # 只等待取消启动时绑定代次的任务，绝不重新按 chat 读取，
+                # 否则旧取消会误作用到随后合法启动的新代次。
+                next_task: asyncio.Task[None] | None = None
+                for candidate in (
+                    generation.inner,
+                    generation.guardian,
+                    generation.outer,
+                ):
+                    if (
+                        candidate is not None
+                        and not candidate.done()
+                        and id(candidate) not in seen
+                    ):
+                        next_task = candidate
+                        break
+                if next_task is None:
+                    break
+                current_task = next_task
             row = await self._db.by_id(task_id)
             if row is not None and row["state"] == "running":
-                active_inner = self._inner_tasks.get(chat_id)
-                if active_inner is not None and not active_inner.done():
+                active_generation = [
+                    candidate
+                    for candidate in (
+                        generation.inner,
+                        generation.guardian,
+                        generation.outer,
+                    )
+                    if candidate is not None and not candidate.done()
+                ]
+                if active_generation:
                     return CancelStatus.TIMEOUT
                 persisted = await self._finish_with_unpersisted_usage(task_id, chat_id)
                 if persisted is CancelStatus.TIMEOUT:
@@ -1888,6 +1907,10 @@ class Delegator:
             return False
 
     async def _work(self, chat_id: str, task_id: str, prompt: str) -> None:
+        execution = self._executions.get(task_id)
+        if execution is None:
+            execution = _Execution(task_id=task_id)
+            self._executions[task_id] = execution
         lost = asyncio.Event()
         finalizing = asyncio.Event()
         stop_decided = asyncio.Event()
@@ -1896,6 +1919,7 @@ class Delegator:
             self._work_inner(chat_id, task_id, prompt, finalizing, stop_decided)
         )
         self._inner_tasks[chat_id] = inner
+        execution.inner = inner
         lost_wait = asyncio.create_task(lost.wait())
         stop_sent = False
         inner_settled = False
@@ -1975,6 +1999,7 @@ class Delegator:
 
                     guardian = asyncio.create_task(_guard_inner())
                     self._tasks[chat_id] = guardian
+                    execution.guardian = guardian
                     guardian.add_done_callback(self._forget(chat_id, guardian, task_id))
                     guardian_installed = True
             finally:

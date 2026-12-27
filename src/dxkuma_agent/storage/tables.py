@@ -445,6 +445,7 @@ cost = Table(
     Column("cache_read_tokens", Integer, nullable=False, server_default="0"),
     Column("cache_creation_tokens", Integer, nullable=False, server_default="0"),
     Column("task_id", String(64), index=True),
+    Column("charge_key", String(32)),
     _chat(),
     _created(),
 )
@@ -531,6 +532,26 @@ pending_cost_verified_event = Table(
     Column("charge_key", String(32), primary_key=True),
     Column("event_key", String(64), primary_key=True),
     _created(),
+)
+# 逐事件守恒证明：记录该事件归属类别、类别事件总量与已付事件的算术关系。
+pending_cost_proof = Table(
+    "pending_cost_proof",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("event_key", String(64), primary_key=True),
+    Column("kind", String(32), nullable=False),
+    Column("detail", JSONType, nullable=False),
+    _created(),
+)
+# 未接话来源的保留决定：pending 期间派生 Callback/Intent 不得被其他实例消费。
+round_ephemeral_decision = Table(
+    "round_ephemeral_decision",
+    metadata,
+    Column("round_id", String(32), primary_key=True),
+    Column("chat_id", String(128), nullable=False),
+    Column("decision", String(16), nullable=False),
+    _updated(),
 )
 
 scheduled_job = Table(

@@ -17,6 +17,7 @@ from dxkuma_agent.storage.forget import (
     check_forget_version,
     lock_forget_version,
 )
+from dxkuma_agent.storage.retention_cleanup import round_origin_visible
 from dxkuma_agent.storage.tables import callback as cb_t
 
 Guard = Callable[[AsyncSession], Awaitable[None]]
@@ -284,6 +285,7 @@ class SqlCallbacks:
                             )
                         )
                         .where((cb_t.c.fire_at.is_(None)) | (cb_t.c.fire_at <= now))
+                        .where(round_origin_visible(cb_t.c.origin_round_id))
                         .order_by(cb_t.c.created_at)
                     )
                 )
@@ -306,6 +308,7 @@ class SqlCallbacks:
                     update(cb_t)
                     .where(cb_t.c.id == callback_id)
                     .where(or_(cb_t.c.fire_at.is_(None), cb_t.c.fire_at <= claimed_at))
+                    .where(round_origin_visible(cb_t.c.origin_round_id))
                     .where(
                         or_(
                             cb_t.c.state == "pending",

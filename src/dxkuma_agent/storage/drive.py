@@ -16,6 +16,7 @@ from dxkuma_agent.storage.forget import (
     lock_forget_version,
     read_forget_version_in,
 )
+from dxkuma_agent.storage.retention_cleanup import round_origin_visible
 from dxkuma_agent.storage.tables import intent as intent_t
 from dxkuma_agent.storage.tables import proactive_attempt as att_t
 from dxkuma_agent.storage.tables import recall_state as st_t
@@ -268,6 +269,7 @@ class SqlDrive:
                         select(intent_t)
                         .where(intent_t.c.chat_id == chat_id)
                         .where(intent_t.c.state == "pending")
+                        .where(round_origin_visible(intent_t.c.origin_round_id))
                         .where(
                             (intent_t.c.fire_at.is_(None)) | (intent_t.c.fire_at <= now)
                         )

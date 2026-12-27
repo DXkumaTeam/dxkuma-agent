@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import case, delete, or_, select, update
+from sqlalchemy import case, delete, exists, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
@@ -17,8 +17,12 @@ from dxkuma_agent.storage.tables import callback as callback_t
 from dxkuma_agent.storage.tables import delegate_task as delegate_t
 from dxkuma_agent.storage.tables import ephemeral_cleanup as cleanup_t
 from dxkuma_agent.storage.tables import intent as intent_t
+from dxkuma_agent.storage.tables import round_ephemeral_decision as decision_t
 
 _ROUND_EXPORT_KINDS = ("intent_noted", "callback_registered")
+DECISION_PENDING = "pending"
+DECISION_KEPT = "kept"
+DECISION_CLEANED = "cleaned"
 
 
 class RoundSideEffects(set[tuple[str, str]]):
@@ -76,8 +80,51 @@ async def _mark_ephemeral_cleaned(
     )
 
 
+async def _set_round_decision(
+    session: AsyncSession,
+    round_id: str,
+    chat_id: str,
+    decision: str,
+    now: datetime,
+) -> None:
+    bind = session.get_bind()
+    insert_cls = sqlite_insert if bind.dialect.name == "sqlite" else pg_insert
+    await session.execute(
+        insert_cls(decision_t)
+        .values(
+            round_id=round_id,
+            chat_id=chat_id,
+            decision=decision,
+            updated_at=now,
+        )
+        .on_conflict_do_update(
+            index_elements=[decision_t.c.round_id],
+            set_={"chat_id": chat_id, "decision": decision, "updated_at": now},
+        )
+    )
+
+
+async def publish_round_decision(
+    db: Database, round_id: str, chat_id: str, decision: str
+) -> None:
+    """在派生副作用可被消费前持久发布来源回合的保留/清理决定。"""
+    now = datetime.now(UTC)
+    async with db.transaction() as s:
+        await _set_round_decision(s, round_id, chat_id, decision, now)
+
+
+def round_origin_visible(origin_column: Any) -> Any:
+    """只有已发布保留决定的来源回合派生副作用对消费者可见。"""
+    return ~exists(
+        select(decision_t.c.round_id).where(
+            decision_t.c.round_id == origin_column,
+            decision_t.c.decision != DECISION_KEPT,
+        )
+    )
+
+
 async def clear_round_side_effects(db: Database, round_id: str, chat_id: str) -> int:
-    """在一个事务内完成“标记已清理 + 失效同源副作用”。
+    """在一个事务内完成“标记已清理 + 发布决定 + 失效同源副作用”。
 
     先写持久标记，再锁住同源委托行：迟到终态/回投要么先提交后被本次
     按来源删除，要么等锁后看到标记而不再生成可消费 Callback 或正文。
@@ -85,6 +132,7 @@ async def clear_round_side_effects(db: Database, round_id: str, chat_id: str) ->
     now = datetime.now(UTC)
     async with db.transaction() as s:
         await _mark_ephemeral_cleaned(s, round_id, chat_id, now)
+        await _set_round_decision(s, round_id, chat_id, DECISION_CLEANED, now)
         audit_rows = (
             (
                 await s.execute(

@@ -138,12 +138,12 @@ async def test_outbox_second_cleanup_keeps_reused_base_path(tmp_path) -> None:
                     at + timedelta(seconds=1),
                     charge_key="base",
                 )
-                assert (outbox / f"{task_id}.json").exists()
+                assert list(outbox.glob(f"{task_id}.base.*.json"))
 
         first._clear_outbox_paths = hook  # type: ignore[method-assign]
         await first.flush_pending_callbacks("c")
-        # 第一次清理只删 a；路径被 b 合法复用后，第二次清理不得删 b。
-        assert (outbox / f"{task_id}.json").exists()
+        # 第一次清理只删 a；b 使用独立内容寻址路径，不得被旧清理误删。
+        assert list(outbox.glob(f"{task_id}.base.*.json"))
         assert await _task_token_sum(db, task_id) == 9
 
         delegator_mod._UNPERSISTED_PENDING.clear()

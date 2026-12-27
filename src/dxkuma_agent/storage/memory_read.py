@@ -27,6 +27,7 @@ from dxkuma_agent.memory.relationship import (
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.archive import visible as archive_visible
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.retention_cleanup import round_origin_visible
 from dxkuma_agent.storage.tables import (
     affect_fast as affect_t,
 )
@@ -492,6 +493,7 @@ class SqlMemory:
                         select(intent_t)
                         .where(intent_t.c.chat_id == chat_id)
                         .where(intent_t.c.state == "pending")
+                        .where(round_origin_visible(intent_t.c.origin_round_id))
                         .order_by(intent_t.c.created_at)
                     )
                 )

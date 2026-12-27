@@ -4747,8 +4747,8 @@ async def test_cancel_usage_outbox_recovers_when_database_rejects_pending(
                 )
             )
         await asyncio.wait_for(delegator.cancel("c"), timeout=7.0)
-        outbox = delegator._outbox_dir / f"{task_id}.json"
-        assert outbox.is_file()
+        outboxes = list(delegator._outbox_dir.glob(f"{task_id}.base.*.json"))
+        assert len(outboxes) == 1
         release.set()
         async with db.session() as s:
             await s.execute(text("DROP TRIGGER reject_pending"))
@@ -4773,4 +4773,4 @@ async def test_cancel_usage_outbox_recovers_when_database_rejects_pending(
             )
         await db.dispose()
     assert recovered == (42, [], "cancelled")
-    assert not (delegator._outbox_dir / f"{task_id}.json").exists()
+    assert not list(delegator._outbox_dir.glob(f"{task_id}.base.*.json"))

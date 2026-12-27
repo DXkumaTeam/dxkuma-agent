@@ -100,6 +100,32 @@ def resolve_embedding_outbox_dir(
     return Path(tempfile.gettempdir()) / f"dxkuma-embedding-cost-outbox-{digest}"
 
 
+def resolve_embedding_outbox_dirs(
+    cost, explicit: str | Path | None = None
+) -> list[Path]:
+    """返回主目录与故障后备目录；任一可写即可留下可重放费用事实。"""
+    candidates: list[Path] = []
+
+    def add(directory: Path | None) -> None:
+        if directory is not None and directory not in candidates:
+            candidates.append(directory)
+
+    requested = resolve_embedding_outbox_dir(cost, explicit)
+    add(requested)
+    default = resolve_embedding_outbox_dir(cost, None)
+    add(default)
+    db_obj = getattr(cost, "_db", None)
+    dsn = getattr(db_obj, "dsn", None)
+    digest = hashlib.sha256(
+        dsn.encode("utf-8") if isinstance(dsn, str) and dsn else b"local"
+    ).hexdigest()[:16]
+    add(Path(tempfile.gettempdir()) / f"dxkuma-embedding-cost-outbox-fallback-{digest}")
+    if explicit is not None:
+        raw = Path(explicit)
+        add(raw.parent / f".{raw.name}.fallback")
+    return candidates
+
+
 def _utc_iso(at: datetime) -> str:
     normalized = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
     return normalized.isoformat()
@@ -142,6 +168,16 @@ def _write_embedding_outbox(
             extra={"charge_id": payload.get("charge_id")},
         )
         return None
+
+
+def _write_embedding_outbox_any(
+    directories: list[Path], payload: dict[str, Any]
+) -> tuple[Path, str] | None:
+    for directory in directories:
+        result = _write_embedding_outbox(directory, payload)
+        if result is not None:
+            return result
+    return None
 
 
 def _remove_embedding_outbox(path: Path, digest: str) -> None:
@@ -208,12 +244,14 @@ async def charge_embedding(
         "calls": call_count,
         "occurred_at": _utc_iso(occurred_at),
     }
-    directory = resolve_embedding_outbox_dir(cost, outbox_dir)
-    outbox = (
-        _write_embedding_outbox(directory, payload) if directory is not None else None
-    )
+    directories = resolve_embedding_outbox_dirs(cost, outbox_dir)
 
     async def persist() -> None:
+        # 目录创建、写入、fsync 与替换统一移出事件循环，并与数据库写入共享
+        # 同一个业务等待截止，避免磁盘阻塞绕过费用等待上界。
+        written = await asyncio.to_thread(
+            _write_embedding_outbox_any, directories, payload
+        )
         await _apply_embedding_charge(
             cost,
             task_id=task_id,
@@ -223,15 +261,15 @@ async def charge_embedding(
             calls=call_count,
             occurred_at=occurred_at,
         )
-        if outbox is not None:
-            _remove_embedding_outbox(*outbox)
+        if written is not None:
+            await asyncio.to_thread(_remove_embedding_outbox, *written)
 
     # 供应商调用已经发生；计费写入等待期间取消调用不能把成本行一起取消，
     # 要先让计费落库再继续传播取消。
-    task = asyncio.create_task(persist())
-    cancelled: asyncio.CancelledError | None = None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + EMBEDDING_CHARGE_WAIT_SECONDS
+    task = asyncio.create_task(persist())
+    cancelled: asyncio.CancelledError | None = None
     while not task.done():
         remaining = deadline - loop.time()
         if remaining <= 0:
@@ -283,11 +321,20 @@ async def flush_embedding_outbox(
     """重放本地 embedding 费用事实；确定性费用身份保证重复重放幂等。"""
     if cost is None:
         return 0
-    directory = resolve_embedding_outbox_dir(cost, outbox_dir)
-    if directory is None or not directory.is_dir():
+    directories = resolve_embedding_outbox_dirs(cost, outbox_dir)
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+    if not paths:
         return 0
     flushed = 0
-    for path in sorted(directory.glob("*.json")):
+    for path in paths:
         try:
             content = path.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
