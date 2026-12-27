@@ -396,7 +396,14 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
         )
         for row in cost_rows:
             cost_id = str(row["id"])
-            target = known.get(cost_id)
+            existing = row["charge_key"]
+            target: str | None = None
+            if existing is not None and str(existing) not in ("", "base"):
+                # 运行期显式写下的独立类别优先于金额猜测：同额费用不构成
+                # 同一事件或类别的身份依据。
+                target = str(existing)
+            if target is None:
+                target = known.get(cost_id)
             if target is None and aggregates:
                 dims = _paid_values(dict(row))
                 matches = {
@@ -405,7 +412,6 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
                 if len(matches) == 1:
                     target = next(iter(matches))
             if target is None:
-                existing = row["charge_key"]
                 if existing is not None and str(existing) not in charges:
                     # 独立类别没有对应待账行时，保留运行期显式写入的类别；
                     # 只有可能与旧 0052 时间猜测冲突的候选才清空。
@@ -574,17 +580,7 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
         _set_meta(bind, "legacy_gap_scan_done", "1", now)
         return
     _attribute_costs(bind)
-    plan_present, _conservation_present = _negative_evidence(bind)
-    # 正常 0047 计划修复会登记事件/已付差异；旧 b480 0047 不登记，合成
-    # 残量只是改写后的余额。只有存在计划冲突证据时，才把残量视为可追溯差额；
-    # 否则保守隔离，不把无法回溯的旧余额写成正式费用。
-    # 判定结果固化在 meta，降级重升不会因旧证明已被重写而翻案。
-    recorded_trust = _meta(bind, _TRUST_KEY)
-    if recorded_trust in {"trusted", "isolated"}:
-        trust_synthetic = recorded_trust == "trusted"
-    else:
-        trust_synthetic = plan_present
-        _set_meta(bind, _TRUST_KEY, "trusted" if trust_synthetic else "isolated", now)
+    prior_provenance = _meta(bind, _PROVENANCE_KEY)
     any_disputed = False
     for pending in _iter_pending(bind):
         task_id = str(pending["task_id"])
@@ -615,7 +611,10 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
                 paid[index] += dims[index]
         has_plan = _has_plan_conflict(bind, task_id, charge_key)
         has_legacy = _has_legacy_conflict(bind, task_id, charge_key)
-        trusted = (not synthetic_keys and not has_legacy) or has_plan or trust_synthetic
+        # 正常 0047 计划修复会为本类别登记事件/已付差异；旧 b480 不登记，
+        # 合成残量只是改写后的余额。信任只看本任务本类别自己的冲突/事件，
+        # 不看全库其他任务的迁移轨迹。
+        trusted = has_plan or (not synthetic_keys and not has_legacy)
         _clear_verification(bind, task_id, charge_key)
         bind.execute(
             _REQUIRED.delete()
@@ -696,7 +695,17 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
                     paid=paid,
                     now=now,
                 )
-    _set_meta(bind, _PROVENANCE_KEY, _OLD_0047 if any_disputed else _CLEAN, now)
+    # provenance 记录的是升级前是否经过旧 0047 链；本轮新增的保守隔离
+    # 不能把原本 clean 的正常链改写成 old_0047。0051/0052 会用争议把正常链
+    # 误标成 old_0047，而计划冲突是正常 0047 链独有的逐项证据。
+    if prior_provenance == _CLEAN:
+        provenance = _CLEAN
+    elif prior_provenance == _OLD_0047:
+        plan_present, _conservation_present = _negative_evidence(bind)
+        provenance = _CLEAN if plan_present else _OLD_0047
+    else:
+        provenance = _OLD_0047 if any_disputed else _CLEAN
+    _set_meta(bind, _PROVENANCE_KEY, provenance, now)
     _set_meta(bind, "legacy_gap_scan_done", "1", now)
 
 

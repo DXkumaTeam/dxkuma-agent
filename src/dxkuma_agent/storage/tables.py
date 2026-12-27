@@ -339,6 +339,15 @@ callback = Table(
     Column("fire_at", DateTime(timezone=True)),
     _created(),
 )
+# 最近一次登记使用的每会话待发上限；来源回合 from pending 公开为 kept 时
+# 需按该上限重新收敛此前因隐藏而绕过的容量。
+callback_capacity = Table(
+    "callback_capacity",
+    metadata,
+    Column("chat_id", String(128), primary_key=True),
+    Column("max_pending", Integer, nullable=False, server_default="0"),
+    _updated(),
+)
 intent = Table(
     "intent",
     metadata,
@@ -551,6 +560,20 @@ pending_cost_proof_required = Table(
     Column("task_id", String(64), primary_key=True),
     Column("charge_key", String(32), primary_key=True),
     Column("event_key", String(64), primary_key=True),
+    _created(),
+)
+# 迁移时为每条存量待账固化独立权威事实：运行期准入以本表、正式事件行与
+# 费用行交叉核对，而不是让 proof 自己证明自己。
+pending_cost_proof_gate = Table(
+    "pending_cost_proof_gate",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("events", JSONType, nullable=False),
+    Column("event_total", JSONType, nullable=False),
+    Column("paid_total", JSONType, nullable=False),
+    Column("paid_cost_ids", JSONType, nullable=False),
+    Column("baseline", JSONType, nullable=False),
     _created(),
 )
 # 未接话来源的保留决定：pending 期间派生 Callback/Intent 不得被其他实例消费。

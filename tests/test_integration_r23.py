@@ -252,7 +252,7 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             }
         finally:
             await conn.close()
-        assert version == "0053"
+        assert version == "0054"
         assert provenance == "old_0047"
         # r27：没有计划冲突证据时，合成残量与带历史争议的事件都保守隔离。
         if "b741" in fixture:
@@ -316,7 +316,9 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
         await drop_schema(schema)
 
 
-async def test_postgres_current_0046_chain_stays_clean_and_settles() -> None:
+async def test_postgres_current_0046_chain_settles_planned_and_isolates_synthetic() -> (
+    None
+):
     schema = await create_schema()
     db: Database | None = None
     try:
@@ -336,7 +338,8 @@ async def test_postgres_current_0046_chain_stays_clean_and_settles() -> None:
         finally:
             await conn.close()
         assert provenance == "clean"
-        assert legacy_conflicts == 0
+        # append 的合成残量本身没有本类别计划冲突，保守隔离；其余计划冲突账结清。
+        assert legacy_conflicts == 1
 
         db = database_for_schema(schema)
         store = SqlDelegate(db)
@@ -357,12 +360,13 @@ async def test_postgres_current_0046_chain_stays_clean_and_settles() -> None:
         delegator_mod._UNPERSISTED_PENDING.clear()
         for chat in ("c1", "c2", "c3"):
             await delegator.flush_pending_callbacks(chat)
-        assert await _total_tokens(db, "append") == 46
+        assert await _total_tokens(db, "append") == 5
         assert await _total_tokens(db, "paid9") == 42
         assert await _total_tokens(db, "dims") == 42
-        for task_id in ("append", "paid9", "dims"):
-            assert await _task_rows(db, task_id) == []
-        assert await cost.legacy_disputes() == []
+        assert await _task_rows(db, "append") == [(41, 0)]
+        assert await _task_rows(db, "paid9") == []
+        assert await _task_rows(db, "dims") == []
+        assert {row["task_id"] for row in await cost.legacy_disputes()} == {"append"}
     finally:
         if db is not None:
             await db.dispose()

@@ -111,6 +111,10 @@ async def publish_round_decision(
     now = datetime.now(UTC)
     async with db.transaction() as s:
         await _set_round_decision(s, round_id, chat_id, decision, now)
+        if decision == DECISION_KEPT:
+            from dxkuma_agent.storage.callbacks import reapply_callback_capacity
+
+            await reapply_callback_capacity(db, s, chat_id)
 
 
 async def ensure_round_decision_kept(db: Database, round_id: str, chat_id: str) -> None:
@@ -137,6 +141,15 @@ async def ensure_round_decision_kept(db: Database, round_id: str, chat_id: str) 
                 where=decision_t.c.decision != DECISION_CLEANED,
             )
         )
+        current = (
+            await s.execute(
+                select(decision_t.c.decision).where(decision_t.c.round_id == round_id)
+            )
+        ).scalar_one_or_none()
+        if current == DECISION_KEPT:
+            from dxkuma_agent.storage.callbacks import reapply_callback_capacity
+
+            await reapply_callback_capacity(db, s, chat_id)
 
 
 def round_origin_visible(origin_column: Any) -> Any:

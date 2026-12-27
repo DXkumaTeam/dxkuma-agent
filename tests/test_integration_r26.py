@@ -225,8 +225,8 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         finally:
             await conn.close()
 
-        disputed = {task for task, _, _ in _CASES} if old else set()
-        clean = {task for task, _, _ in _CASES} - disputed
+        clean = set() if old else {"low", "zero"}
+        disputed = {task for task, _, _ in _CASES} - clean
         paid_by_task = {task: paid for task, _, paid in _CASES}
         residual_by_task = {
             "legit9": 33,
@@ -236,26 +236,21 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
             "two": 41,
             "zero": 42 if old else 41,
         }
+        # 正常链里只有本类别有逐项计划冲突的 low/zero 可证；其余合成残量
+        # 不再互相借全局 evidence，保守隔离。旧 b480 链完全没有本类别计划证据。
         assert provenance == ("old_0047" if old else "clean")
-        assert verified == clean
-        assert {task for task, _ in verified_events} == clean
+        assert verified == (set() if old else clean)
+        assert {task for task, _ in verified_events} == (set() if old else clean)
         assert set(conflicts) == disputed
         for task_id in clean:
             key = next(event for task, event in verified_events if task == task_id)
             detail = proofs[(task_id, key)]
-            assert detail["version"] == 3
+            assert detail["version"] == 4
             assert detail["event_key"] == key
             assert detail["event"] == [residual_by_task[task_id], 0, 0]
-            if task_id == "one":
-                # 早于待账发生的独立补记让旧 0050/0052 失去了身份证据：
-                # 该类别只能由当前事件自身证明，不能把时间相近的费用硬归 base。
-                assert detail["paid"] == [0, 0, 0]
-                assert detail["baseline"] == [41, 0, 0]
-                assert detail["paid_cost_ids"] == []
-            else:
-                assert detail["paid"] == [paid_by_task[task_id], 0, 0]
-                assert detail["baseline"] == [42, 0, 0]
-                assert detail["paid_cost_ids"] == [_event_cost_id(task_id, "paid")]
+            assert detail["paid"] == [paid_by_task[task_id], 0, 0]
+            assert detail["baseline"] == [42, 0, 0]
+            assert detail["paid_cost_ids"] == [_event_cost_id(task_id, "paid")]
         for task_id in disputed:
             key, reason = conflicts[task_id]
             assert key == _residual("base", (residual_by_task[task_id], 0, 0))
@@ -268,8 +263,9 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         } == {
             _event_cost_id(task, "paid")
             for task, _, _ in _CASES
-            if old or task != "one"
+            if old or task not in {"one"}
         }
+        assert charge_keys[_event_cost_id("one", "paid")] == ("base" if old else None)
 
         db = database_for_schema(schema)
         store = SqlDelegate(db)
@@ -280,15 +276,16 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
             await delegator.flush_pending_callbacks(f"chat-{task_id}")
 
         expected_formal = {
-            "legit9": 9 if old else 42,
-            "legit2": 2 if old else 42,
+            "legit9": 9,
+            "legit2": 2,
             "low": 1 if old else 42,
-            "one": 5 if old else 46,
-            "two": 1 if old else 42,
+            "one": 5,
+            "two": 1,
             "zero": 1 if old else 42,
         }
         expected_pending = {
-            task: [(residual_by_task[task], 0)] if old else [] for task, _, _ in _CASES
+            task: ([] if (not old and task in clean) else [(residual_by_task[task], 0)])
+            for task, _, _ in _CASES
         }
         for task_id, _, _ in _CASES:
             assert await _total_tokens(db, task_id) == expected_formal[task_id]

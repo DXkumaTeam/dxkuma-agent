@@ -261,28 +261,28 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
                 "task": "good41",
                 "residual": (40, 0, 0),
                 "paid": (1, 0, 0),
-                "conflict": "legacy",
+                "conflict": "plan",
                 "baseline": (41, 0, 0),
             },
             {
                 "task": "good43",
                 "residual": (42, 0, 0),
                 "paid": (1, 0, 0),
-                "conflict": "legacy",
+                "conflict": "plan",
                 "baseline": (43, 0, 0),
             },
             {
                 "task": "good73",
                 "residual": (66, 12, 3),
                 "paid": (7, 4, 2),
-                "conflict": "legacy",
+                "conflict": "plan",
                 "baseline": (73, 16, 5),
             },
             {
                 "task": "goodzero",
                 "residual": (0, 16, 17),
                 "paid": (0, 4, 1),
-                "conflict": "legacy",
+                "conflict": "plan",
                 "baseline": (0, 20, 18),
             },
             {
@@ -331,15 +331,11 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
             detail = proofs[task]
             if isinstance(detail, str):
                 detail = json.loads(detail)
-            assert detail["version"] == 3
+            assert detail["version"] == 4
             assert detail["baseline"] == list(case["baseline"])
             assert detail["paid"] == list(case["paid"])
             assert detail["paid_cost_ids"] == [_paid_cost_id(task)]
-            assert detail["baseline_source"] == (
-                "plan_conflict"
-                if case["conflict"] == "plan"
-                else "event_plus_paid_cost"
-            )
+            assert detail["baseline_source"] == "plan_conflict"
 
         delegator_mod._UNPERSISTED_PENDING.clear()
         delegator = Delegator(

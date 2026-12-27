@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
+from sqlalchemy import CursorResult, RowMapping, and_, case, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.claims import stale_cutoff, utcnow
@@ -19,6 +21,7 @@ from dxkuma_agent.storage.forget import (
 )
 from dxkuma_agent.storage.retention_cleanup import round_origin_visible
 from dxkuma_agent.storage.tables import callback as cb_t
+from dxkuma_agent.storage.tables import callback_capacity as cap_t
 
 Guard = Callable[[AsyncSession], Awaitable[None]]
 
@@ -64,6 +67,7 @@ class SqlCallbacks:
             kind=source,
             payload=payload,
             fire_at=fire_at or datetime.now(UTC),
+            created_at=utcnow(),
         )
         if session is not None:
             if forget_version is not None:
@@ -123,6 +127,18 @@ class SqlCallbacks:
                     await lock_forget_version(self._db, s, chat_id),
                     forget_version,
                 )
+            now = datetime.now(UTC)
+            insert_cls = (
+                sqlite_insert if s.get_bind().dialect.name == "sqlite" else pg_insert
+            )
+            await s.execute(
+                insert_cls(cap_t)
+                .values(chat_id=chat_id, max_pending=max_pending, updated_at=now)
+                .on_conflict_do_update(
+                    index_elements=[cap_t.c.chat_id],
+                    set_={"max_pending": max_pending, "updated_at": now},
+                )
+            )
             if max_pending > 0 and await self._origin_visible_in(s, origin_round_id):
                 admitted = await self.trim(
                     chat_id,
@@ -507,3 +523,36 @@ class SqlCallbacks:
         if dead:
             self._db.notify_job(callback_id)
         return attempts
+
+
+async def reapply_callback_capacity(
+    db: Database,
+    session: AsyncSession,
+    chat_id: str,
+) -> None:
+    """来源回合公开为 kept 后，把此前隐藏的待发记录重新压回会话上限。"""
+    cap = (
+        await session.execute(
+            select(cap_t.c.max_pending).where(cap_t.c.chat_id == chat_id)
+        )
+    ).scalar_one_or_none()
+    if cap is None or int(cap) <= 0:
+        return
+    await lock_forget_version(db, session, chat_id)
+    priority = case((cb_t.c.kind == _TASK_COMPLETION, 2), else_=1)
+    kept = (
+        select(cb_t.c.id)
+        .where(cb_t.c.chat_id == chat_id)
+        .where(cb_t.c.state == "pending")
+        .where(round_origin_visible(cb_t.c.origin_round_id))
+        .order_by(priority.desc(), cb_t.c.created_at.desc(), cb_t.c.id.desc())
+        .limit(int(cap))
+    )
+    await session.execute(
+        update(cb_t)
+        .where(cb_t.c.chat_id == chat_id)
+        .where(cb_t.c.state == "pending")
+        .where(round_origin_visible(cb_t.c.origin_round_id))
+        .where(cb_t.c.id.not_in(kept))
+        .values(state="cancelled")
+    )

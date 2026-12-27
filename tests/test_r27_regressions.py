@@ -64,18 +64,25 @@ async def _unused_run(prompt: str, chat_id: str) -> str:
     return "unused"
 
 
-def _load_0053() -> ModuleType:
-    path = (
-        Path(__file__).resolve().parents[1]
-        / "migrations"
-        / "versions"
-        / "0053_verified_conservation_and_attribution.py"
-    )
-    spec = importlib.util.spec_from_file_location("migration_0053_r27", path)
+def _load_migration(filename: str, name: str) -> ModuleType:
+    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / filename
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_0053() -> ModuleType:
+    return _load_migration(
+        "0053_verified_conservation_and_attribution.py", "migration_0053_r27"
+    )
+
+
+def _load_0054() -> ModuleType:
+    return _load_migration(
+        "0054_scoped_proof_gate_and_capacity.py", "migration_0054_r27"
+    )
 
 
 def _residual(charge_key: str, values: tuple[int, int, int]) -> str:
@@ -237,14 +244,14 @@ def _seed_task(
 
 
 def _migrate_0053(path: Path) -> None:
-    migration = _load_0053()
-    engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
-    try:
-        with engine.begin() as conn:
-            with Operations.context(MigrationContext.configure(conn)):
-                migration.upgrade()
-    finally:
-        engine.dispose()
+    for migration in (_load_0053(), _load_0054()):
+        engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
+        try:
+            with engine.begin() as conn:
+                with Operations.context(MigrationContext.configure(conn)):
+                    migration.upgrade()
+        finally:
+            engine.dispose()
 
 
 async def _flush_db(path: Path, chats: list[str]) -> None:
@@ -330,8 +337,8 @@ def test_0053_arbitrary_dimension_conservation_settles_normal_chain(
                     task_id=task_id,
                     residual=residual,
                     paid=paid,
-                    plan=task_id == "badcache",
-                    proof=(task_id == "badcache"),
+                    plan=True,
+                    proof=True,
                 )
     finally:
         engine.dispose()
@@ -359,16 +366,13 @@ def test_0053_arbitrary_dimension_conservation_settles_normal_chain(
         assert required == set(cases)
         for task_id, (_residual_v, paid, baseline) in cases.items():
             detail = proofs[task_id]
-            assert detail["version"] == 3
-            assert detail["paid"] == list(paid)
+            assert detail["version"] == 4
+            assert detail["paid"] == list(paid), task_id
             assert detail["baseline"] == list(baseline)
             assert detail["baseline"] == [
                 detail["charge_total"][i] + detail["paid"][i] for i in range(3)
             ]
-            if task_id == "badcache":
-                assert detail["baseline_source"] == "plan_conflict"
-            else:
-                assert detail["baseline_source"] == "event_plus_paid_cost"
+            assert detail["baseline_source"] == "plan_conflict"
     finally:
         engine.dispose()
 
@@ -544,6 +548,17 @@ def test_0053_charge_attribution_ignores_occurrence_time_and_settles_early_late(
                 )
             conn.execute(
                 conflict_t.insert().values(
+                    id="plan-one",
+                    task_id="one",
+                    charge_key="base",
+                    kind="event_amount_mismatch",
+                    event_key="paid",
+                    detail={"kind": "event_amount_mismatch"},
+                    created_at=now,
+                )
+            )
+            conn.execute(
+                conflict_t.insert().values(
                     id="legacy-one",
                     task_id="one",
                     charge_key="base",
@@ -613,7 +628,7 @@ def test_0053_proof_is_runtime_settlement_admission(tmp_path: Path) -> None:
                     task_id=task_id,
                     residual=residual,
                     paid=paid,
-                    plan=task_id == "other",
+                    plan=True,
                     proof=task_id == "other",
                 )
     finally:

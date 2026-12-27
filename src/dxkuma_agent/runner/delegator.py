@@ -922,6 +922,22 @@ class Delegator:
             tuple[str, str, list[dict[str, Any]], datetime | None, str, Path, str]
         ] = []
         for path in sorted(self._outbox_dir.glob("*.json")):
+            # 旧 writer 可能把新费用写回旧路径；如果同摘要的内容寻址副本
+            # 已存在，旧路径由另一个清理者持有，本次不移动/删除它。
+            if path.name.count(".") == 1:
+                try:
+                    base_content = path.read_bytes()
+                except OSError:
+                    continue
+                sibling = self._outbox_dir / (
+                    f"{path.stem}.base."
+                    f"{hashlib.sha256(base_content).hexdigest()[:32]}.json"
+                )
+                try:
+                    if sibling.exists() and sibling.read_bytes() == base_content:
+                        continue
+                except OSError:
+                    pass
             # 旧格式路径不含内容摘要，其他版本 writer 可能复用同一路径。
             # 先原子认领成本次独占文件，再把内容归位到内容寻址路径；
             # 后续清理只删除自己认领的那一份，绝不会碰旧路径上的新费用。
@@ -974,17 +990,82 @@ class Delegator:
                             owned = claim
                         else:
                             owned = canonical
-                    result.append(
-                        (
-                            task_id,
-                            chat_id,
-                            events,
-                            fallback_at,
-                            charge_key,
-                            owned if owned != path else path,
-                            digest,
+                    if claim == path and owned == path:
+                        # 两次原子改归位都失败：旧路径仍是复用的名字，先保留
+                        # 一份内容寻址快照作为文件实例所有权，再清理旧路径；
+                        # 旧路径存在时旧 writer 会改走后备内容寻址路径。
+                        snapshot_ok = False
+                        try:
+                            canonical.parent.mkdir(parents=True, exist_ok=True)
+                            existing_ok = (
+                                canonical.exists() and canonical.read_bytes() == content
+                            )
+                            if not existing_ok:
+                                tmp = canonical.with_name(
+                                    f".{canonical.name}.{os.getpid()}."
+                                    f"{uuid.uuid4().hex}.tmp"
+                                )
+                                try:
+                                    with open(tmp, "wb") as handle:
+                                        handle.write(content)
+                                        handle.flush()
+                                        os.fsync(handle.fileno())
+                                    os.replace(tmp, canonical)
+                                    tmp = None
+                                finally:
+                                    if tmp is not None:
+                                        with suppress(OSError):
+                                            tmp.unlink(missing_ok=True)
+                            snapshot_ok = True
+                        except OSError:
+                            snapshot_ok = False
+                        if snapshot_ok:
+                            result.append(
+                                (
+                                    task_id,
+                                    chat_id,
+                                    events,
+                                    fallback_at,
+                                    charge_key,
+                                    path,
+                                    digest,
+                                )
+                            )
+                            result.append(
+                                (
+                                    task_id,
+                                    chat_id,
+                                    events,
+                                    fallback_at,
+                                    charge_key,
+                                    canonical,
+                                    digest,
+                                )
+                            )
+                        else:
+                            result.append(
+                                (
+                                    task_id,
+                                    chat_id,
+                                    events,
+                                    fallback_at,
+                                    charge_key,
+                                    path,
+                                    digest,
+                                )
+                            )
+                    else:
+                        result.append(
+                            (
+                                task_id,
+                                chat_id,
+                                events,
+                                fallback_at,
+                                charge_key,
+                                owned if owned != path else path,
+                                digest,
+                            )
                         )
-                    )
                 elif claim != path:
                     with suppress(OSError):
                         os.replace(claim, path)
