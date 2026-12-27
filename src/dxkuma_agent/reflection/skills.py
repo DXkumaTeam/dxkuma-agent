@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dxkuma_agent.memory.embedding import Embedder, embed_metered
+from dxkuma_agent.memory.embedding import Embedder, admit_embedding, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
 from dxkuma_agent.storage.skills import SqlSkills
 
@@ -43,6 +43,8 @@ class SkillWriter:
         collection: str = "skill",
         threshold: float = 0.85,
         cost=None,
+        embedding_cap: int | None = None,
+        audit=None,
     ) -> None:
         self._skills = skills
         self._vectors = vectors
@@ -50,8 +52,22 @@ class SkillWriter:
         self._collection = collection
         self._threshold = threshold
         self._cost = cost
+        if embedding_cap is None:
+            from dxkuma_agent.config import SETTINGS
+
+            embedding_cap = SETTINGS.cost_cap_embedding
+        self._embedding_cap = max(0, int(embedding_cap))
+        self._audit = audit
 
     async def _embed(self, text: str, *, chat_id: str = "") -> list[float] | None:
+        if not await admit_embedding(
+            self._cost,
+            cap=self._embedding_cap,
+            chat_id=chat_id,
+            path="reflection_skill",
+            audit=self._audit,
+        ):
+            return None
         try:
             return (
                 await embed_metered(

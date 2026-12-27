@@ -71,10 +71,13 @@ class SqlRoundStore:
             return bool(result.rowcount)
 
     async def close(self, r: Round, *, owner_id: str | None = None) -> bool:
+        now = datetime.now(UTC)
         stmt = round_t.update().where(round_t.c.id == r.id)
         if owner_id is not None:
             stmt = stmt.where(round_t.c.owner_id == owner_id)
             stmt = stmt.where(round_t.c.state.in_(["queued", "running"]))
+            stmt = stmt.where(round_t.c.lease_until.is_not(None))
+            stmt = stmt.where(round_t.c.lease_until > now)
         async with self._db.session() as s:
             result = cast(
                 "CursorResult[Any]",
@@ -84,10 +87,32 @@ class SqlRoundStore:
                         committed=r.committed,
                         braked=r.braked,
                         degraded=r.degraded,
-                        closed_at=datetime.now(UTC),
+                        closed_at=now,
                         owner_id=None,
                         lease_until=None,
                     )
+                ),
+            )
+            return bool(result.rowcount)
+
+    async def expire_lease(
+        self,
+        round_id: str,
+        owner_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """主动让当前持有者的租约过期，使失败收尾保持可被恢复器认领。"""
+        at = now or datetime.now(UTC)
+        async with self._db.session() as s:
+            result = cast(
+                "CursorResult[Any]",
+                await s.execute(
+                    round_t.update()
+                    .where(round_t.c.id == round_id)
+                    .where(round_t.c.owner_id == owner_id)
+                    .where(round_t.c.state.in_(["queued", "running"]))
+                    .values(lease_until=at - timedelta(seconds=1))
                 ),
             )
             return bool(result.rowcount)

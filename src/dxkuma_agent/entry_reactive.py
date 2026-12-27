@@ -6,6 +6,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -693,6 +694,7 @@ async def _reflection_loop() -> None:
         cost=_cost,
         audit=_audit,
         cap=SETTINGS.cost_cap_reflection,
+        embedding_cap=SETTINGS.cost_cap_embedding,
     )
     await loop.backfill_skills()
     while True:
@@ -815,6 +817,8 @@ async def _stop() -> None:
         _health_digest_task.cancel()
     if _recovery_task:
         _recovery_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await _recovery_task
     if _service:
         await _service.close()
     if _vectors:

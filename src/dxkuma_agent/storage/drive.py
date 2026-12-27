@@ -80,9 +80,16 @@ class SqlDrive:
             )
 
     async def partial(
-        self, chat_id: str, *, now: datetime, base_seconds: float, ratio: float
+        self,
+        chat_id: str,
+        *,
+        now: datetime,
+        base_seconds: float,
+        ratio: float,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await self._set(
                 s,
                 chat_id,
@@ -96,9 +103,15 @@ class SqlDrive:
             )
 
     async def arm_override(
-        self, chat_id: str, *, now: datetime, seconds: float
+        self,
+        chat_id: str,
+        *,
+        now: datetime,
+        seconds: float,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await self._set(
                 s,
                 chat_id,
@@ -140,10 +153,16 @@ class SqlDrive:
         return [_aware_row(row) for row in rows]
 
     async def add_attempt(
-        self, chat_id: str, round_id: str, *, now: datetime | None = None
+        self,
+        chat_id: str,
+        round_id: str,
+        *,
+        now: datetime | None = None,
+        guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> str:
         attempt_id = uuid.uuid4().hex
-        async with self._db.session() as s:
+        async with self._db.transaction() as s:
+            await self._db.guard_write(s, guard)
             await s.execute(
                 att_t.insert().values(
                     id=attempt_id,

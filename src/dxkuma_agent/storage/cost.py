@@ -311,7 +311,11 @@ class SqlCost:
                     & (pending_t.c.charge_key == conflict_t.c.charge_key),
                 ).outerjoin(delegate_t, delegate_t.c.id == conflict_t.c.task_id)
             )
-            .where(conflict_t.c.kind == "legacy_balance_unverifiable")
+            .where(
+                conflict_t.c.kind.in_(
+                    ("legacy_balance_unverifiable", "event_identity_conflict")
+                )
+            )
             .order_by(
                 conflict_t.c.created_at, conflict_t.c.task_id, conflict_t.c.charge_key
             )

@@ -1580,21 +1580,22 @@ class SdkRoundExecutor:
             ):
                 return fail("真人正说话，先让这轮，稍后再委托")
             preemptible = autonomous and self._cfg.delegate_preemptible
+            start_kwargs: dict[str, Any] = {
+                "preemptible": preemptible,
+                "forget_version": tx.forget_version,
+            }
+            if tx.has_owner:
+                start_kwargs["owner_guard"] = tx.check_owner_in
             try:
-                if tx.has_owner:
+                try:
                     task_id = await self._delegator.start(
-                        chat_id,
-                        prompt,
-                        preemptible=preemptible,
-                        forget_version=tx.forget_version,
-                        owner_guard=tx.check_owner_in,
+                        chat_id, prompt, origin_round_id=round.id, **start_kwargs
                     )
-                else:
+                except TypeError as exc:
+                    if "origin_round_id" not in str(exc):
+                        raise
                     task_id = await self._delegator.start(
-                        chat_id,
-                        prompt,
-                        preemptible=preemptible,
-                        forget_version=tx.forget_version,
+                        chat_id, prompt, **start_kwargs
                     )
             except ForgetVersionMismatch:
                 return fail("会话已遗忘，委托未启动")

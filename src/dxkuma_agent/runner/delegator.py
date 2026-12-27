@@ -741,7 +741,9 @@ class Delegator:
         if not self._outbox_dir.is_dir():
             return []
         if charge_key == "base":
-            return [self._outbox_dir / f"{task_id}.json"]
+            paths = [self._outbox_dir / f"{task_id}.json"]
+            paths.extend(sorted(self._outbox_dir.glob(f"{task_id}.base.*.json")))
+            return paths
         return sorted(self._outbox_dir.glob(f"{task_id}.{charge_key}.*.json"))
 
     def _write_outbox(
@@ -772,18 +774,68 @@ class Delegator:
                             if isinstance(event.get("incurred_at"), datetime)
                             else None
                         ),
+                        "conflicted": bool(event.get("conflicted")),
                     }
                     for event in events
                 ],
             }
-            path = self._outbox_path(task_id, charge_key, unique=True)
+            raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode(
+                "utf-8"
+            )
+            digest = hashlib.sha256(raw).hexdigest()[:32]
+            if charge_key == "base":
+                base_path = self._outbox_dir / f"{task_id}.json"
+                if base_path.exists():
+                    if base_path.read_bytes() == raw:
+                        return base_path
+                    path = self._outbox_dir / f"{task_id}.base.{digest}.json"
+                    if path.exists() and path.read_bytes() == raw:
+                        return path
+                else:
+                    path = base_path
+            else:
+                path = self._outbox_dir / f"{task_id}.{charge_key}.{digest}.json"
+                if path.exists():
+                    return path
             tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            with open(tmp, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False))
+            with open(tmp, "wb") as handle:
+                handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, path)
-            tmp = None
+            if path == self._outbox_dir / f"{task_id}.json":
+                try:
+                    os.link(tmp, path)
+                    tmp.unlink(missing_ok=True)
+                    tmp = None
+                except FileExistsError:
+                    if path.read_bytes() == raw:
+                        tmp.unlink(missing_ok=True)
+                        tmp = None
+                    else:
+                        fallback = self._outbox_dir / f"{task_id}.base.{digest}.json"
+                        if not fallback.exists() or fallback.read_bytes() != raw:
+                            os.replace(tmp, fallback)
+                            tmp = None
+                        else:
+                            tmp.unlink(missing_ok=True)
+                            tmp = None
+                        path = fallback
+                except OSError:
+                    if not path.exists():
+                        os.replace(tmp, path)
+                        tmp = None
+                    else:
+                        fallback = self._outbox_dir / f"{task_id}.base.{digest}.json"
+                        if not fallback.exists() or fallback.read_bytes() != raw:
+                            os.replace(tmp, fallback)
+                            tmp = None
+                        else:
+                            tmp.unlink(missing_ok=True)
+                            tmp = None
+                        path = fallback
+            else:
+                os.replace(tmp, path)
+                tmp = None
             # 目录 fsync 尽力而为；Windows 上目录 fd 可能不可用。
             try:
                 dir_fd = os.open(self._outbox_dir, os.O_RDONLY)
@@ -847,7 +899,10 @@ class Delegator:
                 continue
             if cls._event_identity(previous) == cls._event_identity(event):
                 continue
-            # 同键金额/发生时间不一致时不能静默丢弃；派生稳定新键保留两份事实。
+            # 同键金额/发生时间不一致时不能静默丢弃；两份事实保留为身份
+            # 争议，不自动相加成两笔正式费用，派生稳定新键承载第二份证据。
+            previous["conflicted"] = True
+            changed = True
             digest = hashlib.sha256(
                 f"{key}:{cls._event_identity(event)}".encode()
             ).hexdigest()[:24]
@@ -860,6 +915,7 @@ class Delegator:
             if new_key not in by_key:
                 clone = dict(event)
                 clone["event_key"] = new_key
+                clone["conflicted"] = True
                 merged.append(clone)
                 by_key[new_key] = clone
                 changed = True
@@ -894,6 +950,7 @@ class Delegator:
                             "cache_read": int(item.get("cache_read") or 0),
                             "cache_creation": int(item.get("cache_creation") or 0),
                             "incurred_at": at,
+                            "conflicted": bool(item.get("conflicted")),
                         }
                     )
                 if task_id and chat_id and events:
@@ -901,6 +958,18 @@ class Delegator:
                         (task_id, chat_id, events, fallback_at, charge_key, path)
                     )
             except Exception:
+                quarantine = path.with_name(f"{path.name}.corrupt")
+                if quarantine.exists():
+                    quarantine = path.with_name(
+                        f"{path.name}.{uuid.uuid4().hex}.corrupt"
+                    )
+                try:
+                    os.replace(path, quarantine)
+                except OSError:
+                    pass
+                logger.warning(
+                    "delegate cost outbox corrupted; quarantined: %s", path.name
+                )
                 continue
         return result
 
@@ -941,9 +1010,10 @@ class Delegator:
         self, chat_id: str, task: asyncio.Task[None], task_id: str
     ) -> Callable[[asyncio.Task[None]], None]:
         def done(finished: asyncio.Task[None]) -> None:
+            if self._tasks.get(chat_id) is not finished:
+                return
+            self._tasks.pop(chat_id, None)
             delegate_store.unregister_delegate_execution(task_id)
-            if self._tasks.get(chat_id) is finished:
-                self._tasks.pop(chat_id, None)
             lock = self._locks.get(chat_id)
             if lock is not None and not lock.locked() and not lock._waiters:
                 self._locks.pop(chat_id, None)
@@ -962,7 +1032,14 @@ class Delegator:
         preemptible: bool = False,
         forget_version: int | None = None,
         owner_guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        origin_round_id: str | None = None,
     ) -> str | None:
+        if origin_round_id is None and owner_guard is not None:
+            owner = getattr(owner_guard, "__self__", None)
+            round_obj = getattr(owner, "round", None)
+            candidate = getattr(round_obj, "id", None)
+            if isinstance(candidate, str) and candidate:
+                origin_round_id = candidate
         async with self._lock(chat_id):
             if self.busy(chat_id):
                 return None
@@ -984,6 +1061,7 @@ class Delegator:
                     + timedelta(seconds=delegate_store.DELEGATE_LEASE_SECONDS),
                     forget_version=forget_version,
                     guard=owner_guard,
+                    origin_round_id=origin_round_id,
                 )
             except IntegrityError as exc:
                 message = str(exc.orig)
@@ -1398,6 +1476,7 @@ class Delegator:
                             content=content,
                             max_pending=self._callback_max_pending,
                             meta={"execution_generation": row["id"]},
+                            origin_round_id=current.get("origin_round_id"),
                             session=session,
                         )
                         delivered += 1
@@ -1765,6 +1844,7 @@ class Delegator:
                 if lost.is_set() and not inner.done():
                     await stop_inner()
         finally:
+            guardian_installed = False
             try:
                 lost_wait.cancel()
                 await _wait_task_bounded(lost_wait, 1.0)
@@ -1774,18 +1854,32 @@ class Delegator:
                     with suppress(BaseException):
                         inner.exception()
                 if not inner.done():
-                    # 不配合取消的内层不得拖住委托生命周期；后台结束后收回异常。
-                    def _collect(task: asyncio.Task[None]) -> None:
-                        if task.cancelled():
-                            return
-                        with suppress(BaseException):
-                            task.exception()
+                    # 不配合取消的内层不得拖住外层等待，但心跳、本地活动登记与
+                    # busy 保护要持续到内层真正退出，避免过期回收器提前接管。
 
-                    inner.add_done_callback(_collect)
+                    async def _guard_inner() -> None:
+                        try:
+                            try:
+                                await inner
+                            except asyncio.CancelledError:
+                                if not inner.done():
+                                    inner.cancel()
+                            except BaseException:
+                                pass
+                        finally:
+                            heartbeat.cancel()
+                            await _wait_task_bounded(heartbeat, 1.0)
+                            delegate_store.unregister_delegate_execution(task_id)
+
+                    guardian = asyncio.create_task(_guard_inner())
+                    self._tasks[chat_id] = guardian
+                    guardian.add_done_callback(self._forget(chat_id, guardian, task_id))
+                    guardian_installed = True
             finally:
-                heartbeat.cancel()
-                await _wait_task_bounded(heartbeat, 1.0)
-                delegate_store.unregister_delegate_execution(task_id)
+                if not guardian_installed:
+                    heartbeat.cancel()
+                    await _wait_task_bounded(heartbeat, 1.0)
+                    delegate_store.unregister_delegate_execution(task_id)
 
     async def _admit(self, chat_id: str, task_id: str) -> bool:
         async with self._db.transaction() as session:
@@ -1918,6 +2012,7 @@ class Delegator:
                                 content=content,
                                 max_pending=self._callback_max_pending,
                                 meta={"execution_generation": task_id},
+                                origin_round_id=(locked or {}).get("origin_round_id"),
                                 session=session,
                             )
                         else:

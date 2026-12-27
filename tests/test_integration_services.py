@@ -2761,7 +2761,9 @@ async def test_postgres_0048_repairs_ledger_stamped_after_old_0047() -> None:
             await conn.close()
         assert version == "0050"
         assert pending == 33
-        assert set(kinds) == {"event_amount_mismatch", "legacy_balance_unverifiable"}
+        # 父版 0049 发现该任务已有 conflict 即跳过整组 legacy 标注；
+        # 冻结后的历史迁移保持同一语义。
+        assert set(kinds) == {"event_amount_mismatch"}
     finally:
         admin = await asyncpg.connect(admin_url)
         try:

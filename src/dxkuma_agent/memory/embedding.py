@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from typing import Protocol
 
 METER: ContextVar[list[int] | None] = ContextVar("embed_tokens", default=None)
+EMBEDDING_CHARGE_WAIT_SECONDS = 2.0
 
 
 class Embedder(Protocol):
@@ -82,11 +83,32 @@ async def charge_embedding(
     # 要先让计费落库再继续传播取消。
     task = asyncio.create_task(persist())
     cancelled: asyncio.CancelledError | None = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + EMBEDDING_CHARGE_WAIT_SECONDS
     while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
         try:
-            await asyncio.shield(task)
+            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
         except asyncio.CancelledError as exc:
             cancelled = exc
+        except TimeoutError:
+            break
+    if not task.done():
+        # 计费任务已进入后台：数据库长期阻塞不能把业务等待变成无期限。
+        def _consume(done: asyncio.Task[None]) -> None:
+            if done.cancelled():
+                return
+            try:
+                done.exception()
+            except BaseException:
+                pass
+
+        task.add_done_callback(_consume)
+        if cancelled is not None:
+            raise cancelled
+        return
     if task.cancelled():
         if cancelled is not None:
             raise cancelled

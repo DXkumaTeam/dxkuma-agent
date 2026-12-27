@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from dxkuma_agent.storage.pending_cost_migration import (
+    legacy_gap_scan_done,
+    mark_legacy_gap_scan_done,
     mark_provenance,
     record_legacy_gaps,
 )
@@ -896,7 +898,12 @@ def _create_and_upgrade_sqlite(conn: Connection) -> None:
         conn, mark_legacy="pending_cost_legacy" not in existing_tables
     )
     if "pending_cost" in existing_tables:
-        record_legacy_gaps(conn, now)
+        if not legacy_gap_scan_done(conn):
+            record_legacy_gaps(conn, now)
+            mark_legacy_gap_scan_done(conn, now)
+    else:
+        # 全新 SQLite 库没有历史余额；后续重启不把数据库级来源套到新账上。
+        mark_legacy_gap_scan_done(conn, now)
     backfill_job_recovery(conn)
 
 

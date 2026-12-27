@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 from alembic import op
 
-from dxkuma_agent.storage.pending_cost_migration import (
+from migrations.frozen_pending_cost_0047 import (
     ensure_repair_tables,
     repair_pending_cost,
 )

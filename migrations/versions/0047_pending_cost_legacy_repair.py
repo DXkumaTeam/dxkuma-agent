@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 from alembic import op
 
-from dxkuma_agent.storage.pending_cost_migration import (
+from migrations.frozen_pending_cost_0047 import (
     drop_repair_tables,
     ensure_repair_tables,
     repair_pending_cost,

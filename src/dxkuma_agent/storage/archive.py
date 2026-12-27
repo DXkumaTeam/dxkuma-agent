@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -12,6 +13,7 @@ from sqlalchemy import RowMapping, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.memory.embedding import Embedder, embed_metered
 from dxkuma_agent.memory.vectors import VectorStore
@@ -35,13 +37,13 @@ class ArchiveEntry:
     seq: int = 0
 
 
-def _entry_ids(entries: list[ArchiveEntry]) -> list[tuple[str, bool]]:
-    """为回合归档生成确定性身份；并发恢复同一事实只落一行。"""
+def entry_ordinals(entries: list[ArchiveEntry]) -> list[int]:
+    """按完整序列计算同一事实的出现序号，避免部分恢复重排身份。"""
     seen: dict[tuple[object, ...], int] = {}
-    result: list[tuple[str, bool]] = []
+    result: list[int] = []
     for entry in entries:
         if not entry.round_id:
-            result.append((uuid.uuid4().hex, False))
+            result.append(0)
             continue
         base = (
             entry.chat_id,
@@ -53,6 +55,30 @@ def _entry_ids(entries: list[ArchiveEntry]) -> list[tuple[str, bool]]:
         )
         ordinal = seen.get(base, 0)
         seen[base] = ordinal + 1
+        result.append(ordinal)
+    return result
+
+
+def _entry_ids(
+    entries: list[ArchiveEntry], *, ordinals: list[int] | None = None
+) -> list[tuple[str, bool]]:
+    """为回合归档生成确定性身份；并发恢复同一事实只落一行。"""
+    if ordinals is not None and len(ordinals) != len(entries):
+        raise ValueError("ordinals 数量必须与 entries 一致")
+    computed = entry_ordinals(entries) if ordinals is None else ordinals
+    result: list[tuple[str, bool]] = []
+    for entry, ordinal in zip(entries, computed, strict=True):
+        if not entry.round_id:
+            result.append((uuid.uuid4().hex, False))
+            continue
+        base = (
+            entry.chat_id,
+            entry.round_id,
+            entry.role,
+            entry.kind,
+            entry.sender_id or "",
+            entry.content,
+        )
         digest = hashlib.sha256(
             "\x1f".join(str(part) for part in (*base, ordinal)).encode("utf-8")
         ).hexdigest()
@@ -60,6 +86,12 @@ def _entry_ids(entries: list[ArchiveEntry]) -> list[tuple[str, bool]]:
             (uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-archive:{digest}").hex, True)
         )
     return result
+
+
+def archive_entry_ids(
+    entries: list[ArchiveEntry], *, ordinals: list[int] | None = None
+) -> list[tuple[str, bool]]:
+    return _entry_ids(entries, ordinals=ordinals)
 
 
 def visible(entry, current_chat_id: str, private_owner: str | None) -> bool:
@@ -118,13 +150,15 @@ async def write_archive(
     model: str = "",
     forget_version: int | None = None,
     cost=None,
+    guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    ordinals: list[int] | None = None,
 ) -> int:
     if not entries:
         return 0
     chat_id = entries[0].chat_id
     inserted = 0
     try:
-        identities = _entry_ids(entries)
+        identities = _entry_ids(entries, ordinals=ordinals)
         recorded = [
             (row_id, deterministic, e)
             for (row_id, deterministic), e in zip(identities, entries, strict=True)
@@ -132,6 +166,7 @@ async def write_archive(
         insert_cls = sqlite_insert if db.dialect == "sqlite" else pg_insert
         ensured = 0
         async with db.session() as s:
+            await db.guard_write(s, guard)
             if not await _version_current(db, s, chat_id, forget_version):
                 return 0
             for row_id, deterministic, e in recorded:
@@ -171,6 +206,7 @@ async def write_archive(
             vectors_batch = []
         if vectors and vectors_batch:
             async with db.session() as s:
+                await db.guard_write(s, guard)
                 if not await _version_current(db, s, chat_id, forget_version):
                     return 0
                 for (row_id, _deterministic, e), vector in zip(
@@ -195,11 +231,16 @@ async def write_archive(
                         .values(embedded=True)
                     )
         async with db.session() as s:
+            await db.guard_write(s, guard)
             if not await _version_current(db, s, chat_id, forget_version):
                 return 0
             await _failure(s, chat_id, ok=True, threshold=threshold)
         return len(entries)
-    except Exception:
+    except Exception as exc:
+        from dxkuma_agent.runner.transaction import JobInvalidated
+
+        if isinstance(exc, JobInvalidated):
+            raise
         async with db.session() as s:
             failed = await _failure(s, chat_id, ok=False, threshold=threshold)
         if failed:

@@ -52,6 +52,7 @@ class ReflectionLoop:
         cost=None,
         audit: AuditSink | None = None,
         cap: int = 0,
+        embedding_cap: int | None = None,
     ) -> None:
         self._db = db
         self._drive = drive
@@ -67,6 +68,8 @@ class ReflectionLoop:
                 collection=skill_collection,
                 threshold=skill_threshold,
                 cost=cost,
+                embedding_cap=embedding_cap,
+                audit=audit,
             )
             if vectors is not None and embedder is not None
             else None

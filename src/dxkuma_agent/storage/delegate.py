@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -31,6 +33,7 @@ from dxkuma_agent.storage.tables import pending_cost_clause
 from dxkuma_agent.storage.tables import pending_cost_conflict as pcc_t
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
 from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
+from dxkuma_agent.storage.tables import pending_cost_verified as pcv_t
 
 DELEGATE_LEASE_SECONDS = 120.0
 
@@ -78,6 +81,31 @@ def _reclaimable(row: dict) -> bool:
     return True
 
 
+def _event_conflict_id(
+    task_id: str,
+    charge_key: str,
+    event_key: str,
+    event: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    detail = {
+        "kind": "event_identity_conflict",
+        "reason": "same_event_key_different_payload",
+        "event": {
+            "event_key": event_key,
+            "tokens": int(event.get("tokens") or 0),
+            "cache_read": int(event.get("cache_read") or 0),
+            "cache_creation": int(event.get("cache_creation") or 0),
+        },
+    }
+    payload = json.dumps(
+        [task_id, charge_key, "event_identity_conflict", event_key, detail],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32], detail
+
+
 class SqlDelegate:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -109,6 +137,7 @@ class SqlDelegate:
         lease_until: datetime | None = None,
         forget_version: int | None = None,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        origin_round_id: str | None = None,
     ) -> str:
         task_id = uuid.uuid4().hex
         async with self._db.transaction() as s:
@@ -120,6 +149,7 @@ class SqlDelegate:
                     id=task_id,
                     chat_id=chat_id,
                     prompt=prompt,
+                    origin_round_id=origin_round_id,
                     forget_version=forget_version,
                     preemptible=preemptible,
                     cancel_requested=False,
@@ -481,6 +511,14 @@ class SqlDelegate:
         row = (await session.execute(stmt)).mappings().first()
         if row is None:
             raise RuntimeError(f"pending_cost 行缺失：{task_id}/{charge_key}")
+        # 运行期新建的待账账目具有完整事件证据，不属于旧 0047 历史余额。
+        await session.execute(
+            self._insert_cls(self._db.dialect)(pcv_t)
+            .values(task_id=task_id, charge_key=charge_key, created_at=now)
+            .on_conflict_do_nothing(
+                index_elements=[pcv_t.c.task_id, pcv_t.c.charge_key]
+            )
+        )
         return dict(row)
 
     async def _ensure_legacy_events(
@@ -883,24 +921,58 @@ class SqlDelegate:
         *,
         session: AsyncSession,
     ) -> tuple[bool, set[str]] | None:
-        """返回 legacy_balance_unverifiable 争议范围：整条待账或指定事件键。"""
+        """返回历史/身份争议范围：整条待账或指定事件键。"""
         rows = (
             (
                 await session.execute(
-                    select(pcc_t.c.event_key)
+                    select(pcc_t.c.event_key, pcc_t.c.created_at)
                     .where(pcc_t.c.task_id == task_id)
                     .where(pcc_t.c.charge_key == charge_key)
-                    .where(pcc_t.c.kind == "legacy_balance_unverifiable")
+                    .where(
+                        pcc_t.c.kind.in_(
+                            ("legacy_balance_unverifiable", "event_identity_conflict")
+                        )
+                    )
                 )
             )
-            .scalars()
+            .mappings()
             .all()
         )
         if not rows:
             return None
-        if any(value is None for value in rows):
-            return True, set()
-        return False, {str(value) for value in rows}
+        per_event = {
+            str(row["event_key"]) for row in rows if row["event_key"] is not None
+        }
+        group_times = [
+            _as_utc(row["created_at"])
+            for row in rows
+            if row["event_key"] is None and isinstance(row["created_at"], datetime)
+        ]
+        has_group = any(row["event_key"] is None for row in rows)
+        if has_group:
+            events = (
+                (
+                    await session.execute(
+                        select(pce_t.c.event_key, pce_t.c.created_at)
+                        .where(pce_t.c.task_id == task_id)
+                        .where(pce_t.c.charge_key == charge_key)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            if events and group_times:
+                latest = max(group_times)
+                for event in events:
+                    created = event["created_at"]
+                    if not isinstance(created, datetime):
+                        continue
+                    if _as_utc(created) <= latest:
+                        per_event.add(str(event["event_key"]))
+                return False, per_event
+            if not per_event:
+                return True, set()
+        return False, per_event
 
     async def pending_cost_conflicts(
         self,
@@ -1188,6 +1260,7 @@ class SqlDelegate:
                     "cache_read": cache_read,
                     "cache_creation": cache_creation,
                     "incurred_at": event.get("incurred_at"),
+                    "conflicted": bool(event.get("conflicted")),
                 }
             )
         if not normalized:
@@ -1309,6 +1382,28 @@ class SqlDelegate:
                         updated_at=now,
                     )
                 )
+            for event in normalized:
+                if not event.get("conflicted"):
+                    continue
+                event_key = str(event["event_key"])
+                conflict_id, detail = _event_conflict_id(
+                    task_id, cost_key, event_key, event
+                )
+                exists = (
+                    await s.execute(select(pcc_t.c.id).where(pcc_t.c.id == conflict_id))
+                ).scalar_one_or_none()
+                if exists is None:
+                    await s.execute(
+                        pcc_t.insert().values(
+                            id=conflict_id,
+                            task_id=task_id,
+                            charge_key=cost_key,
+                            kind="event_identity_conflict",
+                            event_key=event_key,
+                            detail=detail,
+                            created_at=now,
+                        )
+                    )
             await self._recompute_pending_row(
                 s,
                 task_id=task_id,

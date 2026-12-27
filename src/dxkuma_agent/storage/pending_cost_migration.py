@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -110,6 +110,7 @@ _VERIFIED = sa.Table(
 )
 
 _PROVENANCE_KEY = "legacy_provenance"
+_SCAN_DONE_KEY = "legacy_gap_scan_done"
 _OLD_0047 = "old_0047"
 
 
@@ -649,6 +650,32 @@ def _add_legacy_conflict(
     return True
 
 
+def _utc_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return (
+            value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        )
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return (
+            parsed.replace(tzinfo=UTC)
+            if parsed.tzinfo is None
+            else parsed.astimezone(UTC)
+        )
+    return None
+
+
+def legacy_gap_scan_done(bind: Any) -> bool:
+    return _meta_value(bind, _SCAN_DONE_KEY) == "1"
+
+
+def mark_legacy_gap_scan_done(bind: Any, now: datetime) -> None:
+    _set_meta(bind, _SCAN_DONE_KEY, "1", now)
+
+
 def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
     """暴露经过旧版 0047 改写、无法核销的余额缺口。
 
@@ -714,6 +741,7 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
                     (str(row["task_id"]), str(row["charge_key"])), []
                 ).append(row)
         existing: set[tuple[str, str, str | None]] = set()
+        conflict_times: dict[tuple[str, str], datetime] = {}
         for start in range(0, len(task_ids), 500):
             chunk = task_ids[start : start + 500]
             placeholders = ", ".join(f":t{index}" for index in range(len(chunk)))
@@ -721,7 +749,7 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
             for item in (
                 bind.execute(
                     sa.text(
-                        "SELECT task_id, charge_key, event_key "
+                        "SELECT task_id, charge_key, event_key, created_at "
                         "FROM pending_cost_conflict "
                         "WHERE kind = 'legacy_balance_unverifiable' "
                         f"AND task_id IN ({placeholders})"
@@ -731,13 +759,27 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
                 .mappings()
                 .all()
             ):
-                existing.add(
-                    (
-                        str(item["task_id"]),
-                        str(item["charge_key"]),
-                        item["event_key"],
-                    )
-                )
+                key = (str(item["task_id"]), str(item["charge_key"]))
+                existing.add((*key, item["event_key"]))
+                at = _utc_time(item["created_at"])
+                if at is not None and (
+                    key not in conflict_times or at > conflict_times[key]
+                ):
+                    conflict_times[key] = at
+        verified: set[tuple[str, str]] = set()
+        if _has_table(bind, "pending_cost_verified"):
+            for start in range(0, len(task_ids), 500):
+                chunk = task_ids[start : start + 500]
+                placeholders = ", ".join(f":t{index}" for index in range(len(chunk)))
+                params = {f"t{index}": value for index, value in enumerate(chunk)}
+                for item in bind.execute(
+                    sa.text(
+                        "SELECT task_id, charge_key FROM pending_cost_verified "
+                        f"WHERE task_id IN ({placeholders})"
+                    ),
+                    params,
+                ).mappings():
+                    verified.add((str(item["task_id"]), str(item["charge_key"])))
         paid_by_task: dict[str, list[dict[str, Any]]] = {}
         if _has_table(bind, "cost"):
             for start in range(0, len(task_ids), 500):
@@ -762,15 +804,22 @@ def record_legacy_gaps(bind: Any, now: datetime) -> list[tuple[str, str]]:
         for pending in pending_rows:
             task_id = str(pending["task_id"])
             charge_key = str(pending["charge_key"])
+            if (task_id, charge_key) in verified:
+                continue
             events = sorted(
                 events_by_key.get((task_id, charge_key), []),
                 key=lambda row: str(row["event_key"]),
             )
+            latest_conflict = conflict_times.get((task_id, charge_key))
             if events:
                 for event in events:
                     event_key = str(event["event_key"])
                     if (task_id, charge_key, event_key) in existing:
                         continue
+                    if latest_conflict is not None:
+                        event_time = _utc_time(event.get("created_at"))
+                        if event_time is not None and event_time > latest_conflict:
+                            continue
                     if _add_legacy_conflict(
                         bind,
                         task_id=task_id,

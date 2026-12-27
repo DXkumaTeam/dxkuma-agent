@@ -2288,6 +2288,7 @@ class RoundService:
                     model=self._cfg.embed_model,
                     forget_version=forget_version_start,
                     cost=self._cost,
+                    guard=tx.check_owner_in if tx.has_owner else None,
                 )
                 if entries and archived < len(entries):
                     # 版本不符时提前返回 0；达失败阈值时只吞异常仍返回实际
@@ -2296,6 +2297,8 @@ class RoundService:
                         forgotten = True
                     else:
                         archive_incomplete = True
+            except JobInvalidated:
+                ownership_lost = True
             except Exception as exc:
                 if await _archive_version_changed():
                     forgotten = True
@@ -2308,23 +2311,29 @@ class RoundService:
             and not await owner_guard.check()
         ):
             ownership_lost = True
+        drive_guard = tx.check_owner_in if tx.has_owner else None
         if self._drive and delivered_records and not ownership_lost and not forgotten:
             expects_reply = any(r.expects_reply for r in delivered_records)
-            if expects_reply:
-                await self._drive.arm_override(
-                    str(chat),
-                    now=datetime.now(UTC),
-                    seconds=self._cfg.override_seconds,
-                )
-            if kind is GateKind.PERIODIC:
-                await self._drive.add_attempt(str(chat), rnd.id)
-                if not expects_reply:
-                    await self._drive.partial(
+            try:
+                if expects_reply:
+                    await self._drive.arm_override(
                         str(chat),
                         now=datetime.now(UTC),
-                        base_seconds=self._cfg.reconnect_base,
-                        ratio=self._cfg.reconnect_partial_ratio,
+                        seconds=self._cfg.override_seconds,
+                        guard=drive_guard,
                     )
+                if kind is GateKind.PERIODIC:
+                    await self._drive.add_attempt(str(chat), rnd.id, guard=drive_guard)
+                    if not expects_reply:
+                        await self._drive.partial(
+                            str(chat),
+                            now=datetime.now(UTC),
+                            base_seconds=self._cfg.reconnect_base,
+                            ratio=self._cfg.reconnect_partial_ratio,
+                            guard=drive_guard,
+                        )
+            except JobInvalidated:
+                ownership_lost = True
         elif (
             self._drive
             and kind is GateKind.PERIODIC
@@ -2337,12 +2346,16 @@ class RoundService:
         ):
             # 合法沉默（已提交、无发送）同样消费了这次周期评估，不能继续
             # 停留在此前已经到期的 next_due_at 上被下一轮扫描立刻重选。
-            await self._drive.partial(
-                str(chat),
-                now=datetime.now(UTC),
-                base_seconds=self._cfg.reconnect_base,
-                ratio=self._cfg.reconnect_partial_ratio,
-            )
+            try:
+                await self._drive.partial(
+                    str(chat),
+                    now=datetime.now(UTC),
+                    base_seconds=self._cfg.reconnect_base,
+                    ratio=self._cfg.reconnect_partial_ratio,
+                    guard=drive_guard,
+                )
+            except JobInvalidated:
+                ownership_lost = True
         if self._decisions and not ownership_lost and not forgotten:
             await self._decisions.write(
                 str(chat),
@@ -2423,9 +2436,25 @@ class RoundService:
                 job_id = await jobs.enqueue(rnd.id, rnd.chat_id, recover_reason)
         await tx.close(braked=rnd.braked)
         await self._stop_round_heartbeat(rnd.id)
-        if self._round_store and not superseded and not ownership_lost:
-            with suppress(Exception):
-                await self._close_owned_round(rnd)
+        can_close_round = bool(
+            self._round_store and not superseded and not ownership_lost
+        )
+        round_closed = False
+        if ephemeral:
+            if job_id is not None or recover_reason is None:
+                if can_close_round:
+                    with suppress(Exception):
+                        await self._close_owned_round(rnd)
+                    round_closed = True
+        elif recover_reason is None or job_id is not None:
+            if can_close_round:
+                with suppress(Exception):
+                    await self._close_owned_round(rnd)
+                round_closed = True
+        else:
+            # 恢复载体登记失败时不得关闭回合：保持可被恢复扫描认领的
+            # 过期租约，否则隐私擦除/归档补写永久失去入口。
+            await self._expire_round_lease(rnd)
         ephemeral_cleanup_failed = False
         ephemeral_error_type = "RuntimeError"
         if ephemeral:
@@ -2443,6 +2472,11 @@ class RoundService:
                 elif self._db is not None:
                     async with self._db.session() as s:
                         await scrub_round_transcript(s, rnd.id, rnd.chat_id)
+            except asyncio.CancelledError:
+                if job_id is None and not round_closed:
+                    with suppress(Exception):
+                        await self._expire_round_lease(rnd)
+                raise
             except Exception as exc:
                 ephemeral_cleanup_failed = True
                 ephemeral_error_type = type(exc).__name__
@@ -2453,7 +2487,6 @@ class RoundService:
                         chat_id=rnd.chat_id,
                         error_type=ephemeral_error_type,
                     )
-            if ephemeral_cleanup_failed:
                 # 预登记作业保持 pending，交给下方立即重试或运行期消费者；
                 # 失败计数由重试结果统一推进，避免一次失败计两次。
                 if job_id is None and jobs is not None:
@@ -2461,9 +2494,21 @@ class RoundService:
                         job_id = await jobs.enqueue(
                             rnd.id, rnd.chat_id, "ephemeral_cleanup"
                         )
-            elif job_id is not None and jobs is not None:
-                with suppress(Exception):
-                    await jobs.mark_ingested(job_id)
+                if job_id is None and not round_closed:
+                    with suppress(Exception):
+                        await self._expire_round_lease(rnd)
+                elif job_id is not None and not round_closed and can_close_round:
+                    with suppress(Exception):
+                        await self._close_owned_round(rnd)
+                    round_closed = True
+            else:
+                if job_id is not None and jobs is not None:
+                    with suppress(Exception):
+                        await jobs.mark_ingested(job_id)
+                elif not round_closed and can_close_round:
+                    with suppress(Exception):
+                        await self._close_owned_round(rnd)
+                    round_closed = True
         if (
             self._db is not None
             and jobs is not None
@@ -2497,6 +2542,23 @@ class RoundService:
                 raise
             # 兼容旧测试替身 store 的 close(r) 签名。
             await self._round_store.close(rnd)
+
+    async def _expire_round_lease(self, rnd: Any) -> None:
+        expire = getattr(self._round_store, "expire_lease", None)
+        if callable(expire):
+            await expire(rnd.id, self._owner_id)
+            return
+        if self._db is None:
+            return
+        now = datetime.now(UTC)
+        async with self._db.session() as s:
+            await s.execute(
+                round_t.update()
+                .where(round_t.c.id == rnd.id)
+                .where(round_t.c.owner_id == self._owner_id)
+                .where(round_t.c.state.in_(["queued", "running"]))
+                .values(lease_until=now - timedelta(seconds=1))
+            )
 
     async def _maybe_touch_slow(self, chat: ChatKey, records: list) -> None:
         if not self._slow or not records or chat.scope is not Scope.GROUP:

@@ -349,8 +349,24 @@ async def test_outbox_same_key_conflicting_payloads_are_both_preserved(
                 is not None
             )
         await delegator.flush_pending_callbacks("c")
-        assert await _task_token_sum(db, task_id) == 13
-        assert await store.pending_cost_entries(task_id=task_id) == []
+        # 同键不同金额保留两份证据为显式身份争议，不再自动相加成正式费用。
+        assert await _task_token_sum(db, task_id) == 0
+        entries = await store.pending_cost_entries(task_id=task_id)
+        assert sum(int(entry["tokens"]) for entry in entries) == 13
+        async with db.session() as s:
+            conflicts = (
+                (
+                    await s.execute(
+                        select(conflict_t.c.kind, conflict_t.c.event_key).where(
+                            conflict_t.c.task_id == task_id
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        assert {row["kind"] for row in conflicts} == {"event_identity_conflict"}
+        assert len({row["event_key"] for row in conflicts}) == 2
         assert not list(outbox.glob(f"{task_id}.late.*.json"))
     finally:
         await db.dispose()
@@ -662,6 +678,13 @@ async def test_heartbeat_cannot_revive_expired_lease_and_close_requires_owner(
     assert lease < datetime.now(UTC)
     round_.state = RoundState.ARCHIVED
     assert await store.close(round_, owner_id="other") is False
+    assert await store.close(round_, owner_id="owner-1") is False
+    async with db.session() as s:
+        await s.execute(
+            round_t.update()
+            .where(round_t.c.id == round_.id)
+            .values(lease_until=datetime.now(UTC) + timedelta(seconds=30))
+        )
     assert await store.close(round_, owner_id="owner-1") is True
     async with db.session() as s:
         row = (

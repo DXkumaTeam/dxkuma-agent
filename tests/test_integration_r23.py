@@ -376,7 +376,8 @@ async def test_postgres_0050_marks_pre_0050_database_provenance() -> None:
         conn = await asyncpg.connect(ADMIN_URL)
         try:
             await conn.execute(f'SET search_path TO "{schema}"')
-            # 旧 0049 部署没有来源表/验证表；升级 0050 必须补记旧 0047 来源。
+            # 无来源表时按父版 0049 留下的冲突证据推断：正常守恒缺口形状
+            # 来自完整证据链，不得仅因缺少元数据就误判成旧 0047。
             await conn.execute("DROP TABLE pending_cost_verified")
             await conn.execute("DROP TABLE pending_cost_meta")
         finally:
@@ -390,7 +391,7 @@ async def test_postgres_0050_marks_pre_0050_database_provenance() -> None:
             )
         finally:
             await conn.close()
-        assert provenance == "old_0047"
+        assert provenance == "clean"
     finally:
         await drop_schema(schema)
 

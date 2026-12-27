@@ -17,7 +17,12 @@ from dxkuma_agent.memory.write import write_commit
 from dxkuma_agent.ops.audit import AuditSink
 from dxkuma_agent.runner.retention import persists, retention_from
 from dxkuma_agent.runner.state import TriggerKind
-from dxkuma_agent.storage.archive import ArchiveEntry, write_archive
+from dxkuma_agent.storage.archive import (
+    ArchiveEntry,
+    archive_entry_ids,
+    entry_ordinals,
+    write_archive,
+)
 from dxkuma_agent.storage.audit import scrub_round_transcript as scrub_ack_transcript
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.delegate import SqlDelegate
@@ -283,6 +288,7 @@ async def _recover_round(
                 (
                     await s.execute(
                         select(
+                            archive_t.c.id,
                             archive_t.c.role,
                             archive_t.c.kind,
                             archive_t.c.sender_id,
@@ -298,20 +304,37 @@ async def _recover_round(
             sender_value = str(sender) if sender else None
             return (str(role), str(kind), sender_value, str(content))
 
+        full_ids = archive_entry_ids(entries)
+        full_ordinals = entry_ordinals(entries)
+        deterministic_ids = {
+            row_id for row_id, deterministic in full_ids if deterministic
+        }
+        existing_ids = {str(row["id"]) for row in existing_rows}
+        # 旧随机身份行仍按内容计数兼容；新确定性身份必须精确命中同一时序。
         remaining = Counter(
             _key(row["role"], row["kind"], row["sender_id"], row["content"])
             for row in existing_rows
+            if str(row["id"]) not in deterministic_ids
         )
         missing: list[ArchiveEntry] = []
-        for entry in entries:
+        missing_ordinals: list[int] = []
+        for index, (entry, (row_id, deterministic)) in enumerate(
+            zip(entries, full_ids, strict=True)
+        ):
+            if deterministic and row_id in existing_ids:
+                continue
             key = _key(entry.role, entry.kind, entry.sender_id, entry.content)
             if remaining[key] > 0:
                 remaining[key] -= 1
                 continue
             missing.append(entry)
+            missing_ordinals.append(full_ordinals[index])
         if missing:
             archived_count = await write_archive(
-                db, missing, forget_version=version_for_archive
+                db,
+                missing,
+                forget_version=version_for_archive,
+                ordinals=missing_ordinals,
             )
             if archived_count < len(missing):
                 if audit_event and audit is not None:
@@ -466,6 +489,7 @@ async def recover_delegates(
                         content=content,
                         max_pending=max_pending,
                         meta={"execution_generation": row["id"]},
+                        origin_round_id=row.get("origin_round_id"),
                         session=session,
                     )
         except Exception:
