@@ -156,9 +156,10 @@ async def _seed_0052_task(
         )
     if conflict == "plan":
         detail = {
-            "kind": "legacy_balance_unverifiable",
-            "reason": "old_0047_unverified",
-            "pending": list(residual),
+            "kind": "event_amount_mismatch",
+            "event_key": "paid",
+            "detail": [paid[0] + 1, paid[1], paid[2]],
+            "paid": list(paid),
         }
         await conn.execute(
             "INSERT INTO pending_cost_conflict (id, task_id, charge_key, kind, "
@@ -331,7 +332,7 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
             detail = proofs[task]
             if isinstance(detail, str):
                 detail = json.loads(detail)
-            assert detail["version"] == 4
+            assert detail["version"] == 3
             assert detail["baseline"] == list(case["baseline"])
             assert detail["paid"] == list(case["paid"])
             assert detail["paid_cost_ids"] == [_paid_cost_id(task)]

@@ -576,6 +576,25 @@ pending_cost_proof_gate = Table(
     Column("baseline", JSONType, nullable=False),
     _created(),
 )
+# 独立于可被篡改/删除的 proof/gate 的历史作用域与事实快照：事件金额、账期、
+# 会话归属与已付集合均以此为准，运行期只核对不重新签发。
+pending_cost_gate_scope = Table(
+    "pending_cost_gate_scope",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("events", JSONType, nullable=False),
+    Column("observed_events", JSONType, nullable=False),
+    Column("event_total", JSONType, nullable=False),
+    Column("event_facts", JSONType, nullable=False),
+    Column("charge_facts", JSONType, nullable=False),
+    Column("paid_total", JSONType, nullable=False),
+    Column("paid_cost_ids", JSONType, nullable=False),
+    Column("baseline", JSONType, nullable=False),
+    Column("baseline_source", String(64), nullable=False),
+    Column("legacy_baseline", JSONType),
+    _created(),
+)
 # 未接话来源的保留决定：pending 期间派生 Callback/Intent 不得被其他实例消费。
 round_ephemeral_decision = Table(
     "round_ephemeral_decision",

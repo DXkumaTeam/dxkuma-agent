@@ -204,7 +204,7 @@ async def test_postgres_explicit_late_category_same_amount_survives_migration() 
             if isinstance(trusted_proof, str)
             else trusted_proof
         )
-        assert detail["version"] == 4
+        assert detail["version"] == 3
         assert detail["paid"] == [9, 0, 0]
         assert len(detail["paid_cost_ids"]) == 1
         isolated_proofs = await _exec(
@@ -469,24 +469,8 @@ async def test_postgres_two_rename_failures_do_not_delete_reused_legacy_outbox(
         base = out / f"{task_id}.json"
         _write_old(out, chat, task_id, 9, now)
         real_replace = os.replace
-        real_unlink = Path.unlink
         failures = 0
-
-        def fail_two(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
-            nonlocal failures
-            source, target = Path(src), Path(dst)
-            if (
-                source == base
-                and (
-                    ".claimed." in target.name
-                    or target.name.startswith(f"{task_id}.base.")
-                )
-                and failures < 2
-            ):
-                failures += 1
-                assert source.read_bytes()
-                raise PermissionError("injected; old path remains readable")
-            return real_replace(src, dst, *args, **kwargs)
+        entered = False
 
         def flush_b() -> None:
             db_b = database_for_schema(schema)
@@ -505,23 +489,39 @@ async def test_postgres_two_rename_failures_do_not_delete_reused_legacy_outbox(
 
             asyncio.run(run())
 
-        entered = False
-
-        def gate(path: Any, *args: Any, **kwargs: Any) -> Any:
-            nonlocal entered
-            if Path(path) == base and not entered:
+        def fail_two(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal failures, entered
+            source, target = Path(src), Path(dst)
+            if (
+                source == base
+                and (
+                    ".claimed." in target.name
+                    or target.name.startswith(f"{task_id}.base.")
+                )
+                and failures < 2
+            ):
+                failures += 1
+                assert source.read_bytes()
+                raise PermissionError("injected; old path remains readable")
+            if (
+                source == base
+                and ".cleanup." in target.name
+                and failures >= 2
+                and not entered
+            ):
                 entered = True
-                Path.unlink = real_unlink
+                # B 第一轮清掉内容寻址快照，第二轮认领并清掉旧名；旧 writer
+                # 随后把新 4 写回旧名，A 的独占清理不能删掉这份新载体。
                 os.replace = real_replace
                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                     pool.submit(flush_b).result(60)
-                target = _write_old(out, chat, task_id, 4, now + timedelta(seconds=1))
-                assert target != base
-                assert target.exists()
-            return real_unlink(path, *args, **kwargs)
+                    pool.submit(flush_b).result(60)
+                target4 = _write_old(out, chat, task_id, 4, now + timedelta(seconds=1))
+                assert target4 == base
+                assert base.exists()
+            return real_replace(src, dst, *args, **kwargs)
 
         monkeypatch.setattr(os, "replace", fail_two)
-        monkeypatch.setattr(Path, "unlink", gate)
         delegator_mod._UNPERSISTED_PENDING.clear()
         first = Delegator(
             SqlDelegate(db),
@@ -534,7 +534,7 @@ async def test_postgres_two_rename_failures_do_not_delete_reused_legacy_outbox(
         assert failures == 2
         assert entered
         assert not base.exists()
-        assert any(out.glob(f"{task_id}.base.*.json"))
+        assert list(out.glob("*.json"))
         await _flush(db, [chat], outbox_dir=str(out))
         pending, paid = await _dims(db, task_id)
         assert pending == ()

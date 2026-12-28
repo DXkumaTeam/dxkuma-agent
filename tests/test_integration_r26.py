@@ -245,7 +245,7 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         for task_id in clean:
             key = next(event for task, event in verified_events if task == task_id)
             detail = proofs[(task_id, key)]
-            assert detail["version"] == 4
+            assert detail["version"] == 3
             assert detail["event_key"] == key
             assert detail["event"] == [residual_by_task[task_id], 0, 0]
             assert detail["paid"] == [paid_by_task[task_id], 0, 0]

@@ -122,11 +122,8 @@ class SqlCallbacks:
         """按来源优先级与会话待发上限腾位并登记；无法腾位时返回 None。"""
 
         async def run(s: AsyncSession) -> str | None:
-            if forget_version is not None:
-                check_forget_version(
-                    await lock_forget_version(self._db, s, chat_id),
-                    forget_version,
-                )
+            current = await lock_forget_version(self._db, s, chat_id)
+            check_forget_version(current, forget_version)
             now = datetime.now(UTC)
             insert_cls = (
                 sqlite_insert if s.get_bind().dialect.name == "sqlite" else pg_insert
@@ -529,16 +526,20 @@ async def reapply_callback_capacity(
     db: Database,
     session: AsyncSession,
     chat_id: str,
+    *,
+    fallback_cap: int = 0,
 ) -> None:
     """来源回合公开为 kept 后，把此前隐藏的待发记录重新压回会话上限。"""
+    await lock_forget_version(db, session, chat_id)
     cap = (
         await session.execute(
             select(cap_t.c.max_pending).where(cap_t.c.chat_id == chat_id)
         )
     ).scalar_one_or_none()
-    if cap is None or int(cap) <= 0:
+    if cap is None:
+        cap = fallback_cap
+    if int(cap) <= 0:
         return
-    await lock_forget_version(db, session, chat_id)
     priority = case((cb_t.c.kind == _TASK_COMPLETION, 2), else_=1)
     kept = (
         select(cb_t.c.id)

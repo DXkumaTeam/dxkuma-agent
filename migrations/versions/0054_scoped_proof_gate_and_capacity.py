@@ -12,7 +12,7 @@ import json
 import uuid
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import sqlalchemy as sa
 from alembic import op
@@ -98,6 +98,23 @@ _GATE = sa.Table(
     sa.Column("baseline", sa.JSON(), nullable=False),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
 )
+_SCOPE = sa.Table(
+    "pending_cost_gate_scope",
+    sa.MetaData(),
+    sa.Column("task_id", sa.String(64), primary_key=True),
+    sa.Column("charge_key", sa.String(32), primary_key=True),
+    sa.Column("events", sa.JSON(), nullable=False),
+    sa.Column("observed_events", sa.JSON(), nullable=False),
+    sa.Column("event_total", sa.JSON(), nullable=False),
+    sa.Column("event_facts", sa.JSON(), nullable=False),
+    sa.Column("charge_facts", sa.JSON(), nullable=False),
+    sa.Column("paid_total", sa.JSON(), nullable=False),
+    sa.Column("paid_cost_ids", sa.JSON(), nullable=False),
+    sa.Column("baseline", sa.JSON(), nullable=False),
+    sa.Column("baseline_source", sa.String(64), nullable=False),
+    sa.Column("legacy_baseline", sa.JSON()),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
 _CAPACITY = sa.Table(
     "callback_capacity",
     sa.MetaData(),
@@ -162,6 +179,223 @@ def _event_cost_id(task_id: str, charge_key: str, event_key: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"dxkuma-cost:{task_id}:{cost_key}").hex
 
 
+def _int3(value: Any) -> list[int] | None:
+    if not isinstance(value, list) or len(value) != 3:
+        return None
+    if not all(
+        isinstance(item, int) and not isinstance(item, bool) and item >= 0
+        for item in value
+    ):
+        return None
+    return [int(item) for item in value]
+
+
+def _as_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+    return None
+
+
+def _iso_time(value: Any) -> str | None:
+    parsed = _as_datetime(value)
+    if parsed is None:
+        return None
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _legacy_proof_facts(
+    bind: sa.engine.Connection,
+    task_id: str,
+    charge_key: str,
+    event_keys: set[str],
+    cost_map: dict[str, list[int]],
+) -> dict[str, dict[str, Any]]:
+    if not _has_table(bind, "pending_cost_proof"):
+        return {}
+    rows = (
+        bind.execute(
+            sa.text(
+                "SELECT event_key, kind, detail FROM pending_cost_proof "
+                "WHERE task_id = :task_id AND charge_key = :charge_key"
+            ),
+            {"task_id": task_id, "charge_key": charge_key},
+        )
+        .mappings()
+        .all()
+    )
+    facts: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = str(row["event_key"])
+        if key not in event_keys:
+            continue
+        detail = _detail_dict(row.get("detail"))
+        if str(detail.get("event_key") or key) != key:
+            continue
+        event = _int3(detail.get("event"))
+        paid = _int3(detail.get("paid"))
+        if event is None or paid is None:
+            continue
+        event_cost_id = detail.get("event_cost_id")
+        if event_cost_id is not None and str(event_cost_id) != _event_cost_id(
+            task_id, charge_key, key
+        ):
+            continue
+        ids: list[str] = []
+        raw_ids = detail.get("paid_cost_ids")
+        if isinstance(raw_ids, list):
+            if not all(isinstance(item, str) and item for item in raw_ids):
+                continue
+            ids = [str(item) for item in raw_ids]
+        else:
+            raw_costs = detail.get("paid_costs")
+            if isinstance(raw_costs, list):
+                bad = False
+                for item in raw_costs:
+                    if not isinstance(item, dict):
+                        bad = True
+                        break
+                    raw_id = item.get("id")
+                    if raw_id:
+                        if not isinstance(raw_id, str):
+                            bad = True
+                            break
+                        ids.append(raw_id)
+                if bad:
+                    continue
+        if ids:
+            total = [0, 0, 0]
+            valid = True
+            for cost_id in ids:
+                dims = cost_map.get(cost_id)
+                if dims is None:
+                    valid = False
+                    break
+                for index in range(3):
+                    total[index] += dims[index]
+            if not valid or total != paid:
+                continue
+        elif any(paid):
+            continue
+        charge_total = None
+        if "charge_total" in detail:
+            charge_total = _int3(detail.get("charge_total"))
+            if charge_total is None:
+                continue
+        baseline = None
+        if "baseline" in detail:
+            baseline = _int3(detail.get("baseline"))
+            if baseline is None:
+                continue
+        if (
+            charge_total is not None
+            and baseline is not None
+            and any(baseline[i] != charge_total[i] + paid[i] for i in range(3))
+        ):
+            continue
+        facts[key] = {
+            "event": event,
+            "paid": paid,
+            "paid_ids": ids,
+            "charge_total": charge_total,
+            "baseline": baseline,
+            "kind": str(row["kind"]),
+            "source": str(detail.get("baseline_source") or ""),
+        }
+    return facts
+
+
+def _has_valid_plan_conflict(
+    bind: sa.engine.Connection,
+    task_id: str,
+    charge_key: str,
+    cost_map: dict[str, list[int]],
+) -> bool:
+    if not _has_table(bind, "pending_cost_conflict"):
+        return False
+    placeholders = ", ".join(f":k{i}" for i in range(len(_PLAN_KINDS)))
+    rows = (
+        bind.execute(
+            sa.text(
+                "SELECT kind, event_key, detail FROM pending_cost_conflict "
+                "WHERE task_id = :task_id AND charge_key = :charge_key "
+                f"AND kind IN ({placeholders})"
+            ),
+            {
+                "task_id": task_id,
+                "charge_key": charge_key,
+                **{f"k{i}": kind for i, kind in enumerate(_PLAN_KINDS)},
+            },
+        )
+        .mappings()
+        .all()
+    )
+    for row in rows:
+        kind = str(row["kind"])
+        detail = _detail_dict(row.get("detail"))
+        if str(detail.get("kind") or kind) != kind:
+            continue
+        event_key = row.get("event_key")
+        if kind == "event_amount_mismatch":
+            if not event_key or str(detail.get("event_key") or "") != str(event_key):
+                continue
+            event = _int3(detail.get("detail"))
+            paid = _int3(detail.get("paid"))
+            if event is None or paid is None or event == paid:
+                continue
+            cost_id = _event_cost_id(task_id, charge_key, str(event_key))
+            if cost_map.get(cost_id) != paid:
+                continue
+            return True
+        if kind == "dimension_overage":
+            dimension = str(detail.get("dimension") or "")
+            events_total = detail.get("events_total")
+            expected = detail.get("expected")
+            excess = detail.get("excess")
+            if dimension not in {"tokens", "cache_read", "cache_creation"}:
+                continue
+            if not all(
+                isinstance(item, int) and not isinstance(item, bool) and item >= 0
+                for item in (events_total, expected, excess)
+            ):
+                continue
+            events_total_i = cast(int, events_total)
+            expected_i = cast(int, expected)
+            excess_i = cast(int, excess)
+            if excess_i <= 0 or events_total_i - expected_i != excess_i:
+                continue
+            return True
+        if kind == "paid_exceeds_aggregate":
+            if not event_key or str(detail.get("event_key") or "") != str(event_key):
+                continue
+            dimension = str(detail.get("dimension") or "")
+            paid = detail.get("paid")
+            expected = detail.get("expected")
+            if dimension not in {"tokens", "cache_read", "cache_creation"}:
+                continue
+            if not all(
+                isinstance(item, int) and not isinstance(item, bool) and item >= 0
+                for item in (paid, expected)
+            ):
+                continue
+            paid_i = cast(int, paid)
+            expected_i = cast(int, expected)
+            if paid_i <= expected_i:
+                continue
+            cost_id = _event_cost_id(task_id, charge_key, str(event_key))
+            dims = cost_map.get(cost_id)
+            index = {"tokens": 0, "cache_read": 1, "cache_creation": 2}[dimension]
+            if dims is None or dims[index] != paid_i:
+                continue
+            return True
+    return False
+
+
 def _iter_tasks(bind: sa.engine.Connection) -> Iterator[str]:
     last: str | None = None
     while True:
@@ -185,7 +419,7 @@ def _iter_pending(bind: sa.engine.Connection) -> Iterator[dict[str, Any]]:
     while True:
         sql = (
             "SELECT task_id, charge_key, chat_id, tokens, cache_read, "
-            "cache_creation, created_at FROM pending_cost"
+            "cache_creation, incurred_at, created_at FROM pending_cost"
         )
         params: dict[str, Any] = {"limit": _PAGE}
         if last_task is not None and last_key is not None:
@@ -211,8 +445,8 @@ def _iter_events(
     last_key: str | None = None
     while True:
         sql = (
-            "SELECT event_key, tokens, cache_read, cache_creation "
-            "FROM pending_cost_event WHERE task_id = :task_id "
+            "SELECT event_key, chat_id, tokens, cache_read, cache_creation, "
+            "incurred_at FROM pending_cost_event WHERE task_id = :task_id "
             "AND charge_key = :charge_key"
         )
         params: dict[str, Any] = {
@@ -285,6 +519,7 @@ def _meta_value(bind: sa.engine.Connection, key: str) -> str | None:
 
 def _ensure_schema(bind: sa.engine.Connection) -> None:
     _GATE.create(bind=bind, checkfirst=True)
+    _SCOPE.create(bind=bind, checkfirst=True)
     _CAPACITY.create(bind=bind, checkfirst=True)
     if _has_table(bind, "cost") and not _has_column(bind, "cost", "charge_key"):
         op.add_column("cost", sa.Column("charge_key", sa.String(32)))
@@ -343,6 +578,15 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
                 {"task_id": task_id},
             ).all()
         ]
+        pending_created: dict[str, datetime | None] = {}
+        for pending_row in bind.execute(
+            sa.text(
+                "SELECT charge_key, created_at FROM pending_cost "
+                "WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        ).all():
+            pending_created[str(pending_row[0])] = _as_datetime(pending_row[1])
         known: dict[str, str] = {}
         for charge_key in charges:
             for event in _iter_events(bind, task_id, charge_key):
@@ -406,7 +650,7 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
             bind.execute(
                 sa.text(
                     "SELECT id, tokens, cache_read_tokens, cache_creation_tokens, "
-                    "charge_key FROM cost WHERE pool = 'delegate' "
+                    "charge_key, created_at FROM cost WHERE pool = 'delegate' "
                     "AND task_id = :task_id ORDER BY id"
                 ),
                 {"task_id": task_id},
@@ -417,11 +661,17 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
         for row in cost_rows:
             cost_id = str(row["id"])
             existing = row["charge_key"]
+            existing_text = str(existing) if existing is not None else ""
             target: str | None = None
-            if existing is not None and str(existing) not in ("", "base"):
-                target = str(existing)
-            if target is None:
-                target = known.get(cost_id)
+            if existing_text not in ("", "base"):
+                target = existing_text
+            elif cost_id in known:
+                target = known[cost_id]
+            elif existing_text == "base":
+                cost_at = _as_datetime(row.get("created_at"))
+                base_at = pending_created.get("base")
+                if cost_at is not None and base_at is not None and cost_at > base_at:
+                    target = "base"
             if target is None and aggregates:
                 dims = _paid_values(dict(row))
                 matches = {
@@ -430,8 +680,8 @@ def _attribute_costs(bind: sa.engine.Connection) -> None:
                 if len(matches) == 1:
                     target = next(iter(matches))
             if target is None:
-                if existing is not None and str(existing) not in charges:
-                    target = str(existing)
+                if existing is not None and existing_text not in charges:
+                    target = existing_text
             bind.execute(
                 sa.text("UPDATE cost SET charge_key = :charge WHERE id = :id"),
                 {"charge": target, "id": cost_id},
@@ -478,8 +728,23 @@ def _has_plan_conflict(
     return row is not None
 
 
+def _required_event_keys(
+    bind: sa.engine.Connection, task_id: str, charge_key: str
+) -> set[str]:
+    if not _has_table(bind, "pending_cost_proof_required"):
+        return set()
+    rows = bind.execute(
+        sa.text(
+            "SELECT event_key FROM pending_cost_proof_required "
+            "WHERE task_id = :task_id AND charge_key = :charge_key"
+        ),
+        {"task_id": task_id, "charge_key": charge_key},
+    ).all()
+    return {str(row[0]) for row in rows if row[0] is not None}
+
+
 def _clear_charge(bind: sa.engine.Connection, task_id: str, charge_key: str) -> None:
-    for table in (_VERIFIED, _VERIFIED_EVENT, _PROOF, _REQUIRED, _GATE):
+    for table in (_VERIFIED, _VERIFIED_EVENT, _PROOF, _REQUIRED, _GATE, _SCOPE):
         if not _has_table(bind, table.name):
             continue
         bind.execute(
@@ -566,23 +831,24 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
     for pending in _iter_pending(bind):
         task_id = str(pending["task_id"])
         charge_key = str(pending["charge_key"])
-        events: list[dict[str, Any]] = []
-        event_map: dict[str, list[int]] = {}
-        event_totals = [0, 0, 0]
-        synthetic_keys: list[str] = []
+        live_events: list[dict[str, Any]] = []
+        live_map: dict[str, list[int]] = {}
+        live_facts: dict[str, dict[str, Any]] = {}
         for event in _iter_events(bind, task_id, charge_key):
             event_key = str(event["event_key"])
             values = _values(event)
-            events.append({"event_key": event_key, "values": values})
-            event_map[event_key] = values
-            for index in range(3):
-                event_totals[index] += values[index]
-            if event_key == _residual_signature(charge_key, values):
-                synthetic_keys.append(event_key)
+            live_events.append({"event_key": event_key, "values": values})
+            live_map[event_key] = values
+            live_facts[event_key] = {
+                "chat_id": str(event.get("chat_id") or ""),
+                "incurred_at": _iso_time(event.get("incurred_at")),
+            }
         paid_costs: list[dict[str, Any]] = []
         paid_total = [0, 0, 0]
+        cost_map: dict[str, list[int]] = {}
         for row in _iter_charge_costs(bind, task_id, charge_key):
             dims = _paid_values(row)
+            cost_map[str(row["id"])] = dims
             paid_costs.append(
                 {
                     "id": str(row["id"]),
@@ -594,20 +860,130 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
             for index in range(3):
                 paid_total[index] += dims[index]
         paid_ids = [item["id"] for item in paid_costs]
-        baseline = [event_totals[i] + paid_total[i] for i in range(3)]
-        has_plan = _has_plan_conflict(bind, task_id, charge_key)
+        required_keys = _required_event_keys(bind, task_id, charge_key)
+        scope_keys = required_keys if required_keys else set(live_map)
+        observed_events = {
+            key: list(live_map[key]) for key in sorted(scope_keys) if key in live_map
+        }
+        proof_facts = _legacy_proof_facts(
+            bind, task_id, charge_key, set(live_map) | scope_keys, cost_map
+        )
+        restored = False
+        for key in sorted(scope_keys):
+            fact = proof_facts.get(key)
+            if fact is None or key not in live_map:
+                continue
+            if fact["event"] == live_map[key]:
+                continue
+            live_map[key] = list(fact["event"])
+            restored = True
+            bind.execute(
+                sa.text(
+                    "UPDATE pending_cost_event SET tokens = :tokens, "
+                    "cache_read = :cache_read, cache_creation = :cache_creation "
+                    "WHERE task_id = :task_id AND charge_key = :charge_key "
+                    "AND event_key = :event_key"
+                ),
+                {
+                    "task_id": task_id,
+                    "charge_key": charge_key,
+                    "event_key": key,
+                    "tokens": live_map[key][0],
+                    "cache_read": live_map[key][1],
+                    "cache_creation": live_map[key][2],
+                },
+            )
+        scope_event_map: dict[str, list[int]] = {}
+        for key in sorted(scope_keys):
+            if key in live_map:
+                scope_event_map[key] = list(live_map[key])
+            elif key in proof_facts:
+                scope_event_map[key] = list(proof_facts[key]["event"])
+            else:
+                scope_event_map[key] = [0, 0, 0]
+        event_total = [0, 0, 0]
+        for values in scope_event_map.values():
+            for index in range(3):
+                event_total[index] += values[index]
+        proof_group = (
+            bool(scope_keys)
+            and all(proof_facts.get(key) is not None for key in scope_keys)
+            and len(
+                {
+                    (
+                        tuple(proof_facts[key]["charge_total"] or []),
+                        tuple(proof_facts[key]["paid"]),
+                        tuple(sorted(proof_facts[key]["paid_ids"])),
+                        tuple(proof_facts[key]["baseline"] or []),
+                    )
+                    for key in scope_keys
+                }
+            )
+            == 1
+        )
+        proof_group_consistent = False
+        proof_baseline: list[int] | None = None
+        if proof_group:
+            first = proof_facts[next(iter(sorted(scope_keys)))]
+            proof_baseline = first["baseline"]
+            if (
+                first["charge_total"] == event_total
+                and first["paid"] == paid_total
+                and sorted(first["paid_ids"]) == sorted(paid_ids)
+                and proof_baseline is not None
+            ):
+                proof_group_consistent = True
+        live_total = [0, 0, 0]
+        for values in live_map.values():
+            for index in range(3):
+                live_total[index] += values[index]
+        pending_row = dict(pending)
+        if restored or (proof_group_consistent and _values(pending) != live_total):
+            bind.execute(
+                sa.text(
+                    "UPDATE pending_cost SET tokens = :tokens, "
+                    "cache_read = :cache_read, cache_creation = :cache_creation "
+                    "WHERE task_id = :task_id AND charge_key = :charge_key"
+                ),
+                {
+                    "task_id": task_id,
+                    "charge_key": charge_key,
+                    "tokens": live_total[0],
+                    "cache_read": live_total[1],
+                    "cache_creation": live_total[2],
+                },
+            )
+            pending_row["tokens"] = live_total[0]
+            pending_row["cache_read"] = live_total[1]
+            pending_row["cache_creation"] = live_total[2]
+        baseline = [event_total[i] + paid_total[i] for i in range(3)]
+        if proof_group_consistent and proof_baseline is not None:
+            baseline = list(proof_baseline)
+        legacy_baseline = list(proof_baseline) if proof_baseline is not None else None
+        has_plan = _has_valid_plan_conflict(bind, task_id, charge_key, cost_map)
         has_legacy = _has_legacy_conflict(bind, task_id, charge_key)
-        # 信任只落在本任务/本类别自己的证据上：计划冲突逐项登记了事件与
-        # 已付差异；非合成事件指向原始身份且无历史争议。合成残量若没有本
-        # 类别计划冲突，就保守隔离，其他任务的迁移轨迹不能替它作证。
-        trusted = has_plan or (not synthetic_keys and not has_legacy)
+        synthetic_keys = [
+            key
+            for key, values in scope_event_map.items()
+            if key == _residual_signature(charge_key, values)
+        ]
+        proof_recovered = restored or any(
+            proof_facts.get(key, {}).get("source") == "legacy_proof"
+            for key in scope_keys
+        )
+        trusted = has_plan or proof_recovered or (not synthetic_keys and not has_legacy)
+        baseline_source = (
+            "plan_conflict"
+            if has_plan
+            else ("legacy_proof" if proof_recovered else "event_plus_paid_cost")
+        )
         _clear_charge(bind, task_id, charge_key)
-        for event in events:
+        for event_key in sorted(scope_keys):
             bind.execute(
                 _REQUIRED.insert().values(
                     task_id=task_id,
                     charge_key=charge_key,
-                    event_key=str(event["event_key"]),
+                    event_key=event_key,
                     created_at=now,
                 )
             )
@@ -615,11 +991,33 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
             _GATE.insert().values(
                 task_id=task_id,
                 charge_key=charge_key,
-                events=event_map,
-                event_total=event_totals,
+                events=scope_event_map,
+                event_total=event_total,
                 paid_total=paid_total,
                 paid_cost_ids=paid_ids,
                 baseline=baseline,
+                created_at=now,
+            )
+        )
+        bind.execute(
+            _SCOPE.insert().values(
+                task_id=task_id,
+                charge_key=charge_key,
+                events=scope_event_map,
+                observed_events=observed_events,
+                event_total=event_total,
+                event_facts={
+                    key: live_facts[key] for key in scope_event_map if key in live_facts
+                },
+                charge_facts={
+                    "chat_id": str(pending.get("chat_id") or ""),
+                    "incurred_at": _iso_time(pending.get("incurred_at")),
+                },
+                paid_total=paid_total,
+                paid_cost_ids=paid_ids,
+                baseline=baseline,
+                baseline_source=baseline_source,
+                legacy_baseline=legacy_baseline,
                 created_at=now,
             )
         )
@@ -632,20 +1030,17 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
                     .where(_CONFLICT.c.kind == _LEGACY_KIND)
                 )
             kind = "plan_conflict_documented" if has_plan else "charge_conservation"
-            for event in events:
-                event_key = str(event["event_key"])
+            for event_key in sorted(scope_keys):
                 detail = {
-                    "version": 4,
+                    "version": 3,
                     "event_key": event_key,
-                    "event": event["values"],
+                    "event": scope_event_map[event_key],
                     "event_cost_id": _event_cost_id(task_id, charge_key, event_key),
-                    "charge_total": event_totals,
+                    "charge_total": event_total,
                     "paid": paid_total,
                     "paid_cost_ids": paid_ids,
                     "baseline": baseline,
-                    "baseline_source": (
-                        "plan_conflict" if has_plan else "event_plus_paid_cost"
-                    ),
+                    "baseline_source": baseline_source,
                 }
                 bind.execute(
                     _PROOF.insert().values(
@@ -665,7 +1060,7 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
                         created_at=now,
                     )
                 )
-            if events:
+            if scope_keys:
                 bind.execute(
                     _VERIFIED.insert().values(
                         task_id=task_id, charge_key=charge_key, created_at=now
@@ -675,14 +1070,14 @@ def _reconcile(bind: sa.engine.Connection, now: datetime) -> None:
             any_disputed = True
             targets: list[str | None] = list(synthetic_keys)
             if not targets:
-                targets = [str(events[0]["event_key"]) if events else None]
+                targets = [sorted(scope_keys)[0] if scope_keys else None]
             for event_key in targets:
                 _add_recheck_conflict(
                     bind,
                     task_id=task_id,
                     charge_key=charge_key,
                     event_key=event_key,
-                    pending=pending,
+                    pending=pending_row,
                     paid=paid_total,
                     now=now,
                 )
@@ -708,5 +1103,7 @@ def downgrade() -> None:
     bind = op.get_bind()
     if _has_table(bind, "callback_capacity"):
         _CAPACITY.drop(bind=bind, checkfirst=True)
+    if _has_table(bind, "pending_cost_gate_scope"):
+        _SCOPE.drop(bind=bind, checkfirst=True)
     if _has_table(bind, "pending_cost_proof_gate"):
         _GATE.drop(bind=bind, checkfirst=True)

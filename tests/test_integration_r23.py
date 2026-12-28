@@ -252,7 +252,7 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             }
         finally:
             await conn.close()
-        assert version == "0054"
+        assert version == "0055"
         assert provenance == "old_0047"
         # r27：没有计划冲突证据时，合成残量与带历史争议的事件都保守隔离。
         if "b741" in fixture:

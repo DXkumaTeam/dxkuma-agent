@@ -839,23 +839,34 @@ class Delegator:
     def _clear_outbox_paths(
         paths: Iterable[Path] | Mapping[Path, str],
     ) -> None:
-        items = (
+        items = list(
             paths.items()
             if isinstance(paths, Mapping)
             else ((path, None) for path in paths)
         )
-        with suppress(Exception):
-            for path, digest in items:
+        for path, digest in items:
+            # 先原子改名独占这个文件实例；路径名本身可被旧 writer 复用，
+            # 改名失败时保留原路径，不以摘要检查代替所有权。
+            claim = path.with_name(
+                f"{path.stem}.cleanup.{os.getpid()}.{uuid.uuid4().hex}.json"
+            )
+            try:
+                os.replace(path, claim)
+            except OSError:
+                continue
+            try:
                 if digest is not None:
-                    # 旧路径或无法原子认领时仍校验内容身份；内容寻址路径
-                    # 本身已绑定摘要，读取失败（已被他者清理）直接跳过。
                     try:
-                        current = hashlib.sha256(path.read_bytes()).hexdigest()
+                        current = hashlib.sha256(claim.read_bytes()).hexdigest()
                     except OSError:
                         continue
                     if current != digest:
+                        # 改名后拿到的已不是消费时那份内容；claim 继续作为
+                        # 恢复载体留在 outbox，原路径上的新费用也不受影响。
                         continue
-                path.unlink(missing_ok=True)
+                claim.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     @staticmethod
     def _event_identity(event: dict[str, Any]) -> str:

@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import case, delete, exists, or_, select, update
+from sqlalchemy import case, delete, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.forget import lock_forget_version
 from dxkuma_agent.storage.tables import audit as audit_t
 from dxkuma_agent.storage.tables import callback as callback_t
 from dxkuma_agent.storage.tables import delegate_task as delegate_t
@@ -104,23 +105,44 @@ async def _set_round_decision(
     )
 
 
+async def _visible_pending_count(session: AsyncSession, chat_id: str) -> int:
+    return int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(callback_t)
+                .where(callback_t.c.chat_id == chat_id)
+                .where(callback_t.c.state == "pending")
+                .where(round_origin_visible(callback_t.c.origin_round_id))
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
 async def publish_round_decision(
     db: Database, round_id: str, chat_id: str, decision: str
 ) -> None:
     """在派生副作用可被消费前持久发布来源回合的保留/清理决定。"""
     now = datetime.now(UTC)
     async with db.transaction() as s:
+        await lock_forget_version(db, s, chat_id)
+        visible_before = (
+            await _visible_pending_count(s, chat_id) if decision == DECISION_KEPT else 0
+        )
         await _set_round_decision(s, round_id, chat_id, decision, now)
         if decision == DECISION_KEPT:
             from dxkuma_agent.storage.callbacks import reapply_callback_capacity
 
-            await reapply_callback_capacity(db, s, chat_id)
+            await reapply_callback_capacity(db, s, chat_id, fallback_cap=visible_before)
 
 
 async def ensure_round_decision_kept(db: Database, round_id: str, chat_id: str) -> None:
     """恢复已交付回合时同步收敛保留决定，不覆盖已经清理的终态。"""
     now = datetime.now(UTC)
     async with db.transaction() as s:
+        await lock_forget_version(db, s, chat_id)
+        visible_before = await _visible_pending_count(s, chat_id)
         bind = s.get_bind()
         insert_cls = sqlite_insert if bind.dialect.name == "sqlite" else pg_insert
         await s.execute(
@@ -149,7 +171,7 @@ async def ensure_round_decision_kept(db: Database, round_id: str, chat_id: str) 
         if current == DECISION_KEPT:
             from dxkuma_agent.storage.callbacks import reapply_callback_capacity
 
-            await reapply_callback_capacity(db, s, chat_id)
+            await reapply_callback_capacity(db, s, chat_id, fallback_cap=visible_before)
 
 
 def round_origin_visible(origin_column: Any) -> Any:

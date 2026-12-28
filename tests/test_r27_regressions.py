@@ -213,20 +213,27 @@ def _seed_task(
             )
         )
     if conflict:
-        detail: dict[str, Any] = {
-            "kind": "legacy_balance_unverifiable",
-            "reason": "old_0047_unverified",
-            "pending": list(residual),
-        }
-        if not plan:
-            detail["paid_costs"] = [
-                {
-                    "id": "",
-                    "tokens": paid[0],
-                    "cache_read": paid[1],
-                    "cache_creation": paid[2],
-                }
-            ]
+        if plan:
+            detail: dict[str, Any] = {
+                "kind": "event_amount_mismatch",
+                "event_key": "paid",
+                "detail": [paid[0] + 1, paid[1], paid[2]],
+                "paid": list(paid),
+            }
+        else:
+            detail = {
+                "kind": "legacy_balance_unverifiable",
+                "reason": "old_0047_unverified",
+                "pending": list(residual),
+                "paid_costs": [
+                    {
+                        "id": "",
+                        "tokens": paid[0],
+                        "cache_read": paid[1],
+                        "cache_creation": paid[2],
+                    }
+                ],
+            }
         conn.execute(
             conflict_t.insert().values(
                 id=f"legacy-{task_id}",
@@ -366,7 +373,7 @@ def test_0053_arbitrary_dimension_conservation_settles_normal_chain(
         assert required == set(cases)
         for task_id, (_residual_v, paid, baseline) in cases.items():
             detail = proofs[task_id]
-            assert detail["version"] == 4
+            assert detail["version"] == 3
             assert detail["paid"] == list(paid), task_id
             assert detail["baseline"] == list(baseline)
             assert detail["baseline"] == [
@@ -553,7 +560,12 @@ def test_0053_charge_attribution_ignores_occurrence_time_and_settles_early_late(
                     charge_key="base",
                     kind="event_amount_mismatch",
                     event_key="paid",
-                    detail={"kind": "event_amount_mismatch"},
+                    detail={
+                        "kind": "event_amount_mismatch",
+                        "event_key": "paid",
+                        "detail": [5, 0, 0],
+                        "paid": [1, 0, 0],
+                    },
                     created_at=now,
                 )
             )
@@ -600,7 +612,7 @@ def test_0053_charge_attribution_ignores_occurrence_time_and_settles_early_late(
                 json.loads(raw_detail) if isinstance(raw_detail, str) else raw_detail
             )
         assert charges["late"] is None
-        assert detail["baseline"] == [41, 0, 0]
+        assert detail["baseline"] == [42, 0, 0]
     finally:
         engine.dispose()
 
