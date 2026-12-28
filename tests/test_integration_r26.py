@@ -30,6 +30,7 @@ from dxkuma_agent.storage.audit import SqlAudit
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.rounds import SqlRoundStore
 from dxkuma_agent.storage.sent_log import SqlSentLog
 from dxkuma_agent.storage.tables import callback as callback_t
@@ -236,21 +237,14 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
             "two": 41,
             "zero": 42 if old else 41,
         }
-        # 正常链里只有本类别有逐项计划冲突的 low/zero 可证；其余合成残量
-        # 不再互相借全局 evidence，保守隔离。旧 b480 链完全没有本类别计划证据。
+        # 0056：全部历史账先隔离为候选；本类别有逐项计划证据的 low/zero
+        # 经显式和解后才签发 v3 proof，其余合成残量继续隔离。旧 b480 链没有
+        # 本类别计划证据。
         assert provenance == ("old_0047" if old else "clean")
-        assert verified == (set() if old else clean)
-        assert {task for task, _ in verified_events} == (set() if old else clean)
+        assert verified == set()
+        assert verified_events == set()
+        assert proofs == {}
         assert set(conflicts) == disputed
-        for task_id in clean:
-            key = next(event for task, event in verified_events if task == task_id)
-            detail = proofs[(task_id, key)]
-            assert detail["version"] == 3
-            assert detail["event_key"] == key
-            assert detail["event"] == [residual_by_task[task_id], 0, 0]
-            assert detail["paid"] == [paid_by_task[task_id], 0, 0]
-            assert detail["baseline"] == [42, 0, 0]
-            assert detail["paid_cost_ids"] == [_event_cost_id(task_id, "paid")]
         for task_id in disputed:
             key, reason = conflicts[task_id]
             assert key == _residual("base", (residual_by_task[task_id], 0, 0))
@@ -268,6 +262,47 @@ async def test_postgres_real_chains_conserve_per_event_and_scope_charges(
         assert charge_keys[_event_cost_id("one", "paid")] == ("base" if old else None)
 
         db = database_for_schema(schema)
+        for task_id in sorted(clean):
+            await reconcile_pending_history(
+                db,
+                task_id=task_id,
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="reconcile per-event planned legacy account",
+                basis="proof candidate with paid witness",
+                candidate="proof_events",
+            )
+        if clean:
+            conn = await asyncpg.connect(ADMIN_URL)
+            try:
+                await conn.execute(f'SET search_path TO "{schema}"')
+                rows = await conn.fetch(
+                    "SELECT task_id, event_key, detail FROM pending_cost_proof "
+                    "WHERE task_id = ANY($1::text[])",
+                    sorted(clean),
+                )
+            finally:
+                await conn.close()
+            reconciled = {
+                (str(row["task_id"]), str(row["event_key"])): (
+                    json.loads(row["detail"])
+                    if isinstance(row["detail"], str)
+                    else row["detail"]
+                )
+                for row in rows
+            }
+            assert len(reconciled) == len(clean)
+            for task_id in clean:
+                key = _residual("base", (residual_by_task[task_id], 0, 0))
+                detail = reconciled[(task_id, key)]
+                assert detail["version"] == 3
+                assert detail["event_key"] == key
+                assert detail["event"] == [residual_by_task[task_id], 0, 0]
+                assert detail["paid"] == [paid_by_task[task_id], 0, 0]
+                assert detail["baseline"] == [42, 0, 0]
+                assert detail["paid_cost_ids"] == [_event_cost_id(task_id, "paid")]
+
         store = SqlDelegate(db)
         cost = SqlCost(db)
         delegator = Delegator(store, SqlCallbacks(db), _unused_run, cost=cost)

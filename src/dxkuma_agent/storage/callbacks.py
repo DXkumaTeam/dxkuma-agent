@@ -110,7 +110,7 @@ class SqlCallbacks:
         chat_id: str,
         *,
         content: str,
-        max_pending: int = 0,
+        max_pending: int,
         source: str = _TASK_COMPLETION,
         fire_at: datetime | None = None,
         meta: dict[str, Any] | None = None,
@@ -527,9 +527,14 @@ async def reapply_callback_capacity(
     session: AsyncSession,
     chat_id: str,
     *,
-    fallback_cap: int = 0,
+    max_pending: int | None = None,
 ) -> None:
-    """来源回合公开为 kept 后，把此前隐藏的待发记录重新压回会话上限。"""
+    """来源回合公开为 kept 后，把此前隐藏的待发记录重新压回会话上限。
+
+    容量只认真实配置：per-chat 持久行优先；缺行时必须由调用方显式传入
+    当前配置并在会话锁内物化为持久行，绝不按可见数量猜。既无行也未给
+    显式配置时保守不动，避免误取消。
+    """
     await lock_forget_version(db, session, chat_id)
     cap = (
         await session.execute(
@@ -537,7 +542,24 @@ async def reapply_callback_capacity(
         )
     ).scalar_one_or_none()
     if cap is None:
-        cap = fallback_cap
+        if max_pending is None:
+            return
+        now = datetime.now(UTC)
+        insert_cls = (
+            sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+        )
+        await session.execute(
+            insert_cls(cap_t)
+            .values(chat_id=chat_id, max_pending=int(max_pending), updated_at=now)
+            .on_conflict_do_nothing(index_elements=[cap_t.c.chat_id])
+        )
+        cap = (
+            await session.execute(
+                select(cap_t.c.max_pending).where(cap_t.c.chat_id == chat_id)
+            )
+        ).scalar_one_or_none()
+        if cap is None:
+            return
     if int(cap) <= 0:
         return
     priority = case((cb_t.c.kind == _TASK_COMPLETION, 2), else_=1)

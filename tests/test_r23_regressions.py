@@ -803,7 +803,7 @@ async def test_runtime_recovery_loop_consumes_without_restart(monkeypatch) -> No
     called = asyncio.Event()
     seen: list[tuple[Any, Any, int]] = []
 
-    async def fake_recover(db, audit, *, minutes=10) -> int:
+    async def fake_recover(db, audit, *, minutes=10, max_pending=None) -> int:
         seen.append((db, audit, minutes))
         called.set()
         return 0
@@ -1230,7 +1230,7 @@ async def test_old_0047_disputed_balance_held_and_visible_in_cost(db: Database) 
         "old741append": 5,
         "old741paid9": 9,
         "old741dims": 1,
-        "old480append": 5,
+        "old480append": 1,
         "old480paid9": 9,
     }
     remaining = {
@@ -1239,7 +1239,7 @@ async def test_old_0047_disputed_balance_held_and_visible_in_cost(db: Database) 
     }
     assert remaining == {
         "old741dims": (2, 7),
-        "old480append": (41, 0),
+        "old480append": (45, 0),
         "old480paid9": (41, 0),
     }
     disputes = await SqlCost(db).legacy_disputes(chat_id="c")

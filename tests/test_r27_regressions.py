@@ -28,6 +28,7 @@ from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.retention_cleanup import (
     DECISION_KEPT,
     DECISION_PENDING,
@@ -261,6 +262,35 @@ def _migrate_0053(path: Path) -> None:
             engine.dispose()
 
 
+def _migrate_0056(path: Path) -> None:
+    migration = _load_migration("0056_pending_cost_history.py", "migration_0056_r27")
+    engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                migration.upgrade()
+    finally:
+        engine.dispose()
+
+
+async def _reconcile_sqlite(path: Path, task_ids: list[str]) -> None:
+    db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
+    try:
+        for task_id in task_ids:
+            await reconcile_pending_history(
+                db,
+                task_id=task_id,
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="explicitly reconcile legacy test account",
+                basis="live events with paid witness",
+                candidate="live_events",
+            )
+    finally:
+        await db.dispose()
+
+
 async def _flush_db(path: Path, chats: list[str]) -> None:
     db = Database(f"sqlite+aiosqlite:///{path.as_posix()}")
     try:
@@ -383,6 +413,8 @@ def test_0053_arbitrary_dimension_conservation_settles_normal_chain(
     finally:
         engine.dispose()
 
+    _migrate_0056(path)
+    asyncio.run(_reconcile_sqlite(path, list(cases)))
     asyncio.run(_flush_db(path, [f"chat-{task}" for task in cases]))
     for task_id, (_residual_v, _paid, baseline) in cases.items():
         assert asyncio.run(_cost_total(path, task_id)) == baseline
@@ -616,6 +648,8 @@ def test_0053_charge_attribution_ignores_occurrence_time_and_settles_early_late(
     finally:
         engine.dispose()
 
+    _migrate_0056(path)
+    asyncio.run(_reconcile_sqlite(path, ["one"]))
     asyncio.run(_flush_db(path, ["chat-one", "chat-other"]))
     assert asyncio.run(_cost_total(path, "one")) == (46, 0, 0)
     assert asyncio.run(_pending_dims(path, "one")) == []
@@ -658,6 +692,8 @@ def test_0053_proof_is_runtime_settlement_admission(tmp_path: Path) -> None:
     finally:
         engine.dispose()
 
+    _migrate_0056(path)
+    asyncio.run(_reconcile_sqlite(path, ["goodzero"]))
     asyncio.run(_flush_db(path, [f"chat-{task}" for task in cases]))
     assert asyncio.run(_cost_total(path, "good41")) == (1, 0, 0)
     assert asyncio.run(_pending_dims(path, "good41")) == [(40, 0, 0)]
@@ -855,7 +891,9 @@ async def test_restarted_recovery_loop_does_not_revive_old_loop(
     old_calls = 0
     new_queries = 0
 
-    async def delayed_recover(db, audit, *, minutes: int = 0) -> int:
+    async def delayed_recover(
+        db, audit, *, minutes: int = 0, max_pending: int | None = None
+    ) -> int:
         nonlocal old_calls, new_queries
         current = asyncio.current_task()
         if current is holder["first"]:
@@ -898,7 +936,9 @@ async def test_restarted_recovery_loop_does_not_revive_old_loop(
     monkeypatch.setattr(
         entry_mod,
         "SETTINGS",
-        SimpleNamespace(recovery_interval_seconds=0.001),
+        SimpleNamespace(
+            recovery_interval_seconds=0.001, callback_max_pending_per_chat=0
+        ),
     )
     monkeypatch.setattr(entry_mod, "recover_stale", delayed_recover)
     monkeypatch.setattr(entry_mod, "flush_embedding_outbox", fake_flush)

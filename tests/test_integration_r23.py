@@ -29,6 +29,7 @@ from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
 from dxkuma_agent.storage.engine import Database
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.rounds import SqlRoundStore
 from dxkuma_agent.storage.sent_log import SqlSentLog
 from dxkuma_agent.storage.tables import archive as archive_t
@@ -252,7 +253,7 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
             }
         finally:
             await conn.close()
-        assert version == "0055"
+        assert version == "0056"
         assert provenance == "old_0047"
         # r27：没有计划冲突证据时，合成残量与带历史争议的事件都保守隔离。
         if "b741" in fixture:
@@ -295,11 +296,16 @@ async def test_postgres_real_legacy_0047_chains_hold_disputes(
         for chat in ("c1", "c2", "c3"):
             await delegator.flush_pending_callbacks(chat)
 
-        assert await _total_tokens(db, "append") == 5
+        if "b741" in fixture:
+            # b741 快照身份命中 append 且没有 history/标记：新运行期写入也须
+            # fail-closed（契约②：快照内缺 history/标记保守隔离）。
+            assert await _total_tokens(db, "append") == 1
+        else:
+            assert await _total_tokens(db, "append") == 5
         assert await _total_tokens(db, "paid9") == 9
         assert await _total_tokens(db, "dims") == 1
         expected_pending: dict[str, list[tuple[int, int]]] = {
-            "append": [(41, 0)] if "b480" in fixture else [],
+            "append": [(41, 0)] if "b480" in fixture else [(4, 0)],
             "paid9": [(41, 0)] if "b480" in fixture else [],
             "dims": [(2, 7)],
         }
@@ -342,6 +348,17 @@ async def test_postgres_current_0046_chain_settles_planned_and_isolates_syntheti
         assert legacy_conflicts == 1
 
         db = database_for_schema(schema)
+        for task_id in ("paid9", "dims"):
+            await reconcile_pending_history(
+                db,
+                task_id=task_id,
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="explicitly reconcile clean 0046 planned accounts",
+                basis="live events with paid witness",
+                candidate="live_events",
+            )
         store = SqlDelegate(db)
         cost = SqlCost(db)
         assert await store.add_pending_cost(

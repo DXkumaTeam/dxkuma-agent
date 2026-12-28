@@ -487,7 +487,12 @@ async def _start() -> None:
         ),
     )
     # 启动时本进程尚不持有任何回合，10 分钟内的悬挂回合也要收。
-    await recover_stale(_db, audit, minutes=0)
+    await recover_stale(
+        _db,
+        audit,
+        minutes=0,
+        max_pending=SETTINGS.callback_max_pending_per_chat,
+    )
     with suppress(Exception):
         await flush_embedding_outbox(_cost)
     await recover_delegates(
@@ -777,7 +782,12 @@ async def _recovery_loop() -> None:
             if stop.is_set():
                 return
             try:
-                await recover_stale(_db, _audit, minutes=0)
+                await recover_stale(
+                    _db,
+                    _audit,
+                    minutes=0,
+                    max_pending=SETTINGS.callback_max_pending_per_chat,
+                )
             except Exception:
                 logger.warning("runtime recovery scan failed", exc_info=True)
             if stop.is_set():

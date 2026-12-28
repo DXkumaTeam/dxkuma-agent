@@ -144,7 +144,7 @@ async def test_postgres_parent_0050_database_upgrades_and_starts_delegate() -> N
             )
         finally:
             await conn.close()
-        assert version == "0055"
+        assert version == "0056"
         assert has_column == 1
 
         db = database_for_schema(schema)
@@ -211,7 +211,7 @@ async def test_postgres_clean_0050_single_paid9_reopens_dispute() -> None:
             )
         finally:
             await conn.close()
-        assert version == "0055"
+        assert version == "0056"
         assert conflicts >= 1
         assert verified == 0
 

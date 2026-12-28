@@ -27,6 +27,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dxkuma_agent.storage import pending_history as ph
 from dxkuma_agent.storage.cost import (
     cost_event_id,
     ledger_cost_key,
@@ -45,6 +46,7 @@ from dxkuma_agent.storage.tables import pending_cost_clause
 from dxkuma_agent.storage.tables import pending_cost_conflict as pcc_t
 from dxkuma_agent.storage.tables import pending_cost_event as pce_t
 from dxkuma_agent.storage.tables import pending_cost_gate_scope as pcgs_t
+from dxkuma_agent.storage.tables import pending_cost_history as pch_t
 from dxkuma_agent.storage.tables import pending_cost_legacy as pcl_t
 from dxkuma_agent.storage.tables import pending_cost_proof as pcp_t
 from dxkuma_agent.storage.tables import pending_cost_proof_gate as pcg_t
@@ -616,14 +618,6 @@ class SqlDelegate:
         row = (await session.execute(stmt)).mappings().first()
         if row is None:
             raise RuntimeError(f"pending_cost 行缺失：{task_id}/{charge_key}")
-        # 运行期新建的待账账目具有完整事件证据，不属于旧 0047 历史余额。
-        await session.execute(
-            self._insert_cls(self._db.dialect)(pcv_t)
-            .values(task_id=task_id, charge_key=charge_key, created_at=now)
-            .on_conflict_do_nothing(
-                index_elements=[pcv_t.c.task_id, pcv_t.c.charge_key]
-            )
-        )
         return dict(row)
 
     async def _mark_verified_event(
@@ -827,6 +821,9 @@ class SqlDelegate:
     ) -> None:
         at = now or datetime.now(UTC)
         incurred = incurred_at or at
+        created_pending = (
+            await self.lock_pending_entry(task_id, charge_key, session=session) is None
+        )
         row = await self._ensure_pending_row(
             session,
             task_id=task_id,
@@ -897,6 +894,13 @@ class SqlDelegate:
             now=at,
         )
         await self._sync_pending_mirror(session, task_id, now=at)
+        await ph.record_runtime_event(
+            session,
+            task_id=task_id,
+            charge_key=charge_key,
+            created_pending=created_pending,
+            now=at,
+        )
 
     async def pending_cost_events(
         self,
@@ -1001,6 +1005,13 @@ class SqlDelegate:
                 "CursorResult[Any]",
                 await s.execute(pc_t.delete().where(pc_t.c.task_id == task_id)),
             )
+            await ph.retire_task(
+                s,
+                task_id=task_id,
+                now=now,
+                action="task_cleared",
+                reason="clear_pending_cost",
+            )
             await self._clear_charge_verification(s, task_id)
             return bool(result.rowcount or deleted.rowcount or deleted_events.rowcount)
 
@@ -1024,6 +1035,14 @@ class SqlDelegate:
             .where(pc_t.c.task_id == task_id)
             .where(pc_t.c.charge_key == charge_key)
         )
+        await ph.retire_charge(
+            session,
+            task_id=task_id,
+            charge_key=charge_key,
+            now=now,
+            action="charge_cleared",
+            reason="clear_pending_charge",
+        )
         await self._clear_charge_verification(session, task_id, charge_key)
         await self._sync_pending_mirror(session, task_id, now=now)
         remaining = (
@@ -1045,52 +1064,12 @@ class SqlDelegate:
         if not settled_keys:
             return
         now = datetime.now(UTC)
-        scope_row = None
-        if await _table_exists(session, "pending_cost_gate_scope"):
-            scope_row = (
-                (
-                    await session.execute(
-                        select(pcgs_t.c.events)
-                        .where(pcgs_t.c.task_id == task_id)
-                        .where(pcgs_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-        gate_row = scope_row
-        if gate_row is None and await _table_exists(session, "pending_cost_proof_gate"):
-            gate_row = (
-                (
-                    await session.execute(
-                        select(pcg_t.c.events)
-                        .where(pcg_t.c.task_id == task_id)
-                        .where(pcg_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-        gate_keys: set[str] = set()
-        if gate_row is not None:
-            raw_events = gate_row["events"]
-            if isinstance(raw_events, str):
-                try:
-                    raw_events = json.loads(raw_events)
-                except ValueError:
-                    raw_events = {}
-            if isinstance(raw_events, dict):
-                gate_keys = {str(key) for key in raw_events}
         await session.execute(
             pce_t.delete()
             .where(pce_t.c.task_id == task_id)
             .where(pce_t.c.charge_key == charge_key)
             .where(pce_t.c.event_key.in_(sorted(settled_keys)))
         )
-        if gate_row is not None and gate_keys and gate_keys <= settled_keys:
-            # 历史门覆盖的事件已全部结清；剩余事件属于运行期新增，不再需要
-            # 用旧门的证明基线约束。
-            await self._clear_charge_verification(session, task_id, charge_key)
         row = (
             (
                 await session.execute(
@@ -1119,7 +1098,6 @@ class SqlDelegate:
                 .where(pc_t.c.task_id == task_id)
                 .where(pc_t.c.charge_key == charge_key)
             )
-            await self._clear_charge_verification(session, task_id, charge_key)
         elif row is not None:
             await self._recompute_pending_row(
                 session,
@@ -1128,6 +1106,13 @@ class SqlDelegate:
                 chat_id=str(row["chat_id"]),
                 now=now,
             )
+        await ph.complete_settled(
+            session,
+            task_id=task_id,
+            charge_key=charge_key,
+            settled_keys=settled_keys,
+            now=now,
+        )
         await self._sync_pending_mirror(session, task_id, now=now)
 
     async def pending_cost_blocked_events(
@@ -1138,613 +1123,14 @@ class SqlDelegate:
         *,
         session: AsyncSession,
     ) -> set[str]:
-        """返回缺少或未通过逐事件证明的存量事件；新运行期事件不设准入门。
-
-        有迁移固化门时，以门快照、当前正式事件行与按类别限定的已付费用行
-        交叉验证，不再让 proof 自证；门覆盖事件缺失时整条待账阻断，避免
-        汇总回退冒充新事件或重算丢失旧余额。
-        """
-        provided_keys = {str(event["event_key"]) for event in events}
-        scope = None
-        if await _table_exists(session, "pending_cost_gate_scope"):
-            scope = (
-                (
-                    await session.execute(
-                        select(pcgs_t)
-                        .where(pcgs_t.c.task_id == task_id)
-                        .where(pcgs_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-        if scope is not None:
-            scope_events = _gate_event_map(scope.get("events"))
-            scope_event_total = _dims_list(scope.get("event_total"))
-            scope_paid_total = _dims_list(scope.get("paid_total"))
-            scope_ids = _gate_ids(scope.get("paid_cost_ids"))
-            scope_baseline = _dims_list(scope.get("baseline"))
-            scope_source = str(scope.get("baseline_source") or "")
-            raw_events = _decode_json(scope.get("events"))
-            fallback_keys = (
-                {str(key) for key in raw_events}
-                if isinstance(raw_events, dict)
-                else set()
-            )
-            block_all = provided_keys | fallback_keys
-            if (
-                scope_events is None
-                or scope_event_total is None
-                or scope_paid_total is None
-                or scope_baseline is None
-                or scope_ids is None
-                or scope_source
-                not in {"plan_conflict", "event_plus_paid_cost", "legacy_proof"}
-            ):
-                return block_all
-            scope_keys = set(scope_events)
-            block_all = provided_keys | scope_keys
-            if not scope_keys:
-                return provided_keys
-            if not scope_keys <= provided_keys:
-                return block_all
-            pending_row = (
-                (
-                    await session.execute(
-                        select(pc_t.c.chat_id, pc_t.c.incurred_at)
-                        .where(pc_t.c.task_id == task_id)
-                        .where(pc_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if pending_row is None:
-                return block_all
-            live_rows = (
-                (
-                    await session.execute(
-                        select(
-                            pce_t.c.event_key,
-                            pce_t.c.chat_id,
-                            pce_t.c.tokens,
-                            pce_t.c.cache_read,
-                            pce_t.c.cache_creation,
-                            pce_t.c.incurred_at,
-                        )
-                        .where(pce_t.c.task_id == task_id)
-                        .where(pce_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            live_values: dict[str, list[int]] = {}
-            live_chat: dict[str, str] = {}
-            live_time: dict[str, datetime | None] = {}
-            for row in live_rows:
-                key = str(row["event_key"])
-                live_values[key] = [
-                    max(0, int(row["tokens"] or 0)),
-                    max(0, int(row["cache_read"] or 0)),
-                    max(0, int(row["cache_creation"] or 0)),
-                ]
-                live_chat[key] = str(row["chat_id"] or "")
-                live_time[key] = _time_value(row["incurred_at"])
-            if not scope_keys <= set(live_values):
-                return block_all
-            for key in scope_keys:
-                if live_values[key] != scope_events[key]:
-                    return scope_keys
-            provided_values: dict[str, list[int]] = {}
-            for event in events:
-                key = str(event["event_key"])
-                provided_values[key] = [
-                    max(0, int(event.get("tokens") or 0)),
-                    max(0, int(event.get("cache_read") or 0)),
-                    max(0, int(event.get("cache_creation") or 0)),
-                ]
-            for key in scope_keys:
-                if provided_values.get(key) != scope_events[key]:
-                    return scope_keys
-            event_facts_raw = _decode_json(scope.get("event_facts"))
-            charge_fact = _scope_fact(scope.get("charge_facts"))
-            if not isinstance(event_facts_raw, dict) or charge_fact is None:
-                return block_all
-            if (
-                str(pending_row["chat_id"] or "") != charge_fact["chat_id"]
-                or _time_value(pending_row["incurred_at"]) != charge_fact["incurred_at"]
-            ):
-                return block_all
-            for key in scope_keys:
-                fact = _scope_fact(event_facts_raw.get(key))
-                if fact is None:
-                    return scope_keys
-                if (
-                    live_chat[key] != fact["chat_id"]
-                    or live_time[key] != fact["incurred_at"]
-                ):
-                    return scope_keys
-            event_sum = [0, 0, 0]
-            for values in scope_events.values():
-                for index in range(3):
-                    event_sum[index] += values[index]
-            if event_sum != scope_event_total or any(
-                scope_baseline[i] != scope_event_total[i] + scope_paid_total[i]
-                for i in range(3)
-            ):
-                return scope_keys
-            gate = (
-                (
-                    await session.execute(
-                        select(pcg_t)
-                        .where(pcg_t.c.task_id == task_id)
-                        .where(pcg_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if gate is None:
-                return scope_keys
-            gate_events = _gate_event_map(gate.get("events"))
-            gate_event_total = _dims_list(gate.get("event_total"))
-            gate_paid_total = _dims_list(gate.get("paid_total"))
-            gate_baseline = _dims_list(gate.get("baseline"))
-            gate_ids = _gate_ids(gate.get("paid_cost_ids"))
-            if (
-                gate_events != scope_events
-                or gate_event_total != scope_event_total
-                or gate_paid_total != scope_paid_total
-                or gate_baseline != scope_baseline
-                or gate_ids is None
-                or sorted(gate_ids) != sorted(scope_ids)
-            ):
-                return scope_keys
-            paid_sum = [0, 0, 0]
-            if scope_ids:
-                cost_rows = {
-                    str(row["id"]): dict(row)
-                    for row in (
-                        (
-                            await session.execute(
-                                select(
-                                    cost_t.c.id,
-                                    cost_t.c.pool,
-                                    cost_t.c.task_id,
-                                    cost_t.c.charge_key,
-                                    cost_t.c.tokens,
-                                    cost_t.c.cache_read_tokens,
-                                    cost_t.c.cache_creation_tokens,
-                                ).where(cost_t.c.id.in_(sorted(scope_ids)))
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                }
-                for cost_id in scope_ids:
-                    row = cost_rows.get(cost_id)
-                    if (
-                        row is None
-                        or str(row["pool"]) != "delegate"
-                        or str(row["task_id"]) != task_id
-                        or str(row["charge_key"] or "") != charge_key
-                    ):
-                        return scope_keys
-                    paid_sum[0] += max(0, int(row["tokens"] or 0))
-                    paid_sum[1] += max(0, int(row["cache_read_tokens"] or 0))
-                    paid_sum[2] += max(0, int(row["cache_creation_tokens"] or 0))
-            if paid_sum != scope_paid_total:
-                return scope_keys
-            group = (
-                await session.execute(
-                    select(pcv_t.c.task_id)
-                    .where(pcv_t.c.task_id == task_id)
-                    .where(pcv_t.c.charge_key == charge_key)
-                )
-            ).first()
-            if group is None:
-                return scope_keys
-            verified_events = set(
-                (
-                    await session.execute(
-                        select(pcve_t.c.event_key)
-                        .where(pcve_t.c.task_id == task_id)
-                        .where(pcve_t.c.charge_key == charge_key)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            proofs = {
-                str(row["event_key"]): row
-                for row in (
-                    (
-                        await session.execute(
-                            select(pcp_t.c.event_key, pcp_t.c.kind, pcp_t.c.detail)
-                            .where(pcp_t.c.task_id == task_id)
-                            .where(pcp_t.c.charge_key == charge_key)
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-            }
-            for key in scope_keys:
-                if key not in verified_events:
-                    return scope_keys
-                proof = proofs.get(key)
-                if proof is None:
-                    return scope_keys
-                detail = _decode_json(proof["detail"])
-                if not isinstance(detail, dict) or detail.get("version") != 3:
-                    return scope_keys
-                if str(proof["kind"]) not in {
-                    "charge_conservation",
-                    "plan_conflict_documented",
-                }:
-                    return scope_keys
-                expected_id = cost_event_id(task_id, ledger_cost_key(charge_key, key))
-                if (
-                    detail.get("event_key") != key
-                    or detail.get("event") != scope_events[key]
-                    or detail.get("event_cost_id") != expected_id
-                    or detail.get("charge_total") != scope_event_total
-                    or detail.get("paid") != scope_paid_total
-                    or detail.get("baseline") != scope_baseline
-                ):
-                    return scope_keys
-                proof_ids = _gate_ids(detail.get("paid_cost_ids"))
-                if proof_ids is None or sorted(proof_ids) != sorted(scope_ids):
-                    return scope_keys
-                if str(detail.get("baseline_source") or "") != scope_source:
-                    return scope_keys
-            return set()
-        gate = None
-        if await _table_exists(session, "pending_cost_proof_gate"):
-            gate = (
-                (
-                    await session.execute(
-                        select(pcg_t)
-                        .where(pcg_t.c.task_id == task_id)
-                        .where(pcg_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .first()
-            )
-        if gate is not None:
-            gate_events = _gate_event_map(gate.get("events"))
-            gate_event_total = _dims_list(gate.get("event_total"))
-            gate_paid_total = _dims_list(gate.get("paid_total"))
-            gate_baseline = _dims_list(gate.get("baseline"))
-            gate_ids = _gate_ids(gate.get("paid_cost_ids"))
-            if (
-                gate_events is None
-                or gate_event_total is None
-                or gate_paid_total is None
-                or gate_baseline is None
-                or gate_ids is None
-            ):
-                return provided_keys
-            gate_keys = set(gate_events)
-            if not gate_keys:
-                # 历史上没有明细的待账同样必须保守隔离，不能被汇总回退结清。
-                return provided_keys | gate_keys
-            if not gate_keys <= provided_keys:
-                return provided_keys | gate_keys
-            live_rows = (
-                (
-                    await session.execute(
-                        select(
-                            pce_t.c.event_key,
-                            pce_t.c.tokens,
-                            pce_t.c.cache_read,
-                            pce_t.c.cache_creation,
-                        )
-                        .where(pce_t.c.task_id == task_id)
-                        .where(pce_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            live_events: dict[str, list[int]] = {}
-            for row in live_rows:
-                live_events[str(row["event_key"])] = [
-                    max(0, int(row["tokens"] or 0)),
-                    max(0, int(row["cache_read"] or 0)),
-                    max(0, int(row["cache_creation"] or 0)),
-                ]
-            if not gate_keys <= set(live_events):
-                return provided_keys | gate_keys
-            live_gate_total = [0, 0, 0]
-            for key in gate_keys:
-                values = live_events[key]
-                if values != gate_events[key]:
-                    return provided_keys | gate_keys
-                for index in range(3):
-                    live_gate_total[index] += values[index]
-            if live_gate_total != gate_event_total or any(
-                gate_baseline[i] != gate_event_total[i] + gate_paid_total[i]
-                for i in range(3)
-            ):
-                return provided_keys | gate_keys
-            cost_rows: dict[str, dict[str, Any]] = {}
-            if gate_ids:
-                cost_rows = {
-                    str(row["id"]): dict(row)
-                    for row in (
-                        (
-                            await session.execute(
-                                select(
-                                    cost_t.c.id,
-                                    cost_t.c.pool,
-                                    cost_t.c.task_id,
-                                    cost_t.c.charge_key,
-                                    cost_t.c.tokens,
-                                    cost_t.c.cache_read_tokens,
-                                    cost_t.c.cache_creation_tokens,
-                                )
-                                .where(cost_t.c.id.in_(sorted(gate_ids)))
-                                .where(cost_t.c.pool == "delegate")
-                                .where(cost_t.c.task_id == task_id)
-                                .where(cost_t.c.charge_key == charge_key)
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                }
-            paid_sum = [0, 0, 0]
-            if len(cost_rows) != len(gate_ids):
-                return gate_keys
-            for cost_id in gate_ids:
-                row = cost_rows.get(cost_id)
-                if row is None:
-                    return gate_keys
-                paid_sum[0] += max(0, int(row["tokens"] or 0))
-                paid_sum[1] += max(0, int(row["cache_read_tokens"] or 0))
-                paid_sum[2] += max(0, int(row["cache_creation_tokens"] or 0))
-            if paid_sum != gate_paid_total:
-                return gate_keys
-            group = (
-                await session.execute(
-                    select(pcv_t.c.task_id)
-                    .where(pcv_t.c.task_id == task_id)
-                    .where(pcv_t.c.charge_key == charge_key)
-                )
-            ).first()
-            if group is None:
-                return gate_keys
-            verified_events = set(
-                (
-                    await session.execute(
-                        select(pcve_t.c.event_key)
-                        .where(pcve_t.c.task_id == task_id)
-                        .where(pcve_t.c.charge_key == charge_key)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            proofs = {
-                str(row["event_key"]): row
-                for row in (
-                    (
-                        await session.execute(
-                            select(pcp_t.c.event_key, pcp_t.c.kind, pcp_t.c.detail)
-                            .where(pcp_t.c.task_id == task_id)
-                            .where(pcp_t.c.charge_key == charge_key)
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-            }
-            for key in gate_keys:
-                if key not in verified_events:
-                    return gate_keys
-                proof = proofs.get(key)
-                if proof is None:
-                    return gate_keys
-                detail = proof["detail"]
-                if isinstance(detail, str):
-                    try:
-                        detail = json.loads(detail)
-                    except ValueError:
-                        return gate_keys
-                if not isinstance(detail, dict) or detail.get("version") != 3:
-                    return gate_keys
-                if str(proof["kind"]) not in {
-                    "charge_conservation",
-                    "plan_conflict_documented",
-                }:
-                    return gate_keys
-                expected_id = cost_event_id(task_id, ledger_cost_key(charge_key, key))
-                if (
-                    detail.get("event_key") != key
-                    or detail.get("event") != gate_events[key]
-                    or detail.get("event_cost_id") != expected_id
-                    or detail.get("charge_total") != gate_event_total
-                    or detail.get("paid") != gate_paid_total
-                    or detail.get("baseline") != gate_baseline
-                ):
-                    return gate_keys
-                proof_ids = _gate_ids(detail.get("paid_cost_ids"))
-                if proof_ids is None or sorted(proof_ids) != sorted(gate_ids):
-                    return gate_keys
-                if any(gate_events[key][i] > gate_event_total[i] for i in range(3)):
-                    return gate_keys
-            return set()
-
-        required_keys = set(
-            (
-                await session.execute(
-                    select(pcr_t.c.event_key)
-                    .where(pcr_t.c.task_id == task_id)
-                    .where(pcr_t.c.charge_key == charge_key)
-                )
-            )
-            .scalars()
-            .all()
+        """按 history 账本判定历史范围；旧 gate/proof/scope 不再作授权输入。"""
+        return await ph.blocked_events(
+            session,
+            task_id=task_id,
+            charge_key=charge_key,
+            events=events,
+            now=datetime.now(UTC),
         )
-        if not required_keys:
-            return set()
-        required = [
-            event for event in events if str(event["event_key"]) in required_keys
-        ]
-        if not required:
-            # 没有 gate 的旧库中，必证事件消失同样不能当作无要求的新事件。
-            return provided_keys | required_keys
-        group = (
-            await session.execute(
-                select(pcv_t.c.task_id)
-                .where(pcv_t.c.task_id == task_id)
-                .where(pcv_t.c.charge_key == charge_key)
-            )
-        ).first()
-        if group is None:
-            return required_keys
-        verified_events = set(
-            (
-                await session.execute(
-                    select(pcve_t.c.event_key)
-                    .where(pcve_t.c.task_id == task_id)
-                    .where(pcve_t.c.charge_key == charge_key)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        proofs = {
-            str(row["event_key"]): row
-            for row in (
-                (
-                    await session.execute(
-                        select(pcp_t.c.event_key, pcp_t.c.kind, pcp_t.c.detail)
-                        .where(pcp_t.c.task_id == task_id)
-                        .where(pcp_t.c.charge_key == charge_key)
-                    )
-                )
-                .mappings()
-                .all()
-            )
-        }
-        paid_ids: set[str] = set()
-        for row in proofs.values():
-            detail = row["detail"]
-            if isinstance(detail, str):
-                try:
-                    detail = json.loads(detail)
-                except ValueError:
-                    continue
-            if not isinstance(detail, dict):
-                continue
-            raw_ids = detail.get("paid_cost_ids")
-            if isinstance(raw_ids, list):
-                paid_ids.update(str(item) for item in raw_ids if item)
-        cost_rows: dict[str, dict[str, Any]] = {}
-        if paid_ids:
-            cost_rows = {
-                str(row["id"]): dict(row)
-                for row in (
-                    (
-                        await session.execute(
-                            select(
-                                cost_t.c.id,
-                                cost_t.c.pool,
-                                cost_t.c.task_id,
-                                cost_t.c.charge_key,
-                                cost_t.c.tokens,
-                                cost_t.c.cache_read_tokens,
-                                cost_t.c.cache_creation_tokens,
-                            )
-                            .where(cost_t.c.id.in_(sorted(paid_ids)))
-                            .where(cost_t.c.pool == "delegate")
-                            .where(cost_t.c.task_id == task_id)
-                            .where(cost_t.c.charge_key == charge_key)
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-            }
-        blocked: set[str] = set()
-        for event in required:
-            key = str(event["event_key"])
-            if key not in verified_events:
-                blocked.add(key)
-                continue
-            proof = proofs.get(key)
-            if proof is None:
-                blocked.add(key)
-                continue
-            detail = proof["detail"]
-            if isinstance(detail, str):
-                try:
-                    detail = json.loads(detail)
-                except ValueError:
-                    blocked.add(key)
-                    continue
-            if not isinstance(detail, dict) or detail.get("version") != 3:
-                blocked.add(key)
-                continue
-            kind = str(proof["kind"])
-            if kind not in {"charge_conservation", "plan_conflict_documented"}:
-                blocked.add(key)
-                continue
-            values = [
-                max(0, int(event.get("tokens") or 0)),
-                max(0, int(event.get("cache_read") or 0)),
-                max(0, int(event.get("cache_creation") or 0)),
-            ]
-            expected_id = cost_event_id(task_id, ledger_cost_key(charge_key, key))
-            if (
-                detail.get("event_key") != key
-                or detail.get("event") != values
-                or detail.get("event_cost_id") != expected_id
-            ):
-                blocked.add(key)
-                continue
-            charge_total = detail.get("charge_total")
-            paid = detail.get("paid")
-            baseline = detail.get("baseline")
-            if not all(
-                isinstance(item, list)
-                and len(item) == 3
-                and all(isinstance(x, int) and x >= 0 for x in item)
-                for item in (charge_total, paid, baseline)
-            ):
-                blocked.add(key)
-                continue
-            ids = detail.get("paid_cost_ids")
-            if not isinstance(ids, list) or not all(
-                isinstance(item, str) and item for item in ids
-            ):
-                blocked.add(key)
-                continue
-            paid_sum = [0, 0, 0]
-            valid_paid = True
-            for cost_id in ids:
-                row = cost_rows.get(str(cost_id))
-                if row is None:
-                    valid_paid = False
-                    break
-                paid_sum[0] += max(0, int(row["tokens"] or 0))
-                paid_sum[1] += max(0, int(row["cache_read_tokens"] or 0))
-                paid_sum[2] += max(0, int(row["cache_creation_tokens"] or 0))
-            if not valid_paid or paid_sum != paid:
-                blocked.add(key)
-                continue
-            if any(baseline[i] != charge_total[i] + paid[i] for i in range(3)):
-                blocked.add(key)
-                continue
-            if any(values[i] > charge_total[i] for i in range(3)):
-                blocked.add(key)
-                continue
-        return blocked
 
     async def legacy_disputed_keys(
         self,
@@ -1753,18 +1139,34 @@ class SqlDelegate:
         *,
         session: AsyncSession,
     ) -> tuple[bool, set[str]] | None:
-        """返回历史/身份争议范围：整条待账或指定事件键。"""
+        """返回历史/身份争议范围：整条待账或指定事件键。
+
+        0056 后 history 是授权权威：legacy_balance 旧冲突不再越过 history
+        冻结整条账（legacy 隔离由 history scope 负责，和解后也不被旧冲突
+        拖住）；新运行期写下的 event_identity_conflict 仍按事件键阻断。
+        """
+        history_row = (
+            await session.execute(
+                select(pch_t.c.origin)
+                .where(pch_t.c.task_id == task_id)
+                .where(pch_t.c.charge_key == charge_key)
+                .limit(1)
+            )
+        ).first()
+        if history_row is not None and str(history_row[0]) == "migration_legacy":
+            return None
+        kinds = (
+            ("event_identity_conflict",)
+            if history_row is not None
+            else ("legacy_balance_unverifiable", "event_identity_conflict")
+        )
         rows = (
             (
                 await session.execute(
                     select(pcc_t.c.event_key, pcc_t.c.created_at)
                     .where(pcc_t.c.task_id == task_id)
                     .where(pcc_t.c.charge_key == charge_key)
-                    .where(
-                        pcc_t.c.kind.in_(
-                            ("legacy_balance_unverifiable", "event_identity_conflict")
-                        )
-                    )
+                    .where(pcc_t.c.kind.in_(kinds))
                 )
             )
             .mappings()
@@ -2013,6 +1415,7 @@ class SqlDelegate:
                             f"{task_id}/{cost_key}/{resolved_event}"
                         )
                 return True
+            created_pending = pending_row is None
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
                     s,
@@ -2037,6 +1440,13 @@ class SqlDelegate:
             )
             if stored is not None:
                 if _pending_event_matches(stored, requested, incurred_at):
+                    await ph.record_runtime_event(
+                        s,
+                        task_id=task_id,
+                        charge_key=cost_key,
+                        created_pending=created_pending,
+                        now=now,
+                    )
                     return True
                 raise RuntimeError(
                     f"pending_cost 增量事件身份冲突 "
@@ -2057,13 +1467,6 @@ class SqlDelegate:
                     updated_at=now,
                 )
             )
-            await self._mark_verified_event(
-                s,
-                task_id=task_id,
-                charge_key=cost_key,
-                event_key=resolved_event,
-                now=now,
-            )
             await self._recompute_pending_row(
                 s,
                 task_id=task_id,
@@ -2072,6 +1475,13 @@ class SqlDelegate:
                 now=now,
             )
             await self._sync_pending_mirror(s, task_id, now=now)
+            await ph.record_runtime_event(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                created_pending=created_pending,
+                now=now,
+            )
             return True
 
     async def add_pending_events(
@@ -2165,6 +1575,7 @@ class SqlDelegate:
                 len(settled_keys) + len(absorbed_keys) == len(normalized)
             ):
                 return True
+            was_new_pending = pending_row is None
             if pending_row is None:
                 pending_row = await self._ensure_pending_row(
                     s,
@@ -2221,13 +1632,6 @@ class SqlDelegate:
                         updated_at=now,
                     )
                 )
-                await self._mark_verified_event(
-                    s,
-                    task_id=task_id,
-                    charge_key=cost_key,
-                    event_key=str(event["event_key"]),
-                    now=now,
-                )
             for event in normalized:
                 if not event.get("conflicted"):
                     continue
@@ -2258,6 +1662,13 @@ class SqlDelegate:
                 now=now,
             )
             await self._sync_pending_mirror(s, task_id, now=now)
+            await ph.record_runtime_event(
+                s,
+                task_id=task_id,
+                charge_key=cost_key,
+                created_pending=was_new_pending,
+                now=now,
+            )
             return True
 
     async def cancel_pending_callback(

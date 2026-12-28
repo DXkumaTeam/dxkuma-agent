@@ -209,9 +209,16 @@ def _validate_pending_cost_shape() -> None:
     missing = [name for name in _EXPECTED_PENDING_COLUMNS if name not in columns]
     if missing:
         raise RuntimeError("pending_cost 表结构不兼容：缺少列 " + ", ".join(missing))
-    extra = sorted(set(columns) - set(_EXPECTED_PENDING_COLUMNS))
+    optional = {"history_state"}
+    extra = sorted(set(columns) - set(_EXPECTED_PENDING_COLUMNS) - optional)
     if extra:
         raise RuntimeError("pending_cost 表结构不兼容：多出列 " + ", ".join(extra))
+    if "history_state" in columns:
+        info = columns["history_state"]
+        if not bool(info.get("nullable")):
+            raise RuntimeError("pending_cost.history_state 必须可空")
+        if info.get("default") is not None:
+            raise RuntimeError("pending_cost.history_state 默认值不兼容")
     expected_types = {
         col.name: _type_name(col.type, bind.dialect) for col in _PENDING_COST.columns
     }

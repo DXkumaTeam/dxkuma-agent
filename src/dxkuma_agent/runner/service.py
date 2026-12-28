@@ -1791,6 +1791,11 @@ class RoundService:
                 rnd.id,
                 rnd.chat_id,
                 DECISION_PENDING if retention != DURABLE else DECISION_KEPT,
+                max_pending=getattr(
+                    getattr(self._executor, "_cfg", None),
+                    "callback_max_pending",
+                    None,
+                ),
             )
         transcript = [
             {
@@ -1964,7 +1969,17 @@ class RoundService:
         # 未接话的插嘴/环境信号过后即焚（ADR-0032/ADR-0014）：不落事件也不归档。
         ephemeral = not persists(retention, bool(delivered_records))
         if self._db is not None and not ephemeral:
-            await publish_round_decision(self._db, rnd.id, rnd.chat_id, DECISION_KEPT)
+            await publish_round_decision(
+                self._db,
+                rnd.id,
+                rnd.chat_id,
+                DECISION_KEPT,
+                max_pending=getattr(
+                    getattr(self._executor, "_cfg", None),
+                    "callback_max_pending",
+                    None,
+                ),
+            )
         persist_required = bool(
             rnd.committed and tx.payload and self._db and not ephemeral
         )
@@ -2539,6 +2554,11 @@ class RoundService:
                     rnd.id,
                     rnd.chat_id,
                     write_audit=False,
+                    max_pending=getattr(
+                        getattr(self._executor, "_cfg", None),
+                        "callback_max_pending",
+                        None,
+                    ),
                 )
                 await jobs.mark_ingested(job_id)
             except Exception as exc:

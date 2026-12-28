@@ -38,6 +38,8 @@ jobs:
         ports: ["6333:6333"]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv python install 3.15
       - run: uv sync --frozen

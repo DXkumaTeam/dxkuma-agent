@@ -16,6 +16,7 @@ from dxkuma_agent.runner.delegator import Delegator
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.retention_cleanup import (
     DECISION_KEPT,
     DECISION_PENDING,
@@ -117,6 +118,16 @@ async def test_postgres_r29_plan_conflict_must_explain_real_paid_cost() -> None:
             "FROM pending_cost_event WHERE task_id = 'invalid-empty'",
         )
         alembic("upgrade", "head", schema=schema)
+        await reconcile_pending_history(
+            db,
+            task_id="valid-plan",
+            charge_key="base",
+            expected_revision=1,
+            operator="test",
+            reason="authorize valid plan-conflict account explicitly",
+            basis="live events with paid witness",
+            candidate="live_events",
+        )
         await _flush(
             db,
             ["chat-invalid-empty", "chat-invalid-other", "chat-valid-plan"],
@@ -191,6 +202,8 @@ async def test_postgres_r29_proof_restores_original_facts_and_baseline() -> None
             schema,
             "DELETE FROM pending_cost_conflict WHERE task_id = 'legacy-mutate'",
         )
+        alembic("upgrade", "0055", schema=schema)
+        # 0055 既有迁移行为之后才篡改 live/pending；0056 只复制候选不改 live。
         await _exec(
             schema,
             "UPDATE pending_cost_event SET tokens = 999 "
@@ -201,22 +214,53 @@ async def test_postgres_r29_proof_restores_original_facts_and_baseline() -> None
             "UPDATE pending_cost SET tokens = 999 WHERE task_id = 'double-mutate'",
         )
         alembic("upgrade", "head", schema=schema)
-        scopes = await _exec(
+        live_before = await _exec(
             schema,
-            "SELECT task_id, events, observed_events, baseline, "
-            "legacy_baseline FROM pending_cost_gate_scope "
+            "SELECT task_id, tokens FROM pending_cost_event "
             "WHERE task_id IN ('single-mutate', 'double-mutate', 'legacy-mutate') "
             "ORDER BY task_id",
         )
-        by_task = {str(row["task_id"]): row for row in scopes}
+        assert {str(row["task_id"]): int(row["tokens"]) for row in live_before} == {
+            "single-mutate": 999,
+            "double-mutate": 999,
+            "legacy-mutate": 999,
+        }
         for name in ("single-mutate", "double-mutate", "legacy-mutate"):
-            row = by_task[name]
-            events = _jsonv(row["events"])
-            observed = _jsonv(row["observed_events"])
-            assert list(events.values()) == [[40, 0, 0]]
-            assert list(observed.values()) == [[999, 0, 0]]
-            assert _jsonv(row["baseline"]) == [41, 0, 0]
-            assert _jsonv(row["legacy_baseline"]) == [41, 0, 0]
+            # legacy-mutate 的旧 proof 被 0054 清理后由 0055 gate_scope 保留；
+            # 其余两账保留旧 proof 候选。两者都应还原 40 并拒绝被篡改的 999。
+            candidate = "proof_events" if name != "legacy-mutate" else "scope_events"
+            await reconcile_pending_history(
+                db,
+                task_id=name,
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="restore original proof facts over tampered live",
+                basis="proof/scope original facts vs tampered live",
+                candidate=candidate,
+            )
+        live_after = await _exec(
+            schema,
+            "SELECT task_id, tokens FROM pending_cost_event "
+            "WHERE task_id IN ('single-mutate', 'double-mutate', 'legacy-mutate') "
+            "ORDER BY task_id",
+        )
+        assert {str(row["task_id"]): int(row["tokens"]) for row in live_after} == {
+            "single-mutate": 40,
+            "double-mutate": 40,
+            "legacy-mutate": 40,
+        }
+        pending_after = await _exec(
+            schema,
+            "SELECT task_id, tokens FROM pending_cost "
+            "WHERE task_id IN ('single-mutate', 'double-mutate', 'legacy-mutate') "
+            "ORDER BY task_id",
+        )
+        assert {str(row["task_id"]): int(row["tokens"]) for row in pending_after} == {
+            "single-mutate": 40,
+            "double-mutate": 40,
+            "legacy-mutate": 40,
+        }
         proofs = await _exec(
             schema,
             "SELECT task_id, detail FROM pending_cost_proof "
@@ -224,16 +268,12 @@ async def test_postgres_r29_proof_restores_original_facts_and_baseline() -> None
         )
         by_proof = {str(row["task_id"]): row for row in proofs}
         for row in by_proof.values():
-            detail = (
-                json.loads(row["detail"])
-                if isinstance(row["detail"], str)
-                else row["detail"]
-            )
+            detail = _jsonv(row["detail"])
             assert detail["version"] == 3
             assert detail["event"] == [40, 0, 0]
             assert detail["baseline"] == [41, 0, 0]
         legacy_detail = _jsonv(by_proof["legacy-mutate"]["detail"])
-        assert legacy_detail["baseline_source"] == "legacy_proof"
+        assert legacy_detail["baseline_source"] == "reconciled"
         added = await SqlDelegate(db).add_pending_cost(
             "single-mutate",
             tokens=4,
@@ -300,7 +340,9 @@ async def test_postgres_r29_pre_upgrade_event_is_not_frozen_in_old_scope() -> No
         finally:
             await db.dispose()
             await drop_schema(schema)
-    assert results == [(((41, 0, 0),), 13), (((41, 0, 0),), 13)]
+    # 升级前写入的新事件身份与旧 live 无法区分，随快照一起成为候选；
+    # 升级后写入的新运行期事件保持独立并在旧 key 隔离时单独结清。
+    assert results == [(((45, 0, 0),), 9), (((41, 0, 0),), 13)]
 
 
 async def test_postgres_r29_missing_gate_and_tampered_proof_stay_blocked() -> None:
@@ -390,15 +432,24 @@ async def test_postgres_r29_v3_proof_survives_downgrade_to_0053() -> None:
             ],
         )
         alembic("upgrade", "head", schema=schema)
+        await reconcile_pending_history(
+            db,
+            task_id="legal37",
+            charge_key="base",
+            expected_revision=1,
+            operator="test",
+            reason="authorize legacy account before downgrade",
+            basis="live events with paid witness",
+            candidate="live_events",
+        )
         row = await _exec(
             schema, "SELECT detail FROM pending_cost_proof WHERE task_id = 'legal37'"
         )
-        detail = (
-            json.loads(row[0]["detail"])
-            if isinstance(row[0]["detail"], str)
-            else row[0]["detail"]
-        )
+        assert row, "reconciled history must project v3 proof"
+        detail = _jsonv(row[0]["detail"])
         assert detail["version"] == 3
+        assert detail["event"] == [37, 0, 0]
+        assert detail["baseline"] == [40, 0, 0]
         alembic("downgrade", "0053", schema=schema)
         version = await _exec(schema, "SELECT version_num FROM alembic_version")
         assert version[0]["version_num"] == "0053"
@@ -447,6 +498,16 @@ async def test_postgres_r29_explicit_base_cost_category_is_preserved() -> None:
             datetime.now(UTC),
         )
         alembic("upgrade", "head", schema=schema)
+        await reconcile_pending_history(
+            db,
+            task_id="good41",
+            charge_key="base",
+            expected_revision=1,
+            operator="test",
+            reason="authorize legacy base category account",
+            basis="live events with paid witness",
+            candidate="live_events",
+        )
         rows = await _exec(
             schema,
             "SELECT id, charge_key FROM cost WHERE task_id = 'good41'",
@@ -455,13 +516,15 @@ async def test_postgres_r29_explicit_base_cost_category_is_preserved() -> None:
         assert by_id[ids["base"]] == "base"
         assert by_id[ids["manual"]] == "manual"
         assert by_id[ids["late"]] == "late"
-        gate = await _exec(
+        proof = await _exec(
             schema,
-            "SELECT paid_total, paid_cost_ids FROM pending_cost_proof_gate "
-            "WHERE task_id = 'good41'",
+            "SELECT detail FROM pending_cost_proof WHERE task_id = 'good41'",
         )
-        assert _jsonv(gate[0]["paid_total"]) == [9, 0, 0]
-        assert len(_jsonv(gate[0]["paid_cost_ids"])) == 2
+        assert len(proof) == 1
+        detail = _jsonv(proof[0]["detail"])
+        assert detail["paid"] == [9, 0, 0]
+        assert len(detail["paid_cost_ids"]) == 2
+        assert detail["baseline"] == [49, 0, 0]
     finally:
         await db.dispose()
         await drop_schema(schema)
@@ -563,7 +626,7 @@ async def test_postgres_r29_0055_backfills_scope_and_restores_old0054() -> None:
             "jsonb_set(detail::jsonb, '{version}', '4'::jsonb) "
             "WHERE task_id IN ('backfill', 'existing')",
         )
-        alembic("upgrade", "head", schema=schema)
+        alembic("upgrade", "0055", schema=schema)
         scopes = await _exec(
             schema,
             "SELECT task_id, events, observed_events, baseline, legacy_baseline "
@@ -591,6 +654,18 @@ async def test_postgres_r29_0055_backfills_scope_and_restores_old0054() -> None:
             assert detail["version"] == 3
             assert detail["event"] == [37, 0, 0]
             assert detail["baseline"] == [40, 0, 0]
+        alembic("upgrade", "head", schema=schema)
+        for name in ("backfill", "existing"):
+            await reconcile_pending_history(
+                db,
+                task_id=name,
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="adopt 0055 backfilled scope explicitly",
+                basis="scope events from 0055 gate scope",
+                candidate="scope_events",
+            )
         await _flush(db, ["chat-backfill", "chat-existing"])
         for name in ("backfill", "existing"):
             pending, paid = await _dims(db, name)
@@ -616,7 +691,27 @@ async def test_postgres_r29_callback_capacity_fallback_and_lock_order() -> None:
         await asyncio.sleep(0.01)
         await callbacks1.add(chat, content="B", origin_round_id="round-fallback")
         await _exec(schema, "DELETE FROM callback_capacity WHERE chat_id = $1", chat)
+        # 缺 capacity 行且未传显式容量时保守不裁剪，也不凭空写默认行。
         await publish_round_decision(db1, "round-fallback", chat, DECISION_KEPT)
+        rows = await _exec(
+            schema,
+            "SELECT state, payload FROM callback WHERE chat_id = $1 "
+            "ORDER BY created_at",
+            chat,
+        )
+        states = {_jsonv(row["payload"])["content"]: str(row["state"]) for row in rows}
+        assert states == {"A": "pending", "B": "pending"}
+        assert (
+            await _exec(
+                schema,
+                "SELECT count(*) AS n FROM callback_capacity WHERE chat_id = $1",
+                chat,
+            )
+        )[0]["n"] == 0
+        # 运维入口传入真实配置容量后，在锁内物化容量行并裁剪。
+        await publish_round_decision(
+            db1, "round-fallback", chat, DECISION_KEPT, max_pending=1
+        )
         rows = await _exec(
             schema,
             "SELECT state, payload FROM callback WHERE chat_id = $1 "

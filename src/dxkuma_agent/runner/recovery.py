@@ -62,6 +62,7 @@ async def _recover_round(
     chat_id: str,
     *,
     audit_event: bool = True,
+    max_pending: int | None = None,
 ) -> int:
     async with db.session() as s:
         round_row = (
@@ -376,7 +377,7 @@ async def _recover_round(
                     raise RuntimeError("archive incomplete")
     # 已交付事实已恢复（即使只读归档/记忆），保留决定必须同步收敛，
     # 否则合法 Callback/Intent 会被 pending 来源谓词永久挡住。
-    await ensure_round_decision_kept(db, round_id, chat_id)
+    await ensure_round_decision_kept(db, round_id, chat_id, max_pending=max_pending)
     if audit_event and audit is not None:
         await audit.write(
             "ingest_recovered",
@@ -395,13 +396,25 @@ async def recover_round_ingest(
     chat_id: str,
     *,
     write_audit: bool = True,
+    max_pending: int | None = None,
 ) -> int:
     """从审计转录补写一次普通回合的记忆/归档；幂等，可安全重试。"""
-    return await _recover_round(db, audit, round_id, chat_id, audit_event=write_audit)
+    return await _recover_round(
+        db,
+        audit,
+        round_id,
+        chat_id,
+        audit_event=write_audit,
+        max_pending=max_pending,
+    )
 
 
 async def consume_ingest_jobs(
-    db: Database, audit: AuditSink, *, limit: int = 100
+    db: Database,
+    audit: AuditSink,
+    *,
+    limit: int = 100,
+    max_pending: int | None = None,
 ) -> int:
     jobs = SqlIngestJobs(db)
     processed = 0
@@ -414,7 +427,11 @@ async def consume_ingest_jobs(
             seen.add(str(job["id"]))
             try:
                 await recover_round_ingest(
-                    db, audit, str(job["round_id"]), str(job["chat_id"])
+                    db,
+                    audit,
+                    str(job["round_id"]),
+                    str(job["chat_id"]),
+                    max_pending=max_pending,
                 )
                 await jobs.mark_ingested(str(job["id"]))
                 processed += 1
@@ -431,7 +448,13 @@ async def consume_ingest_jobs(
     return processed
 
 
-async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) -> int:
+async def recover_stale(
+    db: Database,
+    audit: AuditSink,
+    *,
+    minutes: int = 10,
+    max_pending: int | None = None,
+) -> int:
     rows = await SqlRoundStore(db).stale(minutes)
     jobs = SqlIngestJobs(db)
     claimed: list[tuple[str, str]] = []
@@ -471,7 +494,7 @@ async def recover_stale(db: Database, audit: AuditSink, *, minutes: int = 10) ->
             continue
         claimed.append((round_id, chat_id))
         await audit.write("round_recovered", round_id=round_id, chat_id=chat_id)
-    await consume_ingest_jobs(db, audit)
+    await consume_ingest_jobs(db, audit, max_pending=max_pending)
     return len(claimed)
 
 

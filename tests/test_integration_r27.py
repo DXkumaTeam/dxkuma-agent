@@ -22,6 +22,7 @@ from dxkuma_agent.storage.audit import SqlAudit
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.retention_cleanup import (
     DECISION_KEPT,
     DECISION_PENDING,
@@ -296,6 +297,17 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
         ]
         await _seed_0052(schema, cases)
         alembic("upgrade", "head", schema=schema)
+        for case in cases:
+            await reconcile_pending_history(
+                db,
+                task_id=str(case["task"]),
+                charge_key="base",
+                expected_revision=1,
+                operator="test",
+                reason="reconcile planned legacy dimensions",
+                basis="live events with paid witness",
+                candidate="live_events",
+            )
 
         conn = await asyncpg.connect(ADMIN_URL)
         try:
@@ -336,7 +348,7 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
             assert detail["baseline"] == list(case["baseline"])
             assert detail["paid"] == list(case["paid"])
             assert detail["paid_cost_ids"] == [_paid_cost_id(task)]
-            assert detail["baseline_source"] == "plan_conflict"
+            assert detail["baseline_source"] == "reconciled"
 
         delegator_mod._UNPERSISTED_PENDING.clear()
         delegator = Delegator(
@@ -345,13 +357,9 @@ async def test_postgres_0053_arbitrary_dimensions_and_runtime_proof_gate() -> No
         for case in cases:
             await delegator.flush_pending_callbacks(f"chat-{case['task']}")
 
-        expected = {
-            "good41": (((40, 0, 0),), (1, 0, 0)),
-            "good43": ((), (43, 0, 0)),
-            "good73": (((66, 12, 3),), (7, 4, 2)),
-            "goodzero": (((0, 16, 17),), (0, 4, 1)),
-            "badcache": ((), (42, 9, 11)),
-        }
+        # history 是唯一权威：即便兼容投影被删/篡改，新运行时仍按已授权
+        # 历史收口全部维度，不再把 proof/gate 当输入。
+        expected = {str(case["task"]): ((), tuple(case["baseline"])) for case in cases}
         for task, (pending, cost_total) in expected.items():
             got_pending, got_costs = await _dims(db, task)
             assert got_pending == pending

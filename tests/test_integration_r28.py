@@ -21,6 +21,7 @@ from dxkuma_agent.runner.delegator import Delegator
 from dxkuma_agent.storage.callbacks import SqlCallbacks
 from dxkuma_agent.storage.cost import SqlCost
 from dxkuma_agent.storage.delegate import SqlDelegate
+from dxkuma_agent.storage.pending_history import reconcile_pending_history
 from dxkuma_agent.storage.retention_cleanup import (
     DECISION_KEPT,
     DECISION_PENDING,
@@ -87,6 +88,17 @@ async def test_postgres_unrelated_plan_conflict_cannot_authorize_paid9() -> None
                 )
             await _seed_0052(schema, cases)
             alembic("upgrade", "head", schema=schema)
+            if mixed:
+                await reconcile_pending_history(
+                    db,
+                    task_id="other",
+                    charge_key="base",
+                    expected_revision=1,
+                    operator="test",
+                    reason="authorize unrelated account explicitly",
+                    basis="live events with paid witness",
+                    candidate="live_events",
+                )
             await _flush(db, [f"chat-{case['task']}" for case in cases])
             _, paid = await _dims(db, "paid9")
             pending, _ = await _dims(db, "paid9")
@@ -178,6 +190,16 @@ async def test_postgres_explicit_late_category_same_amount_survives_migration() 
             late_isolated,
         )
         alembic("upgrade", "head", schema=schema)
+        await reconcile_pending_history(
+            db,
+            task_id="trusted9",
+            charge_key="base",
+            expected_revision=1,
+            operator="test",
+            reason="authorize trusted legacy account with late charge",
+            basis="live events with paid witness",
+            candidate="live_events",
+        )
         rows = await _exec(
             schema,
             "SELECT task_id, charge_key, tokens FROM cost "
@@ -249,7 +271,11 @@ async def test_postgres_gate_blocks_tamper_or_missing_and_allows_new() -> None:
         await _seed_0052(schema, cases)
         alembic("upgrade", "head", schema=schema)
         gates = await _exec(schema, "SELECT task_id FROM pending_cost_proof_gate")
-        assert {str(row["task_id"]) for row in gates} == set(names)
+        assert gates == []
+        required = await _exec(
+            schema, "SELECT task_id FROM pending_cost_proof_required"
+        )
+        assert {str(row["task_id"]) for row in required} == set(names)
         await _exec(schema, "DELETE FROM pending_cost_proof WHERE task_id = 'delproof'")
         await _exec(
             schema,
@@ -334,6 +360,16 @@ async def test_postgres_gate_is_consumed_then_late_runtime_event_settles() -> No
             ],
         )
         alembic("upgrade", "head", schema=schema)
+        await reconcile_pending_history(
+            db,
+            task_id="one",
+            charge_key="base",
+            expected_revision=1,
+            operator="test",
+            reason="authorize legacy account before runtime event",
+            basis="live events with paid witness",
+            candidate="live_events",
+        )
         await _flush(db, ["chat-one"])
         pending, paid = await _dims(db, "one")
         assert pending == ()

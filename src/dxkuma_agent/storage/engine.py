@@ -304,6 +304,7 @@ def _validate_existing_columns(conn: Connection, table: Any, columns: Any) -> No
         "cost_cache_read",
         "cost_cache_creation",
         "forget_version",
+        "history_state",
     }
     for col in columns:
         info = existing.get(col.name)
@@ -342,7 +343,11 @@ def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
     table = metadata.tables["pending_cost"]
     columns = {column["name"]: column for column in inspector.get_columns(table.name)}
     expected_names = [column.name for column in table.columns]
-    missing = [name for name in expected_names if name not in columns]
+    missing = [
+        name
+        for name in expected_names
+        if name not in columns and name != "history_state"
+    ]
     if missing:
         raise RuntimeError("SQLite 表 pending_cost 缺少列：" + ", ".join(missing))
     extra = sorted(set(columns) - set(expected_names))
@@ -353,6 +358,8 @@ def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
         for column in table.columns
     }
     for name in expected_names:
+        if name not in columns:
+            continue
         actual_type = str(columns[name].get("type") or "")
         if _sqlite_affinity(actual_type) != _sqlite_affinity(expected_types[name]):
             raise RuntimeError(
@@ -367,8 +374,16 @@ def _validate_sqlite_pending_cost_shape(conn: Connection) -> None:
                 f"实际 {columns[name].get('nullable')}"
             )
     for name in expected_names:
+        if name not in columns:
+            continue
         value = columns[name].get("default")
-        if name in {"task_id", "charge_key", "chat_id", "incurred_at"}:
+        if name in {
+            "task_id",
+            "charge_key",
+            "chat_id",
+            "incurred_at",
+            "history_state",
+        }:
             if value is not None:
                 raise RuntimeError(
                     f"SQLite 表 pending_cost.{name} 默认值不兼容："

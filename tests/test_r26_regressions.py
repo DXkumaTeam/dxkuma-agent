@@ -652,7 +652,9 @@ async def test_recovery_loop_exits_after_stop_even_when_cancel_swallowed(
     calls = 0
     flushed = 0
 
-    async def delayed_recover(db, audit, *, minutes: int = 0) -> int:
+    async def delayed_recover(
+        db, audit, *, minutes: int = 0, max_pending: int | None = None
+    ) -> int:
         nonlocal calls
         calls += 1
         entered.set()
@@ -693,7 +695,9 @@ async def test_recovery_loop_exits_after_stop_even_when_cancel_swallowed(
     monkeypatch.setattr(
         entry_mod,
         "SETTINGS",
-        SimpleNamespace(recovery_interval_seconds=0.001),
+        SimpleNamespace(
+            recovery_interval_seconds=0.001, callback_max_pending_per_chat=0
+        ),
     )
     monkeypatch.setattr(entry_mod, "recover_stale", delayed_recover)
     monkeypatch.setattr(entry_mod, "flush_embedding_outbox", fake_flush)

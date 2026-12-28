@@ -469,6 +469,7 @@ pending_cost = Table(
     Column("cache_read", Integer, nullable=False, server_default="0"),
     Column("cache_creation", Integer, nullable=False, server_default="0"),
     Column("incurred_at", DateTime(timezone=True)),
+    Column("history_state", String(32)),
     _created(),
     _updated(),
 )
@@ -593,6 +594,53 @@ pending_cost_gate_scope = Table(
     Column("baseline", JSONType, nullable=False),
     Column("baseline_source", String(64), nullable=False),
     Column("legacy_baseline", JSONType),
+    _created(),
+)
+# 待账历史账本：0056 后唯一授权权威。runtime_new/runtime_adopted 由新版本
+# 正常运行时签发；migration_legacy 只复制旧来源候补，不等于已验真相。
+pending_cost_history = Table(
+    "pending_cost_history",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("revision", Integer, nullable=False, server_default="1"),
+    Column("origin", String(32), nullable=False),
+    Column("state", String(32), nullable=False),
+    Column("scope_keys", JSONType, nullable=False),
+    Column("authorized_events", JSONType, nullable=False),
+    Column("candidate_events", JSONType, nullable=False),
+    Column("candidates", JSONType, nullable=False),
+    Column("charge_facts", JSONType, nullable=False),
+    Column("paid_cost_ids", JSONType, nullable=False),
+    Column("paid_total", JSONType, nullable=False),
+    Column("baseline", JSONType),
+    Column("baseline_source", String(64)),
+    _created(),
+    _updated(),
+)
+# 历史状态机只增不改审计；结算/清投影不删除。
+pending_cost_history_audit = Table(
+    "pending_cost_history_audit",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column("task_id", String(64), nullable=False),
+    Column("charge_key", String(32), nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("actor", String(128), nullable=False),
+    Column("action", String(64), nullable=False),
+    Column("reason", Text),
+    Column("before", JSONType),
+    Column("after", JSONType),
+    _created(),
+)
+# 0056 cutover 前身份快照：用于证明旧版迁移后新建的 native pending 身份。
+pending_cost_history_identity = Table(
+    "pending_cost_history_identity",
+    metadata,
+    Column("task_id", String(64), primary_key=True),
+    Column("charge_key", String(32), primary_key=True),
+    Column("migration_id", String(32), nullable=False),
+    Column("source", String(64), nullable=False),
     _created(),
 )
 # 未接话来源的保留决定：pending 期间派生 Callback/Intent 不得被其他实例消费。
